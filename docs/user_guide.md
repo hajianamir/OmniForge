@@ -1303,8 +1303,14 @@ rate for fitted MCD distances. The report gives the observed flagged fraction am
 listwise-complete rows. It is not a false-positive rate and does not justify automatic removal.
 
 Cramér’s V uses the uncorrected Pearson chi-square, not Yates correction or the Bergsma
-bias correction. The association p-value is separate: Pearson chi-square, Yates-corrected
-chi-square for eligible 2×2 tables, or Fisher’s exact test for sparse 2×2 tables.
+bias correction, in both the diagnostics ledger and the stacked composition chart. Compare
+values only for the same contingency table; the chart may bin or pool levels. Its separate
+chi-square p-value uses Yates correction on 2×2 tables, while the diagnostics ledger uses
+Fisher’s exact test for sparse 2×2 tables.
+
+Studio 03's Augmented Dickey–Fuller (ADF) test uses statsmodels when installed and a
+NumPy MacKinnon approximation only when statsmodels is absent. The ledger identifies the
+backend. A non-rejection does not establish non-stationarity or require differencing.
 
 The SDK Friedman–Nemenyi comparison uses the Iman–Davenport approximation as its single
 omnibus decision; the chi-square p-value is diagnostic. Nemenyi flags are post hoc, and

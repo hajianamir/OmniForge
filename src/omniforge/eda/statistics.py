@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from inspect import signature
+from typing import Any, Literal, get_args
 
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
 from scipy import stats
 
+from omniforge.core.exceptions import DataValidationError, EvaluationError
+
 type MultipleTestingMethod = Literal["none", "bonferroni", "holm", "fdr_bh"]
 type NormalityMethod = Literal["auto", "shapiro_wilk", "dagostino_pearson", "kolmogorov_smirnov", "anderson_darling"]
+
+CRAMERS_V_VARIANT = "uncorrected_pearson_cramers_v"
+_MULTIPLE_TESTING_METHODS = get_args(MultipleTestingMethod.__value__)
+
+
+def cramers_v_pearson(counts: np.ndarray) -> float:
+    """Uncorrected Pearson Cramér's V for a nondegenerate contingency table."""
+    return float(stats.contingency.association(counts, method="cramer", correction=False))
 
 
 class HypothesisTestResult(BaseModel):
@@ -39,6 +50,11 @@ class StatisticalAnalyzer:
         method: MultipleTestingMethod = "fdr_bh",
     ) -> list[float]:
         """Adjust a family of raw p-values for multiple hypothesis testing."""
+        if method not in _MULTIPLE_TESTING_METHODS:
+            raise DataValidationError(
+                "Unsupported multiple-testing adjustment method.",
+                suggestions=[f"Choose one of: {', '.join(_MULTIPLE_TESTING_METHODS)}."],
+            )
         arr = np.asarray(p_values, dtype=float)
         observed = np.isfinite(arr) & (arr >= 0.0) & (arr <= 1.0)
         result = np.full(len(arr), np.nan)
@@ -608,10 +624,7 @@ class StatisticalAnalyzer:
                 interpretation="Contingency table has fewer than 2 rows or columns.",
             )
         chi2, p_val, dof, expected = stats.chi2_contingency(ct)
-        n = float(ct.to_numpy().sum())
-        min_dim = max(min(ct.shape) - 1, 1)
-        pearson_chi2 = float(stats.chi2_contingency(ct, correction=False).statistic) if dof == 1 else float(chi2)
-        cramers_v = float(np.sqrt(pearson_chi2 / max(n * min_dim, 1e-12)))
+        cramers_v = cramers_v_pearson(ct.to_numpy())
 
         test_name = "chi_square_independence"
         p_value_method = "yates_corrected_chi_square" if dof == 1 else "pearson_chi_square"
@@ -639,7 +652,7 @@ class StatisticalAnalyzer:
             ),
             details={
                 "dof": int(dof), "shape": list(ct.shape),
-                "effect_size_variant": "uncorrected_pearson_cramers_v",
+                "effect_size_variant": CRAMERS_V_VARIANT,
                 "p_value_method": p_value_method,
             },
         )
@@ -725,7 +738,7 @@ class StatisticalAnalyzer:
 
     @staticmethod
     def stationarity_test(series: pd.Series, alpha: float = 0.05) -> HypothesisTestResult:
-        """Run Augmented Dickey-Fuller test (via statsmodels or AR(1) t-stat fallback)."""
+        """Run Augmented Dickey-Fuller test via statsmodels, or a NumPy MacKinnon approximation if absent."""
         vals = pd.to_numeric(series, errors="coerce").dropna().to_numpy(dtype=float)
         if len(vals) < 12 or float(np.std(vals)) <= 1e-12:
             return HypothesisTestResult(
@@ -738,32 +751,41 @@ class StatisticalAnalyzer:
             )
         try:
             from statsmodels.tsa.stattools import adfuller
+        except ImportError as exc:
+            if isinstance(exc, ModuleNotFoundError) and exc.name == "statsmodels":
+                return StatisticalAnalyzer._adf_mackinnon_fallback(vals, alpha=alpha)
+            raise EvaluationError(
+                "Could not load the statsmodels ADF backend.",
+                suggestions=["Check that statsmodels and its dependencies are installed correctly."],
+            ) from exc
 
-            try:
-                adf_res = adfuller(vals, autolag="AIC", result_object=True)
-                adf_stat = float(adf_res.stat)
-                p_val = float(adf_res.pvalue)
-                used_lag = int(adf_res.usedlag)
-                nobs = int(adf_res.nobs)
-                crit_vals = dict(adf_res.critical_values)
-            except TypeError:
+        try:
+            if "result_object" in signature(adfuller).parameters:
+                result = adfuller(vals, autolag="AIC", result_object=True)
+                adf_stat, p_val = result.statistic, result.pvalue
+                used_lag, nobs, crit_vals = result.lags, result.nobs, dict(result.critical_values)
+            else:
+                # Older optional installs only support the documented tuple.
                 adf_stat, p_val, used_lag, nobs, crit_vals, _ = adfuller(vals, autolag="AIC")
-            reject = bool(p_val < alpha)
-            return HypothesisTestResult(
-                test_name="augmented_dickey_fuller",
-                statistic=round(float(adf_stat), 6),
-                p_value=float(p_val),
-                alpha=alpha,
-                reject_null=reject,
-                interpretation=(
-                    f"Series appears stationary (ADF={adf_stat:.3f}, p={p_val:.4g})."
-                    if reject
-                    else f"Series is non-stationary; differencing recommended (ADF={adf_stat:.3f}, p={p_val:.4g})."
-                ),
-                details={"used_lag": int(used_lag), "nobs": int(nobs), "critical_values": crit_vals},
-            )
-        except Exception:
-            return StatisticalAnalyzer._adf_mackinnon_fallback(vals, alpha=alpha)
+        except Exception as exc:
+            raise EvaluationError(
+                "The statsmodels ADF test could not be completed.",
+                suggestions=["Check that the input is a non-constant series with finite numeric observations."],
+            ) from exc
+        reject = bool(p_val < alpha)
+        return HypothesisTestResult(
+            test_name="augmented_dickey_fuller",
+            statistic=round(float(adf_stat), 6),
+            p_value=float(p_val),
+            alpha=alpha,
+            reject_null=reject,
+            interpretation=(
+                f"Series appears stationary (ADF={adf_stat:.3f}, p={p_val:.4g})."
+                if reject
+                else f"The ADF test did not reject a unit root (ADF={adf_stat:.3f}, p={p_val:.4g})."
+            ),
+            details={"backend": "statsmodels", "used_lag": int(used_lag), "nobs": int(nobs), "critical_values": crit_vals},
+        )
 
     @staticmethod
     def _adf_mackinnon_fallback(vals: np.ndarray, *, alpha: float = 0.05) -> HypothesisTestResult:
@@ -867,7 +889,7 @@ class StatisticalAnalyzer:
                 if reject
                 else f"Series is non-stationary; differencing recommended (ADF={best_t:.3f}, p={p_mk:.4g})."
             ),
-            details={"used_lag": int(best_lag), "nobs": int(best_nobs), "critical_values": crit_vals},
+            details={"backend": "numpy_mackinnon", "used_lag": int(best_lag), "nobs": int(best_nobs), "critical_values": crit_vals},
         )
 
     @staticmethod

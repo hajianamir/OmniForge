@@ -164,7 +164,7 @@ class InsightGenerator:
                         if not adf.reject_null
                         else "Series is stationary; ARMA/ML lag features can be modeled directly."
                     ),
-                    evidence={"adf_stat": adf.statistic, "p_value": adf.p_value},
+                    evidence={"adf_stat": adf.statistic, "p_value": adf.p_value, "adf_backend": adf.details.get("backend")},
                 )
             )
 
