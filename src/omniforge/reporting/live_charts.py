@@ -35,6 +35,7 @@ from omniforge.core.types import TaskType
 from omniforge.core.utils import to_json_object
 from omniforge.data.quality import DataQualityProfiler
 from omniforge.eda.shapiro_scope import SHAPIRO_CAP, shapiro_sample_disclosure
+from omniforge.eda.statistics import CRAMERS_V_VARIANT, cramers_v_pearson
 from omniforge.mlops.supervisory_monitor import SupervisoryPredictionMonitor
 from omniforge.ui.state import (
     get_active_split_frames,
@@ -3091,18 +3092,20 @@ def _build_stacked_composition_bar(
     g_ser = _discretize_series(df[col_g], max_bins=5)
     ctab = pd.crosstab(x_ser, g_ser)
 
-    # Chi-square & Cramér's V association
+    # Use the same effect-size variant as the SDK. Preserve this chart's separate chi-square p-value.
+    effect_size_variant = p_value_method = None
     cramers_v = 0.0
     chi2_p = 1.0
+    association_note = "Association not evaluated: fewer than two levels on an axis."
     if ctab.shape[0] >= 2 and ctab.shape[1] >= 2:
-        try:
-            chi2, p_v, _dof, _exp = stats.chi2_contingency(ctab.to_numpy())
-            n_tot = int(ctab.to_numpy().sum())
-            min_dim = min(ctab.shape[0] - 1, ctab.shape[1] - 1)
-            cramers_v = math.sqrt(float(chi2) / max(1, n_tot * min_dim))
-            chi2_p = float(p_v)
-        except Exception:
-            pass
+        counts = ctab.to_numpy()
+        _, p_v, dof, _ = stats.chi2_contingency(counts)
+        cramers_v = cramers_v_pearson(counts)
+        chi2_p = float(p_v)
+        effect_size_variant = CRAMERS_V_VARIANT
+        p_value_method = "yates_corrected_chi_square" if dof == 1 else "pearson_chi_square"
+        p_label = "Yates-corrected χ²" if dof == 1 else "χ²"
+        association_note = f"Cramér's V = {cramers_v:.4f} (uncorrected Pearson; {p_label} p = {chi2_p:.4g})"
 
     seg_names = [str(c) for c in ctab.columns]
     bars_out: list[dict[str, Any]] = []
@@ -3119,11 +3122,12 @@ def _build_stacked_composition_bar(
 
     return {
         "title": f"100% Stacked Outcome Composition — {col_x} × {col_g}",
-        "subtitle": f"Binned/pooled levels (axis caps 7, 5 plus Other) · {len(bars_out)} × {len(seg_names)} · Cramér's V = {cramers_v:.4f} (χ² p = {chi2_p:.4g})",
+        "subtitle": f"Binned/pooled levels (axis caps 7, 5 plus Other) · {len(bars_out)} × {len(seg_names)} · {association_note}",
         "analysis_scope": {"source_rows": len(df), "tested_rows": int(ctab.to_numpy().sum()),
                            "first_axis_observed_levels": int(df[col_x].nunique(dropna=False)),
                            "segment_axis_observed_levels": int(df[col_g].nunique(dropna=False)),
-                           "first_axis_levels_used": len(bars_out), "segment_axis_levels_used": len(seg_names)},
+                           "first_axis_levels_used": len(bars_out), "segment_axis_levels_used": len(seg_names),
+                           "effect_size_variant": effect_size_variant, "p_value_method": p_value_method},
         "kpis": {
             "Primary Axis": col_x,
             "Segment By": col_g,

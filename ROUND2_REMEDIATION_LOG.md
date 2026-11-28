@@ -406,3 +406,49 @@ harnesses remain unchanged outside the working tree.
   **779 passed, 2 skipped, 43 warnings** in 629.32 s; **30,472 of 36,617
   statements (83.22%)** covered. The skips were the unstaged installer payload
   and missing optional PyTorch. No local failures remained.
+
+## Independent numerical audit of `7a6e78a` — dependency review before edits
+
+The user selected **F-01–F-03 and F-07 tests** from the newer CPython 3.12.16
+numerical audit. These IDs are distinct from the post-PR-33 audit above.
+The supplied audit and verification scripts remain unchanged outside the checkout.
+
+- **F-01/F-07 (ADF):** P1-6 previously compared the primary method to the fallback.
+  Retain the dependency-free MacKinnon calculation and insufficient-data behavior,
+  test the installed backend against statsmodels directly, and prove expected absence
+  and backend failures take different paths. Studio 03 and temporal insights must
+  keep reporting the statistic and decision from the backend that actually ran.
+- **F-02/F-07 (Cramér's V):** overlaps verified **OF-18** and prior F-06. Preserve
+  the uncorrected Pearson definition and SDK association p-value selection, including
+  Fisher for sparse 2×2 tables. On the chart, correct the effect size without changing
+  its existing chi-square p-value or the binning/pooling contract.
+- **F-03 (multiple testing):** overlaps the verified Studio 03 correction family
+  behavior. Preserve all valid methods, ordering, and invalid-p-value exclusion;
+  only reject unsupported SDK method names.
+- **F-07 (PBO):** add independent CSCV regression coverage, not a production caller
+  or changes to the canonical or legacy splitters. F-04–F-06, F-08 and observations
+  outside the selected issues are not in scope.
+
+### New numerical audit: selected replay and verification
+
+- See the [new numerical audit traceability](ROUND2_TRACEABILITY_MATRIX.md#new-numerical-audit--7a6e78a-selected-f-01f-03-and-f-07-tests)
+  for exact before/after results from the original `v01`, `v03`, `v04` and `v12`.
+  The original scripts were not amended to reinterpret baseline-specific assertions.
+- On archived `7a6e78a`, the final regression selection (new test file and P1-6)
+  had **12 expected failures and 2 passing PBO checks**. On the patched source it
+  passed **14/14**. The §6 selection plus prior/updated audit contracts and live
+  Redis rate-limit tests passed **188 tests** on CPython 3.12.16.
+- Ruff and mypy (201 files) passed. The build from the existing frontend lock
+  reproduced the packaged SPA without a diff. The hash-pinned runtime install,
+  built wheel/sdist, installed-wheel SDK smoke (18 domain defaults and `py.typed`),
+  and strict SDK typing check passed.
+- The final packaged Workbench passed **39 Chromium tests**, including six live
+  API cases. A separate live Studio 04 browser check uploaded the 400-row
+  shift/defect 2×2 example and rendered V **0.1058** (uncorrected Pearson) with
+  the distinct Yates p-value **0.04937**. The CI latency/memory script passed
+  all six budgets at default settings. No Python 3.13 or Docker matrix run is
+  claimed here.
+- The full final Python suite with live Redis finished **792 passed, 2 skipped,
+  43 warnings** in 638.05 s; **30,525 of 36,626 statements (83.34%)**
+  covered. The skips were the unstaged installer payload and absent optional
+  PyTorch. No independent post-fix verdict is claimed.

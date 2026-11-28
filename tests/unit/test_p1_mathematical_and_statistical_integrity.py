@@ -18,6 +18,7 @@ from scipy import stats
 from statsmodels.duration.hazard_regression import PHReg
 from statsmodels.stats.outliers_influence import variance_inflation_factor
 from statsmodels.tsa.forecasting.theta import ThetaModel
+from statsmodels.tsa.stattools import adfuller
 
 from omniforge.causal.inference import CausalInferenceEngine
 from omniforge.core.types import TaskType
@@ -152,12 +153,18 @@ def test_p1_4_to_p1_9_statistical_analyzer_exact_invariants() -> None:
     vifs_col = StatisticalAnalyzer.compute_vif(pd.DataFrame({"x1": x1, "dup": 3.0 * x1 - 1.0, "x3": x3}))
     assert math.isinf(vifs_col["x1"]) and math.isinf(vifs_col["dup"]) and vifs_col["x3"] < 1.2
 
-    # P1-6: ADF MacKinnon fallback matches statsmodels adfuller statistic on stationary series
+    # P1-6: compare both ADF backends to the external oracle, not to each other.
     wn = rng.standard_normal(150)
+    reference = adfuller(wn, autolag="AIC", result_object=True)
     r_sm = StatisticalAnalyzer.stationarity_test(pd.Series(wn))
     r_fb = StatisticalAnalyzer._adf_mackinnon_fallback(wn)
+    assert r_sm.test_name == "augmented_dickey_fuller"
+    assert r_sm.details["backend"] == "statsmodels"
+    assert r_sm.details["used_lag"] == r_fb.details["used_lag"] == reference.lags
     assert r_sm.reject_null is True and r_fb.reject_null is True
-    assert abs(r_sm.statistic - r_fb.statistic) < 1e-3
+    assert r_sm.p_value == pytest.approx(reference.pvalue, abs=1e-12)
+    assert r_sm.statistic == pytest.approx(reference.statistic, abs=1e-6)
+    assert r_fb.statistic == pytest.approx(reference.statistic, abs=1e-6)
 
     # P1-7: Bonett & Wright (2000) exact Spearman & Kendall CIs
     n_c = 80
