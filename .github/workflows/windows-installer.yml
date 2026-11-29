@@ -159,8 +159,8 @@ jobs:
           $setup = (Get-ChildItem dist\installer\*.exe | Select-Object -First 1).FullName
           $target = "$env:RUNNER_TEMP\OmniForge Smoke"
           $profile = "$env:LOCALAPPDATA\OmniForge"
-          $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\OmniForge Smoke"
-          $installArgs = @("/SP-", "/CURRENTUSER", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TYPE=advanced", "/TASKS=startmenu", "/DIR=""$target""", "/GROUP=""OmniForge Smoke""", "/LOG=""$env:RUNNER_TEMP\omniforge-setup.log""")
+          $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'OmniForge'
+          $installArgs = @("/SP-", "/CURRENTUSER", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TYPE=advanced", "/TASKS=startmenu", "/DIR=""$target""", "/LOG=""$env:RUNNER_TEMP\omniforge-setup.log""")
           function Invoke-CheckedProcess($file, $parameters) {
             Write-Output "Running $file"
             $process = Start-Process -FilePath $file -ArgumentList $parameters -Wait -PassThru
