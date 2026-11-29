@@ -11,6 +11,7 @@ from fastapi import APIRouter, Header, HTTPException
 from omniforge.api.studios.schemas import HypothesisReq, wb_cache_and_respond
 from omniforge.core.exceptions import DataValidationError
 from omniforge.core.performance import smart_sample_df
+from omniforge.data.number_parsing import unresolved_comma_numbers, unresolved_number_columns
 from omniforge.eda import AutomatedEDA, StatisticalAnalyzer
 from omniforge.eda.shapiro_scope import SHAPIRO_CAP, shapiro_sample_disclosure
 
@@ -33,27 +34,13 @@ def s04_run_eda(x_session_id: str | None = Header(default="default")) -> dict[st
     sample_df, was_sampled = smart_sample_df(df, max_rows=25_000, stratify_col=target)
     eda = AutomatedEDA().run(sample_df, target_column=target, generate_figures=False)
 
-    num_cols = list(sample_df.select_dtypes(include=[np.number]).columns)[:12]
-    work_num_df = sample_df[num_cols].copy() if num_cols else pd.DataFrame(index=sample_df.index)
-    if len(num_cols) < 6:
-        for col in sample_df.columns:
-            if col in num_cols:
-                continue
-            ser = sample_df[col]
-            if pd.api.types.is_bool_dtype(ser) or pd.api.types.is_datetime64_any_dtype(ser):
-                continue
-            non_na = int(ser.notna().sum())
-            if non_na == 0:
-                continue
-            coerced = pd.to_numeric(
-                ser.astype("string").str.strip().str.replace(",", "", regex=False),
-                errors="coerce",
-            )
-            if float(coerced.notna().sum()) / max(non_na, 1) >= 0.7:
-                work_num_df[col] = coerced.astype(float)
-                num_cols.append(col)
-                if len(num_cols) >= 12:
-                    break
+    work_num_df = sample_df.select_dtypes(include=[np.number]).iloc[:, :12]
+    num_cols = list(work_num_df.columns)
+    preserved = set(unresolved_number_columns(df))
+    preserved.update(
+        str(col) for col, series in sample_df.select_dtypes(include=["string", "object", "category"]).items()
+        if unresolved_comma_numbers(series).any()
+    )
 
     distributions: list[dict[str, Any]] = []
     for c in num_cols[:6]:
@@ -132,6 +119,7 @@ def s04_run_eda(x_session_id: str | None = Header(default="default")) -> dict[st
             "categorical_distributions": categorical_distributions,
             "correlation_matrix": corr_matrix,
             "missing_bars": missing_bars,
+            "number_format_review": sorted(preserved),
         },
     )
 

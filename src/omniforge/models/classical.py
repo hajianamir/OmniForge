@@ -333,6 +333,10 @@ class ClassicalMLModel(BaseOmniForgeModel):
             return np.asarray(self._estimator.predict_proba(X_in), dtype=float)
         return super()._predict_proba(X, **kwargs)
 
+    @property
+    def supports_class_probabilities(self) -> bool:
+        return hasattr(self._estimator, "predict_proba")
+
     def get_feature_importance(self) -> dict[str, float]:
         """Extract normalized feature importances or absolute linear coefficients."""
         self._check_is_fitted()

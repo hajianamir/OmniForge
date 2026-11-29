@@ -63,8 +63,10 @@ class CausalInferenceEngine:
         """Estimate Average Treatment Effect (ATE) and optionally run DoWhy-style refutation checks.
 
         Supported methods: ``aipw`` (Doubly Robust), ``ipw``, ``psm``, ``dml``, ``iv_2sls``,
-        ``t_learner``, ``s_learner``, ``x_learner``. Except for DML and IV-2SLS,
-        observed treatment must be coded 0/1 with both arms present among complete cases.
+        ``t_learner``, ``s_learner``, ``x_learner``. Binary methods require observed
+        0/1 coding, both arms among complete cases, and overlapping estimated
+        propensity ranges. DML and IV-2SLS accept finite numeric treatment
+        with variation among complete cases and estimate a per-unit coefficient.
         """
         est_method = method.lower()
         if est_method not in self._SUPPORTED_METHODS:
@@ -90,37 +92,54 @@ class CausalInferenceEngine:
         if missing:
             raise CausalInferenceError(f"Missing required columns for causal estimation: {missing}")
 
-        if est_method in self._BINARY_METHODS:
+        binary_method = est_method in self._BINARY_METHODS
+        if binary_method:
             # Check observed coding before complete-case filtering can hide a third arm.
             observed = pd.to_numeric(df[treatment_col].dropna(), errors="coerce")
-            if not observed.isin([0, 1]).all():
+            if pd.api.types.is_complex_dtype(observed.dtype) or not observed.isin([0, 1]).all():
                 raise CausalInferenceError(
                     f"Method '{est_method}' requires binary treatment coded 0 (control) and 1 (treated).",
                     suggestions=["Select a 0/1 treatment column for the intended two-arm contrast."],
                 )
+        else:
+            self._finite_numeric(df[treatment_col].dropna(), "Treatment")
 
         work = df[required].dropna().copy()
         if len(work) < 20:
             raise CausalInferenceError("At least 20 complete observations are required for causal inference.")
 
-        T = work[treatment_col].to_numpy(dtype=float)
+        T = self._finite_numeric(work[treatment_col], "Treatment")
         n_treated = int(np.sum(T == 1))
         n_control = int(np.sum(T == 0))
-        if est_method in self._BINARY_METHODS and (n_treated < 2 or n_control < 2):
+        if binary_method and (n_treated < 2 or n_control < 2):
             raise CausalInferenceError(
                 f"Method '{est_method}' requires at least 2 treated (T=1) and 2 control (T=0) complete observations.",
                 suggestions=["Check that both treatment arms have enough rows with all required values."],
             )
+        if not binary_method and np.min(T) == np.max(T):
+            raise CausalInferenceError(
+                f"Method '{est_method}' requires variation in treatment among complete observations."
+            )
 
         if dedup_confounders:
             X_df = pd.get_dummies(work[dedup_confounders], drop_first=True, dtype=float)
+            if any(pd.api.types.is_complex_dtype(dtype) for dtype in X_df.dtypes):
+                raise CausalInferenceError("Numeric confounder values must be finite real numbers.")
             X = X_df.to_numpy(dtype=float)
+            if not np.isfinite(X).all():
+                raise CausalInferenceError(
+                    "Numeric confounder values must be finite among complete observations.",
+                    suggestions=["Clean infinite confounder values before estimation."],
+                )
         else:
             X = np.empty((len(work), 0), dtype=float)
-        Y = work[outcome_col].to_numpy(dtype=float)
-        Z = work[instrument_col].to_numpy(dtype=float) if instrument_col else None
+        Y = self._finite_numeric(work[outcome_col], "Outcome")
+        Z = self._finite_numeric(work[instrument_col], "Instrument") if instrument_col else None
+        treatment_overlap = self._binary_overlap(X, T) if binary_method else None
 
         ate, cate, extra, analytic_se = self._dispatch_estimator(est_method, X, T, Y, Z)
+        if not np.isfinite(ate):
+            raise CausalInferenceError("The causal estimator returned a non-finite effect.")
 
         # Use theoretically valid closed-form variance estimators when available:
         # - PSM: Abadie & Imbens (2006/2008) analytical matching variance (bootstrap is formally inconsistent for NN matching)
@@ -169,6 +188,19 @@ class CausalInferenceEngine:
         sens_bounds = self.compute_sensitivity_bounds(ate, se, dof=dof_sens)
         extra = {
             **extra,
+            "sample_accounting": {
+                "n_input": len(df),
+                "n_complete": len(work),
+                "n_excluded_missing": len(df) - len(work),
+                "n_treatment_other_than_0_or_1": len(work) - n_control - n_treated,
+            },
+            "treatment_contract": {
+                "kind": "binary_0_1" if binary_method else "numeric",
+                "effect_scale": "treated_vs_control" if binary_method else "per_unit_treatment",
+                "complete_case_range": [float(np.min(T)), float(np.max(T))],
+                "arm_count_definition": "exact_treatment_codes_0_and_1",
+                "estimated_propensity_overlap": treatment_overlap,
+            },
             "sensitivity_rv_q": sens_bounds["robustness_value_q"],
             "sensitivity_rv_q_alpha": sens_bounds["robustness_value_q_alpha"],
         }
@@ -192,6 +224,43 @@ class CausalInferenceEngine:
             refutations=refutations,
             details=extra,
         )
+
+    @staticmethod
+    def _finite_numeric(values: pd.Series, role: str) -> np.ndarray:
+        numeric = pd.to_numeric(values, errors="coerce")
+        result = np.asarray(numeric, dtype=float) if not pd.api.types.is_complex_dtype(numeric.dtype) else None
+        if result is None or not np.isfinite(result).all():
+            raise CausalInferenceError(
+                f"{role} values must be finite real numbers.",
+                suggestions=[f"Validate the {role.lower()} column before estimation."],
+            )
+        return result
+
+    def _binary_overlap(self, X: np.ndarray, T: np.ndarray) -> dict[str, Any]:
+        # Diagnose common support before propensity clipping can hide separation.
+        # This finite-sample diagnostic cannot establish population positivity.
+        if X.shape[1] == 0:
+            return {"status": "no_confounders", "n_outside_common_support": 0}
+        raw, _ = self._fit_propensity_with_raw(X, T)
+        control, treated = raw[T == 0], raw[T == 1]
+        control_range = [float(control.min()), float(control.max())]
+        treated_range = [float(treated.min()), float(treated.max())]
+        lower = max(control_range[0], treated_range[0])
+        upper = min(control_range[1], treated_range[1])
+        if lower > upper:
+            raise CausalInferenceError(
+                "Estimated propensity ranges do not overlap between treated and control observations.",
+                suggestions=["Check the treatment assignment and choose a cohort with comparable treated and control rows."],
+            )
+        outside = int(np.sum((raw < lower) | (raw > upper)))
+        return {
+            "status": "partial" if outside else "observed_range",
+            "diagnostic": "unclipped_in_sample_logistic_propensity_ranges",
+            "control_range": control_range,
+            "treated_range": treated_range,
+            "common_support_range": [lower, upper],
+            "n_outside_common_support": outside,
+        }
 
     def difference_in_differences(
         self,

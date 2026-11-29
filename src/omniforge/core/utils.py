@@ -359,3 +359,12 @@ def sanitize_spreadsheet_frame(frame: pd.DataFrame) -> pd.DataFrame:
     safe = frame.map(sanitize_spreadsheet_value, na_action="ignore")
     safe.columns = frame.columns.map(sanitize_spreadsheet_value)
     return safe
+
+
+def model_supports_class_probabilities(model: Any) -> bool:
+    """Check probability capability through scikit-learn pipeline wrappers."""
+    from sklearn.pipeline import Pipeline
+
+    while isinstance(model, Pipeline) and model.steps:
+        model = model.steps[-1][1]
+    return hasattr(model, "predict_proba") and bool(getattr(model, "supports_class_probabilities", True))

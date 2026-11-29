@@ -38,6 +38,7 @@ from omniforge.config.settings import get_settings
 from omniforge.core.exceptions import DataIngestionError, SecurityError
 from omniforge.core.logging import get_logger
 from omniforge.core.utils import to_json_safe
+from omniforge.data.number_parsing import unresolved_comma_numbers
 
 logger = get_logger(__name__)
 
@@ -817,11 +818,10 @@ def _normalize_excel_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         str_vals = non_na.astype(str).str.strip()
         non_sentinel_mask = ~str_vals.str.lower().isin(_EXCEL_MISSING_SENTINELS)
         candidate = str_vals[non_sentinel_mask]
-        if len(candidate) < 3:
+        if len(candidate) < 3 or unresolved_comma_numbers(candidate).any():
             continue
         cleaned = (
-            candidate.str.replace(",", "", regex=False)
-            .str.replace("$", "", regex=False)
+            candidate.str.replace("$", "", regex=False)
             .str.replace("€", "", regex=False)
             .str.replace("£", "", regex=False)
         )
@@ -834,8 +834,7 @@ def _normalize_excel_dataframe(df: pd.DataFrame) -> pd.DataFrame:
             full_str = ser.astype("string").str.strip()
             full_clean = full_str.mask(full_str.str.lower().isin(_EXCEL_MISSING_SENTINELS), pd.NA)
             full_clean = (
-                full_clean.str.replace(",", "", regex=False)
-                .str.replace("$", "", regex=False)
+                full_clean.str.replace("$", "", regex=False)
                 .str.replace("€", "", regex=False)
                 .str.replace("£", "", regex=False)
             )

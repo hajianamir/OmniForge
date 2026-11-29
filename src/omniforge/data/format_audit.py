@@ -561,15 +561,16 @@ class DataFormatAuditor:
                     affected_count=int(round(len(euro_matches) * scale_factor)),
                     affected_pct=round((len(euro_matches) / eval_n) * 100.0, 2),
                     description=(
-                        f"Column '{col_name}' uses comma decimal separators (e.g., '12,50'), causing numbers to be imported as text."
+                        f"Column '{col_name}' contains numeral-like text with possible comma decimals (e.g., '12,50')."
                     ),
                     sample_values=euro_matches[: self.max_samples],
-                    recommendation="Normalize decimal commas to dots ('.') and cast to numeric before statistical tests or modeling.",
-                    auto_fixable=True,
+                    recommendation="Verify the decimal and grouping separators in the CSV or TSV import preview before analysis.",
+                    auto_fixable=False,
                 )
             )
         elif num_ratio >= 0.85:
             semantic_type = "numeric_as_text"
+            has_commas = any("," in s for s in num_matches)
             has_currency_or_comma = any(re.search(r"[$€£¥₹,%]", s) for s in num_matches[:200])
             bad_examples = [s for s in valid_str_vals if not _looks_numeric_string(s)]
             detail = (
@@ -587,8 +588,12 @@ class DataFormatAuditor:
                     affected_pct=round((len(num_matches) / eval_n) * 100.0, 2),
                     description=f"Column '{col_name}' contains {detail} ({num_ratio * 100:.1f}% numeric-like).",
                     sample_values=(bad_examples[:2] + num_matches[:3])[: self.max_samples],
-                    recommendation="Run Data Cleaning (Tab 3) with automatic type inference to strip currency/commas and cast to numeric.",
-                    auto_fixable=True,
+                    recommendation=(
+                        "Verify the decimal and grouping separators in the CSV or TSV import preview before analysis."
+                        if has_commas
+                        else "Use Data Cleaning type inference to cast numeric text to numbers."
+                    ),
+                    auto_fixable=not has_commas,
                 )
             )
             if bad_examples:
@@ -605,8 +610,12 @@ class DataFormatAuditor:
                             f"{int(round(len(bad_examples) * scale_factor)):,} non-numeric text value(s)."
                         ),
                         sample_values=list(dict.fromkeys(bad_examples))[: self.max_samples],
-                        recommendation="Inspect and repair malformed text entries or allow Cleaning to coerce invalid entries to NaN and impute.",
-                        auto_fixable=True,
+                        recommendation=(
+                            "Verify the decimal and grouping separators and resolve malformed values before analysis."
+                            if has_commas
+                            else "Inspect and repair malformed text entries or allow Cleaning to coerce invalid entries to NaN and impute."
+                        ),
+                        auto_fixable=not has_commas,
                     )
                 )
         elif 0.15 <= num_ratio < 0.85 or (len(py_types) > 1 and "number" in py_types and "str" in py_types):

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { apiDelete, apiDownload, apiGet, apiPost, apiUpload, toErrorMessage } from '../api';
 import { BarChartSVG, CanvasScatter, HeatmapGrid } from '../components/Charts';
 import { PaginatedDataGrid, SimpleTable } from '../components/DataGrid';
+import { DelimitedNumberImport } from '../components/DelimitedNumberImport';
 import { StudioHelpButton, type HandbookSectionId } from '../components/HelpGuideModal';
 import { LiveChartGenerator } from '../components/LiveChartGenerator';
 import { MathEquationCard, type EquationEntry } from '../components/MathEquation';
@@ -520,6 +521,11 @@ export const Studio01Data: React.FC<StudioProps & { sectionMode?: 'ingestion' | 
                 <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => uploadFileNow(pendingExcel, selectedSheet)}>Load Selected Worksheet</button>
               </div>
             )}
+            <DelimitedNumberImport onLoad={(result) => {
+              onSync(result.state); bumpGrid();
+              setPendingExcel(null); setExcelSheets([]);
+              setErr(null); setMsg('Loaded the data using the previewed number format.');
+            }} />
           </div>
         )}
 
@@ -1778,6 +1784,12 @@ export const Studio04EDA: React.FC<StudioProps> = ({ ws, onSync, studioCache, se
               Analyzed {eda.n_rows_analyzed.toLocaleString()} {eda.sampled ? 'sampled rows' : 'rows'} in the {historicalEda ? 'previous' : 'current'} study.
               {eda.n_rows_available !== undefined && ` ${eda.n_rows_available.toLocaleString()} available / ${(eda.n_rows_available - eda.n_rows_analyzed).toLocaleString()} omitted; row cap ${eda.row_cap?.toLocaleString()}.`}
             </div>
+          )}
+          {!!eda.number_format_review?.length && (
+            <p className="alert alert-info" role="status">
+              Preserved as text pending number format review: {eda.number_format_review.join(', ')}.
+              Use the CSV or TSV import preview to verify decimal and grouping separators.
+            </p>
           )}
           {(eda.distributions?.length ?? 0) > 0 && (
             <div className="grid-2">

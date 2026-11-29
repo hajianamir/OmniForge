@@ -2,7 +2,7 @@ name: Windows installer
 
 # Builds the small bootstrap installer:
 #   1. regenerate the hash-pinned locks (windows / cp313)
-#   2. stage app + embeddable CPython + uv.exe + locks + OmniForge.exe shim
+#   2. stage app + CPython NuGet runtime + uv.exe + locks
 #      (scripts/build_bootstrap.py - NO PyInstaller, no C compiler)
 #   3. compile the Inno Setup wizard                      (installer/omniforge_installer_tiers.iss)
 #   4. smoke-test the payload in a *clean* venv      (tests/unit/test_capability_packs.py + a real install)
@@ -60,24 +60,15 @@ jobs:
           }
 
       # ------------------------------------------------------------- staging
-      - name: Fetch the CPython launcher images (venvlauncher.exe)
-        shell: bash
-        run: |
-          # venvlauncher.exe/venvwlauncher.exe are the official retargetable launchers.
-          curl -sSLo "$RUNNER_TEMP/python-amd64.zip" \
-            https://www.python.org/ftp/python/3.13.9/python-3.13.9-amd64.zip
-          ls -la "$RUNNER_TEMP/python-amd64.zip"
-
       - name: Stage the bootstrap payload
-        run: python scripts/build_bootstrap.py --cache "${{ runner.temp }}\bootstrap-cache" --launcher-zip "${{ runner.temp }}\python-amd64.zip"
+        run: python scripts/build_bootstrap.py --cache "$env:RUNNER_TEMP\bootstrap-cache"
 
-      - name: Verify the launcher shim is a real PE (GUI + console flavours)
-        shell: bash
+      - name: Verify the bundled interpreter creates a working venv
         run: |
-          ls -la dist/omniforge-bootstrap/runtime/python/OmniForge*.exe
-          # the launcher block must be appended (interpreter + script + args)
-          python -c "import pathlib; d=pathlib.Path('dist/omniforge-bootstrap/runtime/python/OmniForge.exe').read_bytes(); assert b'#!%APP_DIR%' in d[-256:], 'launcher block missing'; print('launcher block OK')"
-          python -c "import struct, pathlib; d=pathlib.Path('dist/omniforge-bootstrap/runtime/python/OmniForge.exe').read_bytes(); pe=struct.unpack_from('<I', d, 0x3C)[0]; print('machine', hex(struct.unpack_from('<H', d, pe+4)[0]), 'subsystem', struct.unpack_from('<H', d, pe+4+20+68)[0])"
+          & ".\dist\omniforge-bootstrap\runtime\python\python.exe" -m venv --without-pip "$env:RUNNER_TEMP\bootstrap-smoke"
+          if ($LASTEXITCODE -ne 0) { throw "Bundled CPython failed to create a venv" }
+          & "$env:RUNNER_TEMP\bootstrap-smoke\Scripts\python.exe" -c "import sys; assert sys.prefix != sys.base_prefix"
+          if ($LASTEXITCODE -ne 0) { throw "Provisioned interpreter failed" }
 
       - name: Show payload composition
         shell: bash
@@ -117,20 +108,22 @@ jobs:
       # ------------------------------------------------- real provisioning run
       - name: Provision the Simple tier into a clean directory
         run: |
-          python installer/provision.py --tier simple --app-dir dist/omniforge-bootstrap --data-dir "${{ runner.temp }}\\omniforge-simple" --status "${{ runner.temp }}\\simple.json"
-          type "%TEMP%\\simple.json"
+          python installer/provision.py --tier simple --app-dir dist/omniforge-bootstrap --data-dir "$env:RUNNER_TEMP\omniforge-simple" --status "$env:RUNNER_TEMP\simple.json"
+          if ($LASTEXITCODE -ne 0) { throw "Simple provisioning failed" }
+          Get-Content "$env:RUNNER_TEMP\simple.json"
 
-      - name: Provision the Advanced tier into a clean directory
+      - name: Provision Advanced with two optional packs
         run: |
-          python installer/provision.py --tier advanced --app-dir dist/omniforge-bootstrap --data-dir "${{ runner.temp }}\\omniforge-advanced" --status "${{ runner.temp }}\\advanced.json"
-          type "%TEMP%\\advanced.json"
+          python installer/provision.py --tier advanced --packs boosting,automl --app-dir dist/omniforge-bootstrap --data-dir "$env:RUNNER_TEMP\omniforge-advanced" --status "$env:RUNNER_TEMP\advanced.json"
+          if ($LASTEXITCODE -ne 0) { throw "Multi-pack provisioning failed" }
+          Get-Content "$env:RUNNER_TEMP\advanced.json"
 
       - name: Prove the provisioned environment runs the product
         shell: bash
         run: |
           VENV="$RUNNER_TEMP/omniforge-advanced/venv/Scripts/python.exe"
           "$VENV" -c "import sys; sys.path.insert(0,'src'); import omniforge; print('omniforge', omniforge.__version__)"
-          "$VENV" -c "import fastapi, pandas, sklearn, statsmodels; print('advanced tier imports OK')"
+          "$VENV" -c "import fastapi, pandas, sklearn, statsmodels, xgboost, optuna; print('advanced and both optional packs imported')"
 
       # ---------------------------------------------------------------- Inno
       - name: Install Inno Setup 6
@@ -157,14 +150,57 @@ jobs:
             exit 1
           fi
 
-      - name: Silent-install smoke test
+      - name: Native install, launch, repair, reinstall, and uninstall
         run: |
-          $EXE = Get-ChildItem dist\installer\*.exe | Select-Object -First 1
-          Start-Process -FilePath $EXE.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=${{ runner.temp }}\OmniForgeTest","/LOG=${{ runner.temp }}\install.log" -Wait
-          Get-Content "${{ runner.temp }}\install.log" -Tail 40
-          Test-Path "${{ runner.temp }}\OmniForgeTest\runtime\python\OmniForge.exe"
-          Test-Path "${{ runner.temp }}\OmniForgeTest\runtime\uv.exe"
-          Test-Path "${{ runner.temp }}\OmniForgeTest\locks\advanced.lock"
+          $setup = (Get-ChildItem dist\installer\*.exe | Select-Object -First 1).FullName
+          $target = "$env:RUNNER_TEMP\OmniForge Smoke"
+          $profile = "$env:LOCALAPPDATA\OmniForge"
+          $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\OmniForge Smoke"
+          $installArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TYPE=advanced", "/TASKS=startmenu", "/DIR=""$target""", "/GROUP=""OmniForge Smoke""", "/LOG=""$env:RUNNER_TEMP\omniforge-setup.log""")
+          function Invoke-CheckedProcess($file, $parameters) {
+            $process = Start-Process -FilePath $file -ArgumentList $parameters -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "$file failed with exit code $($process.ExitCode)" }
+          }
+          function Confirm-Installed {
+            foreach ($path in @("$target\omniforge.py", "$profile\venv\Scripts\python.exe", "$profile\provision.json")) {
+              if (!(Test-Path -LiteralPath $path)) { throw "Installation omitted $path" }
+            }
+          }
+          Invoke-CheckedProcess $setup $installArgs
+          Confirm-Installed
+          $shell = New-Object -ComObject WScript.Shell
+          try {
+            $apiShortcut = "$menu\OmniForge REST API.lnk"
+            if (!(Test-Path -LiteralPath $apiShortcut)) { throw "API shortcut missing" }
+            $shortcut = $shell.CreateShortcut($apiShortcut)
+            if ($shortcut.TargetPath -ne "$profile\venv\Scripts\python.exe") { throw "Unexpected API shortcut target" }
+            Start-Process -FilePath $shortcut.TargetPath -ArgumentList "$($shortcut.Arguments) --api-port 18701 --no-browser" -WorkingDirectory $shortcut.WorkingDirectory
+            $healthy = $false
+            foreach ($attempt in 1..30) {
+              try {
+                if ((Invoke-WebRequest -Uri "http://127.0.0.1:18701/health" -TimeoutSec 2).StatusCode -eq 200) {
+                  $healthy = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Seconds 2
+              }
+            }
+            if (!$healthy) { throw "Packaged API did not start through its installed shortcut" }
+          } finally {
+            Get-NetTCPConnection -LocalPort 18701 -State Listen -ErrorAction SilentlyContinue |
+              Select-Object -ExpandProperty OwningProcess -Unique | Stop-Process -Force
+          }
+          $repair = $shell.CreateShortcut("$menu\Repair OmniForge installation.lnk")
+          if (!$repair.TargetPath) { throw "Repair shortcut missing" }
+          Invoke-CheckedProcess $repair.TargetPath $repair.Arguments
+          Confirm-Installed
+          Invoke-CheckedProcess $setup $installArgs
+          Confirm-Installed
+          $uninstaller = (Get-ChildItem -LiteralPath $target -Filter "unins*.exe" | Select-Object -First 1).FullName
+          Invoke-CheckedProcess $uninstaller @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+          if ((Test-Path -LiteralPath "$target\omniforge.py") -or (Test-Path -LiteralPath "$profile\venv") -or
+              (Test-Path -LiteralPath "$menu\OmniForge REST API.lnk")) { throw "Uninstall left managed files or shortcuts" }
 
       # ------------------------------------------------------------- artifacts
       - name: Write SHA256SUMS

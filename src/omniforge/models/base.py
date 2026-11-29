@@ -33,7 +33,7 @@ from omniforge.core.exceptions import (
 from omniforge.core.logging import get_logger
 from omniforge.core.security import ArtifactSigner, EncryptionManager, safe_joblib_load_bytes
 from omniforge.core.types import ModelMetadata, TaskType
-from omniforge.core.utils import set_global_seed
+from omniforge.core.utils import model_supports_class_probabilities, set_global_seed
 
 _MODEL_HMAC_CONTEXT = b"omniforge:model:v1"
 
@@ -145,6 +145,14 @@ class BaseOmniForgeModel(ABC):
         self._check_is_fitted()
         X_arr, _ = self._prepare_X(X, fitting=False)
         return np.asarray(self._predict_proba(X_arr, **kwargs), dtype=float)
+
+    @property
+    def supports_class_probabilities(self) -> bool:
+        """Whether the model supplies probabilities beyond the legacy hard-label fallback."""
+        return (
+            type(self).predict_proba is not BaseOmniForgeModel.predict_proba
+            or type(self)._predict_proba is not BaseOmniForgeModel._predict_proba
+        )
 
     def score(self, X: pd.DataFrame | np.ndarray, y: pd.Series | np.ndarray) -> float:
         """Compute default scikit-learn compatible score (accuracy or R^2)."""
@@ -460,7 +468,9 @@ class BaseOmniForgeModel(ABC):
 
     def _predict_proba(self, X: np.ndarray, **kwargs: Any) -> np.ndarray:
         """Default probability projection from discrete predictions when native probabilities are unavailable."""
-        preds = self._predict(X, **kwargs)
+        return self._probabilities_from_predictions(self._predict(X, **kwargs))
+
+    def _probabilities_from_predictions(self, preds: np.ndarray) -> np.ndarray:
         classes = self.classes_ if self.classes_ is not None else np.unique(preds)
         proba = np.zeros((len(preds), len(classes)), dtype=float)
         for idx, cls_val in enumerate(classes):
@@ -477,6 +487,10 @@ class SklearnEstimatorAdapter(BaseOmniForgeModel):
     @property
     def estimator(self) -> Any:
         return self._estimator
+
+    @property
+    def supports_class_probabilities(self) -> bool:
+        return model_supports_class_probabilities(self._estimator)
 
     def __init__(
         self,
@@ -505,29 +519,74 @@ class SklearnEstimatorAdapter(BaseOmniForgeModel):
             # Some external estimator adapters publish classes or schema without
             # implementing sklearn validation. Preserve their fitted protocol.
             self.is_fitted_ = classes is not None or hasattr(estimator, "feature_names_in_")
-        self._cat_columns_ = []
-        self._cat_mappings_ = {}
-        feat_in = getattr(estimator, "feature_names_in_", None)
-        if feat_in is not None:
-            self.feature_names_ = [str(c) for c in feat_in]
-            self.metadata_.feature_names = list(self.feature_names_)
-        if classes is not None:
-            self.classes_ = np.asarray(classes)
+        self._sync_fitted_metadata()
 
-    def _to_est_input(self, X: np.ndarray) -> pd.DataFrame | np.ndarray:
+    def _sync_fitted_metadata(self) -> None:
         names = getattr(self._estimator, "feature_names_in_", None)
-        if names is not None and X.ndim == 2 and X.shape[1] == len(names):
+        self.feature_names_ = [str(name) for name in names] if names is not None else []
+        self.metadata_.feature_names = list(self.feature_names_)
+        classes = getattr(self._estimator, "classes_", None)
+        self.classes_ = np.asarray(classes) if classes is not None else None
+        self.metadata_.classes = self.classes_.tolist() if self.classes_ is not None else []
+        n_features = getattr(self._estimator, "n_features_in_", None)
+        if n_features is not None:
+            self.n_features_in_ = int(n_features)
+            self.metadata_.training_features = self.n_features_in_
+
+    def _to_est_input(self, X: pd.DataFrame | np.ndarray) -> pd.DataFrame | np.ndarray:
+        names = getattr(self._estimator, "feature_names_in_", None)
+        if names is None:
+            return X
+        if isinstance(X, pd.DataFrame):
+            # Serving canaries may use the same named features in a different order.
+            if X.columns.is_unique and len(X.columns) == len(names) and set(X.columns) == set(names):
+                return X.loc[:, names]
+        elif X.ndim == 2 and X.shape[1] == len(names):
             return pd.DataFrame(X, columns=names)
         return X
 
-    def _fit(self, X: np.ndarray, y: np.ndarray | None, **kwargs: Any) -> None:
-        self._estimator.fit(X, y)
+    def fit(
+        self, X: pd.DataFrame | np.ndarray, y: pd.Series | np.ndarray | None = None, **kwargs: Any
+    ) -> SklearnEstimatorAdapter:
+        """Fit on native inputs so the wrapped pipeline owns preprocessing."""
+        self.is_fitted_ = False
+        start = time.perf_counter()
+        try:
+            self._fit(X, y, **kwargs)
+        except Exception as exc:
+            raise ModelTrainingError(
+                f"Training failed for model '{self.name}' ({self.model_family}).",
+                suggestions=["Verify the wrapped estimator's input and target requirements."],
+            ) from exc
+        self._sync_fitted_metadata()
+        if getattr(self, "_constructor_params", {}).get("task_type") is None and self.classes_ is not None:
+            self.task_type = (
+                TaskType.BINARY_CLASSIFICATION if len(self.classes_) <= 2 else TaskType.MULTICLASS_CLASSIFICATION
+            )
+        self.metadata_.task_type = self.task_type
+        self.metadata_.training_rows = len(X)
+        self.metadata_.training_duration_seconds = round(time.perf_counter() - start, 6)
+        self.is_fitted_ = True
+        return self
 
-    def _predict(self, X: np.ndarray, **kwargs: Any) -> np.ndarray:
-        return np.asarray(self._estimator.predict(self._to_est_input(X)))
+    def predict(self, X: pd.DataFrame | np.ndarray, **kwargs: Any) -> np.ndarray:
+        self._check_is_fitted()
+        return self._predict(X, **kwargs)
 
-    def _predict_proba(self, X: np.ndarray, **kwargs: Any) -> np.ndarray:
+    def predict_proba(self, X: pd.DataFrame | np.ndarray, **kwargs: Any) -> np.ndarray:
+        self._check_is_fitted()
+        return self._predict_proba(X, **kwargs)
+
+    def _fit(
+        self, X: pd.DataFrame | np.ndarray, y: pd.Series | np.ndarray | None, **kwargs: Any
+    ) -> None:
+        self._estimator.fit(X, y, **kwargs)
+
+    def _predict(self, X: pd.DataFrame | np.ndarray, **kwargs: Any) -> np.ndarray:
+        return np.asarray(self._estimator.predict(self._to_est_input(X), **kwargs))
+
+    def _predict_proba(self, X: pd.DataFrame | np.ndarray, **kwargs: Any) -> np.ndarray:
         if hasattr(self._estimator, "predict_proba"):
-            return np.asarray(self._estimator.predict_proba(self._to_est_input(X)), dtype=float)
-        return super()._predict_proba(X, **kwargs)
+            return np.asarray(self._estimator.predict_proba(self._to_est_input(X), **kwargs), dtype=float)
+        return self._probabilities_from_predictions(self._predict(X, **kwargs))
 

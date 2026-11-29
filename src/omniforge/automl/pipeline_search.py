@@ -105,6 +105,10 @@ class _ChampionEstimator(BaseEstimator):
     def classes_(self) -> np.ndarray | None:
         return self.model.classes_
 
+    @property
+    def supports_class_probabilities(self) -> bool:
+        return self.model.supports_class_probabilities
+
 
 class AutoMLPipelineSearch:
     """AutoML search with Stratified, Group, and TimeSeriesSplit CV.

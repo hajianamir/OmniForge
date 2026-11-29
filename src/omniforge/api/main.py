@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -56,6 +56,7 @@ from omniforge.core.security import RequestBodySizeLimitMiddleware, SlidingWindo
 from omniforge.core.types import ModelStage, Principal
 from omniforge.core.utils import to_json_object, to_json_safe
 from omniforge.data.cleaning import DataCleaner
+from omniforge.data.number_parsing import Delimiter, NumberConvention
 from omniforge.data.quality import DataQualityProfiler
 from omniforge.domains import default_domain_registry
 from omniforge.eda.automated_eda import AutomatedEDA
@@ -156,7 +157,7 @@ def create_app() -> FastAPI:
     from omniforge.api.workbench import (
         get_tenant_registry,
         parse_model_stage,
-        parse_tabular_upload,
+        parse_tabular_upload_with_numbers,
         read_upload_bounded,
     )
     from omniforge.api.workbench import router as workbench_router
@@ -365,11 +366,18 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/data/upload", tags=["Data"])
     async def upload_dataset(
         file: UploadFile = File(...),
+        number_convention: NumberConvention | None = Form(default=None),
+        delimiter: Delimiter = Form(default="file_default"),
+        preview_only: bool = Form(default=False),
         _principal: Principal = Depends(require_permission("data:write")),
     ) -> dict[str, Any]:
         raw = await read_upload_bounded(file)
         fname = (file.filename or "upload.csv").lower()
-        df = parse_tabular_upload(raw, fname)
+        df, findings = parse_tabular_upload_with_numbers(
+            raw, fname, number_convention=number_convention, delimiter=delimiter, preview_only=preview_only,
+        )
+        if preview_only:
+            return to_json_object({"rows": len(df), "columns": len(df.columns), "number_parsing": findings})
         cop_lock, cop_agent = _get_api_copilot(_principal)
         with cop_lock:
             cop_agent.load_dataframe(df, name=fname)
@@ -379,6 +387,7 @@ def create_app() -> FastAPI:
                 "filename": file.filename,
                 "rows": len(df),
                 "columns": list(df.columns),
+                "number_parsing": findings,
                 "quality": quality.model_dump(),
             }
         )

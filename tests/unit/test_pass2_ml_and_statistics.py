@@ -120,7 +120,7 @@ def test_metrics_evaluator_multiclass_partial_fold_and_single_row_regression() -
             [0.05, 0.10, 0.85],
         ]
     )
-    m = MetricsEvaluator.classification_metrics(y_true, y_pred, y_proba)
+    m = MetricsEvaluator.classification_metrics(y_true, y_pred, y_proba, classes=[0, 1, 2])
     assert m["accuracy"] == 1.0
     assert "log_loss" in m and m["log_loss"] < 0.2
     # Must NOT have treated 3-column y_proba[:, 1] as binary P(y == 2)

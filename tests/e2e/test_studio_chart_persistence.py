@@ -398,7 +398,7 @@ def test_messy_excel_workbook_produces_charts_across_studios() -> None:
         ["Region", "Revenue_USD", "Operating_Cost", "Defect_Rate", "Risk_Band"],
     ]
     for i in range(45):
-        rev = "-" if i == 3 else f"${1200 + i * 35:,.2f}"
+        rev = "-" if i == 3 else 1200 + i * 35
         cost = "#N/A" if i == 7 else f"{640 + (i % 11) * 28:,.1f}"
         defect = f"{1.5 + (i % 6) * 0.8:.2f}%"
         band = ["Low", "Medium", "High"][i % 3]
@@ -409,6 +409,8 @@ def test_messy_excel_workbook_produces_charts_across_studios() -> None:
     with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
         pd.DataFrame({"note": ["cover"]}).to_excel(writer, sheet_name="Cover", index=False)
         pd.DataFrame(rows).to_excel(writer, sheet_name="Telemetry_Data", index=False, header=False)
+        for cell in writer.sheets["Telemetry_Data"]["B"][3:]:
+            cell.number_format = '"$"#,##0.00'
     excel_bytes = excel_buf.getvalue()
 
     up = client.post(

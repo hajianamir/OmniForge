@@ -2,14 +2,13 @@
 ; OmniForge v4.0.0 — Tiered / Component-Based Windows Installer (Inno Setup 6)
 ;
 ; Small installer + on-demand provisioning:
-;   * payload  = app code + embeddable CPython + uv.exe + locks/*.lock   (~55-75 MB)
+;   * payload  = app code + CPython NuGet runtime + uv.exe + locks/*.lock
 ;   * wizard   = Simple / Advanced / Everything, plus per-pack checkboxes
 ;   * install  = provision.py bootstraps a private venv and installs ONLY the
 ;                selected packs (reusing local wheels first, downloading the rest)
 ;
 ; Two launch flavours are supported (choose with /DLaunchMode=...):
-;   LaunchMode=py    (DEFAULT)  no PyInstaller step; the app is started through the bundled
-;                                embeddable CPython:  OmniForge.exe  =  shim -> runtime\python
+;   LaunchMode=py    (DEFAULT)  shortcuts call the provisioned Python with the application script
 ;   LaunchMode=exe              ships a PyInstaller build (build_exe.bat --onedir) as
 ;                                dist\OmniForge\OmniForge.exe and installs that instead
 ;
@@ -44,7 +43,7 @@
 ; carries LICENSE.txt (a twin of LICENSE). Guarding the wrong twin is how "Line 73: Could not
 ; read ...app\LICENSE.txt" slips past a guard that still passes on app\LICENSE.
 #ifnexist StagingDir + "\app\LICENSE.txt"
-  #error "Bootstrap payload is missing or stale (no app\LICENSE.txt). Re-run build_installer.bat, or: python scripts\build_bootstrap.py --launcher-zip python-3.13.9-amd64.zip"
+  #error "Bootstrap payload is missing or stale (no app\LICENSE.txt). Re-run build_installer.bat, or: python scripts\build_bootstrap.py"
 #endif
 #ifnexist StagingDir + "\app\omniforge.py"
   #error "Payload is incomplete: app\omniforge.py not found. Re-run scripts\build_bootstrap.py."
@@ -56,13 +55,11 @@
   #error "Payload is incomplete: locks\advanced.lock not found. Run scripts\build_locks.py, then scripts\build_bootstrap.py."
 #endif
 
-; Where the user-facing executable ends up, per launch mode.
-;   py  -> the shim ships inside the runtime folder (next to python3XX.dll)
-;   exe -> the PyInstaller build sits at the app root
+#define VenvPython "{localappdata}\OmniForge\venv\Scripts\python.exe"
 #if LaunchMode == "exe"
   #define MyAppExePath "{app}\" + MyAppExeName
 #else
-  #define MyAppExePath "{app}\runtime\python\" + MyAppExeName
+  #define MyAppExePath VenvPython
 #endif
 
 [Setup]
@@ -84,7 +81,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-UninstallDisplayIcon={#MyAppExePath}
+UninstallDisplayIcon={app}\packaging\assets\omniforge.ico
 DisableProgramGroupPage=yes
 ; The provisioning step downloads from PyPI; the uninstaller must not delete user data.
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
@@ -97,35 +94,35 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 ; Tier selection (radio buttons on the "Select Components" page)
 ; ------------------------------------------------------------------------------
 [Types]
-Name: "simple";     Description: "Simple  -  Studio 01-05 + diagnostics (fallback backends, ~0.8 GB)"
+Name: "simple";     Description: "Simple  -  command-line and Python analytics (no web server)"
 Name: "advanced";   Description: "Advanced  -  all core studios incl. the API/workbench server (~0.9 GB)"
 Name: "everything"; Description: "Everything  -  Advanced + every native backend (PyTorch, XGBoost, CV, NLP...)"
+Name: "custom";     Description: "Custom  -  choose Workbench and optional capability packs"; Flags: iscustom
 
 ; ------------------------------------------------------------------------------
-; Packs. `Types:` decides which tier preselects the pack; `Flags: unchecked`
-; means optional packs stay off unless the user ticks them.
+; The three base analytics packs are always selected. Any optional backend requires Advanced.
 ; ------------------------------------------------------------------------------
 [Components]
-Name: "core_runtime"; Description: "Core runtime  (numpy, pandas, scipy, scikit-learn, pydantic...)"; Types: simple advanced everything; Flags: fixed
-Name: "statistics";   Description: "Forecasting & advanced statistics  (statsmodels)";                    Types: simple advanced everything
-Name: "data_io";      Description: "Fast data connectors  (Parquet, DuckDB, SQL, XML)";                    Types: simple advanced everything
-Name: "reporting";    Description: "Executive reporting  (PDF, DOCX, PPTX, XLSX, IPYNB)";                  Types: simple advanced everything
-Name: "api_server";   Description: "Workbench server  (FastAPI + uvicorn + JWT/RBAC)";                     Types: advanced everything
+Name: "core_runtime"; Description: "Core runtime  (numpy, pandas, scipy, scikit-learn, pydantic...)"; Types: simple advanced everything custom; Flags: fixed
+Name: "statistics";   Description: "Forecasting & advanced statistics  (statsmodels)";              Types: simple advanced everything custom; Flags: fixed
+Name: "data_io";      Description: "Fast data connectors  (Parquet, DuckDB, SQL, XML)";              Types: simple advanced everything custom; Flags: fixed
+Name: "reporting";    Description: "Executive reporting  (PDF, DOCX, PPTX, XLSX, IPYNB)";            Types: simple advanced everything custom; Flags: fixed
+Name: "api_server";   Description: "Workbench server  (FastAPI + uvicorn + JWT/RBAC)";               Types: advanced everything custom
 
-Name: "boosting";     Description: "Gradient boosting  (XGBoost / LightGBM / CatBoost, ~260 MB)";        Types: everything; Flags: unchecked
-Name: "deep";         Description: "Deep learning  (PyTorch, ~2.8 GB installed)";                        Types: everything; Flags: unchecked
-Name: "vision";       Description: "Computer vision  (OpenCV + scikit-image, ~180 MB)";                   Types: everything; Flags: unchecked
-Name: "nlp";          Description: "NLP toolkit  (NLTK / spaCy / gensim, ~220 MB)";                      Types: everything; Flags: unchecked
-Name: "foundation";   Description: "Foundation models  (transformers, CLIP, YOLO, ~1.5 GB)";             Types: everything; Flags: unchecked
-Name: "automl";       Description: "Extra AutoML backends  (Optuna / FLAML, ~40 MB)";                     Types: everything; Flags: unchecked
-Name: "responsible";  Description: "Explainability & carbon  (SHAP + codecarbon, ~90 MB)";              Types: everything; Flags: unchecked
+Name: "boosting";     Description: "Gradient boosting  (XGBoost / LightGBM / CatBoost, ~260 MB)";        Types: everything
+Name: "deep";         Description: "Deep learning  (PyTorch, ~2.8 GB installed)";                        Types: everything
+Name: "vision";       Description: "Computer vision  (OpenCV + scikit-image, ~180 MB)";                   Types: everything
+Name: "nlp";          Description: "NLP toolkit  (NLTK / spaCy / gensim, ~220 MB)";                      Types: everything
+Name: "foundation";   Description: "Foundation models  (transformers, CLIP, YOLO, ~1.5 GB)";             Types: everything
+Name: "automl";       Description: "Extra AutoML backends  (Optuna / FLAML, ~40 MB)";                     Types: everything
+Name: "responsible";  Description: "Explainability & carbon  (SHAP + codecarbon, ~90 MB)";              Types: everything
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: checkedonce
 Name: "startmenu";   Description: "Create Start Menu shortcuts"; GroupDescription: "Additional shortcuts:"; Flags: checkedonce
 
 ; ------------------------------------------------------------------------------
-; Payload: application code + embeddable Python + uv + lock files. NOT the wheels.
+; Payload: application code + CPython + uv + lock files. NOT the wheels.
 ; ------------------------------------------------------------------------------
 [Files]
 ; Application payload staged by scripts/build_bootstrap.py
@@ -135,9 +132,7 @@ Source: "{#StagingDir}\app\*"; DestDir: "{app}"; Flags: ignoreversion recursesub
 ; PyInstaller desktop build (produced by build_exe.bat --onedir)
 Source: "..\dist\OmniForge\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 #endif
-; LaunchMode=py needs no extra payload: the shim lives in runtime\python (staged already) so the
-; Windows loader finds python3XX.dll next to it.
-; Embeddable CPython 3.13 (pinned: the lock files target cp313)
+; CPython 3.13 (pinned: the lock files target cp313)
 Source: "{#StagingDir}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Hash-pinned lock files (one per tier)
 Source: "{#StagingDir}\locks\*.lock"; DestDir: "{app}\locks"; Flags: ignoreversion
@@ -147,28 +142,28 @@ Source: "{#StagingDir}\locks\*.lock"; DestDir: "{app}\locks"; Flags: ignoreversi
 Source: "{#StagingDir}\app\.env.example"; DestDir: "{app}"; DestName: ".env"; Flags: onlyifdoesntexist
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{#MyAppExePath}"; IconFilename: "{app}\packaging\assets\omniforge.ico"; Tasks: startmenu
-Name: "{group}\{#MyAppName} REST API"; Filename: "{#MyAppExePath}"; Parameters: "--mode api"; IconFilename: "{app}\packaging\assets\omniforge.ico"; Tasks: startmenu
-Name: "{group}\Repair {#MyAppName} installation"; Filename: "{app}\runtime\python\python.exe"; Parameters: """{app}\installer\provision.py"" --repair --tier {code:GetTierArgument} --packs ""{code:GetPackList}"" --app-dir ""{app}"""; Tasks: startmenu
+Name: "{group}\{#MyAppName}"; Filename: "{#MyAppExePath}"; Parameters: "{code:GetAppLaunchArguments}"; WorkingDir: "{app}"; IconFilename: "{app}\packaging\assets\omniforge.ico"; Components: api_server; Tasks: startmenu
+Name: "{group}\{#MyAppName} REST API"; Filename: "{#MyAppExePath}"; Parameters: "{code:GetAppLaunchArguments|--mode api}"; WorkingDir: "{app}"; IconFilename: "{app}\packaging\assets\omniforge.ico"; Components: api_server; Tasks: startmenu
+Name: "{group}\{#MyAppName} command-line help"; Filename: "{#VenvPython}"; Parameters: """{app}\omniforge.py"" --console-help"; WorkingDir: "{app}"; Components: not api_server; Tasks: startmenu
+Name: "{group}\Repair {#MyAppName} installation"; Filename: "{app}\runtime\python\python.exe"; Parameters: """{app}\installer\provision.py"" --repair --tier {code:GetTierArgument} --packs ""{code:GetPackList}"" --app-dir ""{app}"" {code:GetExtraArgs}"; WorkingDir: "{app}"; Tasks: startmenu
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"; Tasks: startmenu
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{#MyAppExePath}"; IconFilename: "{app}\packaging\assets\omniforge.ico"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{#MyAppExePath}"; Parameters: "{code:GetAppLaunchArguments}"; WorkingDir: "{app}"; IconFilename: "{app}\packaging\assets\omniforge.ico"; Components: api_server; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{#VenvPython}"; Parameters: """{app}\omniforge.py"" --console-help"; WorkingDir: "{app}"; Components: not api_server; Tasks: desktopicon
 
-; ------------------------------------------------------------------------------
-; Provisioning runs after the files land; the installer window stays responsive.
-; `--wheelhouse` (optional) enables a fully offline install from a share.
-; ------------------------------------------------------------------------------
+; Legacy embedded-runtime files would override the NuGet interpreter's import configuration.
+[InstallDelete]
+Type: files; Name: "{app}\runtime\python\python313._pth"
+Type: files; Name: "{app}\runtime\python\OmniForge.exe"
+Type: files; Name: "{app}\runtime\python\OmniForge-CLI.exe"
+Type: files; Name: "{app}\runtime\python\OmniForge.cmd"
+
 [Run]
-Filename: "{app}\runtime\python\python.exe"; \
-  Parameters: """{app}\installer\provision.py"" --tier {code:GetTierArgument} --packs ""{code:GetPackList}"" --app-dir ""{app}"" --status ""{tmp}\omniforge_provision.json"" {code:GetExtraArgs}"; \
-  StatusMsg: "Installing the selected OmniForge capability packs (this may download from PyPI)..."; \
-  Flags: waituntilterminated runhidden; \
-  Check: NeedProvisioning
+Filename: "{#MyAppExePath}"; Parameters: "{code:GetAppLaunchArguments}"; WorkingDir: "{app}"; Description: "Launch {#MyAppName}"; Components: api_server; Flags: nowait postinstall skipifsilent; Check: NeedProvisioning
 
-; Both launch modes point at {#MyAppExePath}; in py mode the shim starts the venv-backed app.
-Filename: "{#MyAppExePath}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
-
-[UninstallRun]
-Filename: "{app}\runtime\python\python.exe"; Parameters: "-c ""import shutil,os;shutil.rmtree(os.path.join(os.environ.get('LOCALAPPDATA',''),'OmniForge','venv'),ignore_errors=True)"""; Flags: runhidden
+[UninstallDelete]
+Type: filesandordirs; Name: "{localappdata}\OmniForge\venv"
+Type: filesandordirs; Name: "{localappdata}\OmniForge\venv.prev"
+Type: files; Name: "{localappdata}\OmniForge\provision.json"
 
 [Code]
 var
@@ -183,6 +178,17 @@ begin
     Result := 'advanced'
   else
     Result := 'simple';
+end;
+
+function GetAppLaunchArguments(Param: String): String;
+begin
+#if LaunchMode == "exe"
+  Result := Param;
+#else
+  Result := '"' + ExpandConstant('{app}\omniforge.py') + '"';
+  if Param <> '' then
+    Result := Result + ' ' + Param;
+#endif
 end;
 
 { Optional packs are passed individually so the provisioner installs exactly what
@@ -209,11 +215,10 @@ begin
   Result := '';
   if WheelhouseEdit <> nil then
     if Trim(WheelhouseEdit.Text) <> '' then
-      Result := '--wheels "' + Trim(WheelhouseEdit.Text) + '"';
+      Result := '--offline --wheels "' + Trim(WheelhouseEdit.Text) + '"';
 end;
 
-{ Provisioning runs for interactive AND silent installs (an unattended install must still be
-  usable). For a files-only copy, compile with /DNoProvision=1. }
+{ Provisioning runs for interactive and silent installs. }
 function NeedProvisioning: Boolean;
 begin
 #ifdef NoProvision
@@ -221,6 +226,24 @@ begin
 #else
   Result := True;
 #endif
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Args: String;
+  ExitCode: Integer;
+begin
+  if (CurStep <> ssPostInstall) or not NeedProvisioning then
+    Exit;
+  WizardForm.StatusLabel.Caption := 'Installing the selected OmniForge capability packs...';
+  Args := '"' + ExpandConstant('{app}\installer\provision.py') + '" --tier ' +
+    GetTierArgument('') + ' --packs "' + GetPackList('') + '" --app-dir "' +
+    ExpandConstant('{app}') + '" ' + GetExtraArgs('');
+  if not Exec(ExpandConstant('{app}\runtime\python\python.exe'), Args, ExpandConstant('{app}'),
+    SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    RaiseException('Could not start OmniForge provisioning. Windows error: ' + IntToStr(ExitCode));
+  if ExitCode <> 0 then
+    RaiseException('OmniForge capability provisioning failed (exit code ' + IntToStr(ExitCode) + ').');
 end;
 
 procedure InitializeWizard;
@@ -233,6 +256,7 @@ begin
     False, '');
   WheelhousePage.Add('');
   WheelhouseEdit := WheelhousePage.Edits[0];
+  WheelhouseEdit.Text := ExpandConstant('{param:WHEELHOUSE|}');
 end;
 
 { Refuse to continue when the user picked an online install but nothing can reach PyPI.
@@ -240,6 +264,12 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
+  if (CurPageID = wpSelectComponents) and not IsComponentSelected('api_server') and
+    (GetPackList('') <> '') then begin
+    MsgBox('Optional capability packs require the Workbench server component.', mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
   if (WheelhousePage <> nil) and (CurPageID = WheelhousePage.ID) then begin
     if (Trim(WheelhouseEdit.Text) = '') then
       if MsgBox('No wheelhouse was selected, so the selected packs will be downloaded from PyPI and ' +

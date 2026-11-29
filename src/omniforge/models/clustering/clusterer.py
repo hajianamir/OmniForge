@@ -155,7 +155,7 @@ class ClusteringEngine(BaseOmniForgeModel):
             work = X.reindex(columns=self._profile_input_columns_).copy()
             cat_cols = [c for c in work.columns if c not in num_cols]
             for c in num_cols:
-                col_vals = pd.to_numeric(work[c], errors="coerce").replace([np.inf, -np.inf], np.nan)
+                col_vals = pd.to_numeric(work[c], errors="coerce").astype(float).replace([np.inf, -np.inf], np.nan)
                 if fit_scaler:
                     med = float(col_vals.median()) if col_vals.notna().any() else 0.0
                     self._col_medians_[str(c)] = med
@@ -680,7 +680,8 @@ class ClusteringEngine(BaseOmniForgeModel):
 
         rng = np.random.default_rng(random_state)
         if num_cols:
-            num_raw = df[num_cols].fillna(df[num_cols].median()).to_numpy(dtype=float)
+            numeric = df[num_cols].astype(float)
+            num_raw = numeric.fillna(numeric.median()).to_numpy()
             mu = num_raw.mean(axis=0)
             sd = np.where(num_raw.std(axis=0) > 1e-12, num_raw.std(axis=0), 1.0)
             X_num = (num_raw - mu) / sd

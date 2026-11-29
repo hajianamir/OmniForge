@@ -93,7 +93,7 @@ class ProvisionPlan:
     requirements: list[str]
     python_exe: Path
     uv_exe: Path
-    lock_file: Path | None
+    lock_files: tuple[Path, ...]
     wheelhouse: Path | None = None
     index_url: str | None = None
     offline: bool = False
@@ -102,7 +102,7 @@ class ProvisionPlan:
 
 
 def _candidate_pythons(app_dir: Path) -> list[Path]:
-    """Bundled embeddable runtime first, then a discovered system interpreter."""
+    """Bundled runtime first, then a discovered system interpreter."""
     out = [
         app_dir / "runtime" / "python" / "python.exe",
         app_dir / "runtime" / "python.exe",
@@ -134,7 +134,7 @@ def find_python(app_dir: Path) -> Path:
         if len(parts) == 2 and tuple(int(p) for p in parts) >= MIN_PYTHON:
             return cand
     raise FileNotFoundError(
-        "No compatible Python interpreter found. The installer must ship the embeddable runtime "
+        "No compatible Python interpreter found. The installer must ship the bundled CPython runtime "
         "in <app>\\runtime\\python\\ or the machine needs Python 3.12+."
     )
 
@@ -148,26 +148,28 @@ def find_uv(app_dir: Path) -> Path | None:
     return Path(found) if found else None
 
 
-def _lock_for(tier: str, app_dir: Path, requested: list[str]) -> Path | None:
-    """Pick the lock file that matches the selection.
-
-    Resolution order:
-      1. ``pack-<id>.lock`` when exactly ONE optional pack was requested on top of the tier
-         (this is the "install this capability from inside the app" path);
-      2. ``<tier>.lock`` — the tier preset (which already includes everything in that tier);
-      3. ``everything.lock`` — last-resort superset, still hash-pinned.
-    """
-    base = app_dir / LOCK_DIR
-    optional = [p for p in requested if p in OPTIONAL_PACKS]
-    candidates: list[str] = []
-    if len(optional) == 1:
-        candidates.append(f"pack-{optional[0]}.lock")
-    candidates.extend([f"{tier}.lock", "everything.lock"])
-    for name in candidates:
-        cand = base / name
-        if cand.is_file():
-            return cand
-    return None
+def _lock_files(tier: Tier, app_dir: Path, requested: list[str]) -> tuple[Path, ...]:
+    """Select only locks compiled for the requested profile."""
+    optional = set(requested)
+    unknown = optional.difference(OPTIONAL_PACKS)
+    if unknown:
+        raise ValueError(f"Unknown optional capability packs: {', '.join(sorted(unknown))}")
+    if tier == "simple" and optional:
+        raise ValueError("Optional capability packs require the Advanced or Everything tier.")
+    names: tuple[str, ...]
+    if tier == "everything" or optional == set(OPTIONAL_PACKS):
+        names = ("everything.lock",)
+    elif optional:
+        # Each pack lock includes Advanced. Supply all selected locks to one exact sync
+        # so no invocation removes another pack, and uv can reject incompatible pins.
+        names = tuple(f"pack-{pack_id}.lock" for pack_id in OPTIONAL_PACKS if pack_id in optional)
+    else:
+        names = (f"{tier}.lock",)
+    paths = tuple(app_dir / LOCK_DIR / name for name in names)
+    missing = [path.name for path in paths if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing lock files for the selected profile: {', '.join(missing)}")
+    return paths
 
 
 def _tier(value: str) -> Tier:
@@ -188,10 +190,10 @@ def build_plan(args: argparse.Namespace) -> ProvisionPlan:
         data_dir = Path.home() / ".omniforge" / "desktop"
     requested = [p.strip() for p in (args.packs or "").split(",") if p.strip()]
     tier = _tier(args.tier)
+    locks = _lock_files(tier, app_dir, requested)
     packs = resolve_selection(tier, requested)
     python_exe = find_python(app_dir)
     uv_exe = find_uv(app_dir)
-    lock = _lock_for(args.tier, app_dir, requested)
     wheelhouse = Path(args.wheels).resolve() if args.wheels else None
     return ProvisionPlan(
         app_dir=app_dir,
@@ -201,7 +203,7 @@ def build_plan(args: argparse.Namespace) -> ProvisionPlan:
         requirements=requirements_for(packs),
         python_exe=python_exe,
         uv_exe=uv_exe or Path("uv"),
-        lock_file=lock,
+        lock_files=locks,
         wheelhouse=wheelhouse,
         index_url=args.index_url,
         offline=bool(args.offline),
@@ -253,8 +255,18 @@ def create_venv(plan: ProvisionPlan) -> Path:
     venv_dir = plan.data_dir / VENV_DIR
     python_in_venv = venv_dir / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
     if python_in_venv.is_file():
-        log(f"Reusing existing environment: {venv_dir}")
-        return venv_dir
+        try:
+            probe = subprocess.run(
+                [str(python_in_venv), "-I", "-S", "-c", "import sys; print(sys._base_executable)"],
+                capture_output=True, text=True, timeout=20, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        else:
+            if probe.returncode == 0 and Path(probe.stdout.strip()).resolve() == plan.python_exe.resolve():
+                log(f"Reusing existing environment: {venv_dir}")
+                return venv_dir
+        log("Rebuilding the private environment for the current interpreter.", level="WARN")
     if venv_dir.exists():
         shutil.rmtree(venv_dir, ignore_errors=True)
     log(f"Creating private environment at {venv_dir}")
@@ -282,20 +294,10 @@ def install_packs(plan: ProvisionPlan, venv_dir: Path) -> None:
     common: list[str] = []
     if plan.wheelhouse:
         common += ["--find-links", str(plan.wheelhouse)]
-    if plan.lock_file is not None:
-        # Reproducible, hash-verified install — the only path we ship to customers.
-        # ``uv pip sync`` installs the lock exactly (removing anything not in it) and
-        # ``--require-hashes`` makes every wheel hash-checked against the lock.
-        cmd = [str(plan.uv_exe), "pip", "sync", "--require-hashes",
-               "--python", str(venv_dir), str(plan.lock_file), *common]
-        if plan.offline:
-            cmd.append("--offline")
-    else:
-        # No lock present (developer machine): plain resolution, still isolated.
-        log("No lock file packaged; falling back to direct resolution (not for release builds).", level="WARN")
-        req_file = plan.data_dir / "requirements.selection.txt"
-        req_file.write_text("\n".join(plan.requirements) + "\n", encoding="utf-8")
-        cmd = [str(plan.uv_exe), "pip", "install", "--python", str(venv_dir), "-r", str(req_file), *common]
+    cmd = [str(plan.uv_exe), "pip", "sync", "--require-hashes", "--no-build",
+           "--python", str(venv_dir), *(str(path) for path in plan.lock_files), *common]
+    if plan.offline:
+        cmd.extend(["--offline", "--no-index"])
 
     _write_status(plan.status_path, phase="downloading", detail=f"{len(plan.packs)} pack(s)")
     code = _run(cmd, env=env, timeout=None)
@@ -310,6 +312,8 @@ def install_packs(plan: ProvisionPlan, venv_dir: Path) -> None:
             "or a lock file built for a different Python version. Re-run with --repair, or point "
             "--wheels at a local wheelhouse for an offline install."
         )
+    if _run([str(plan.uv_exe), "pip", "check", "--python", str(venv_dir)], env=env) != 0:
+        raise RuntimeError("The selected locks produced an inconsistent Python environment.")
 
 
 def write_receipt(plan: ProvisionPlan, venv_dir: Path) -> None:
@@ -321,8 +325,9 @@ def write_receipt(plan: ProvisionPlan, venv_dir: Path) -> None:
         "requirements": plan.requirements,
         "python": str(plan.python_exe),
         "venv": str(venv_dir),
-        "lock": str(plan.lock_file) if plan.lock_file else None,
-        "lock_sha256": _sha256(plan.lock_file) if plan.lock_file else None,
+        "lock": str(plan.lock_files[0]) if len(plan.lock_files) == 1 else None,
+        "lock_sha256": _sha256(plan.lock_files[0]) if len(plan.lock_files) == 1 else None,
+        "locks": {str(path): _sha256(path) for path in plan.lock_files},
         "uv": str(plan.uv_exe),
         "platform": platform.platform(),
         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -463,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         plan = build_plan(args)
-    except (FileNotFoundError, KeyError) as exc:
+    except (FileNotFoundError, KeyError, ValueError) as exc:
         log(str(exc), level="ERROR")
         return EXIT_USAGE
 
@@ -471,7 +476,7 @@ def main(argv: list[str] | None = None) -> int:
     log(f"Packs     : {', '.join(plan.packs)}")
     log(f"Python    : {plan.python_exe}")
     log(f"Resolver  : {plan.uv_exe}")
-    log(f"Lock file : {plan.lock_file or 'MISSING (release builds must ship one)'}")
+    log("Lock files: " + ", ".join(str(path) for path in plan.lock_files))
     log(f"Data dir  : {plan.data_dir}")
 
     if args.check_only:
@@ -479,11 +484,11 @@ def main(argv: list[str] | None = None) -> int:
         if not (resolver and (shutil.which(resolver) or Path(resolver).exists())):
             log("uv resolver not found (bundle it at <app>\\runtime\\uv.exe)", level="ERROR")
             return EXIT_USAGE
-        if plan.lock_file is None:
-            log("No lock file for this selection", level="ERROR")
-            return EXIT_VERIFY
         if args.json:
-            print(json.dumps({"plan": plan.summary, "python": str(plan.python_exe), "lock": str(plan.lock_file)}, indent=2))
+            print(json.dumps({
+                "plan": plan.summary, "python": str(plan.python_exe),
+                "locks": [str(path) for path in plan.lock_files],
+            }, indent=2))
         return EXIT_OK
 
     if args.rollback:

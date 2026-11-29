@@ -114,13 +114,14 @@ def s08_optimize(req: OptimizeReq, x_session_id: str | None = Header(default="de
     if len(returns) < 2:
         raise HTTPException(status_code=400, detail="Portfolio optimization needs at least two jointly observed consecutive return intervals.")
     mu = returns.mean().to_numpy(dtype=float)
-    cov = returns.cov().to_numpy(dtype=float) + np.eye(len(cols)) * 1e-6
+    cov = returns.cov().to_numpy(dtype=float)
     res = OptimizationEngine().optimize_portfolio(mu, cov, risk_aversion=req.risk_aversion, asset_names=cols)
     out = res.model_dump() if hasattr(res, "model_dump") else res
     out = to_json_object(out)
     out["return_estimation"] = {
         "method": "arithmetic_mean_of_consecutive_simple_returns", "n_intervals": len(returns),
-        "row_order": "active_dataset", "expected_returns": dict(zip(cols, mu.tolist(), strict=True)),
+        "row_order": "active_dataset", "covariance_method": "sample_covariance",
+        "expected_returns": dict(zip(cols, mu.tolist(), strict=True)),
     }
     state["uap_opt_result"] = out
     return wb_cache_and_respond(state, sid, "s08_optimize", {"optimization": out})

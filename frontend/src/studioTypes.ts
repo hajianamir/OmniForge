@@ -50,6 +50,18 @@ export interface IngestResponse extends StateEnvelope {
   format_audit?: JsonRow | null;
 }
 
+export interface NumberParsePreview {
+  rows: number;
+  columns: number;
+  number_parsing: {
+    column: string;
+    status: 'parsed' | 'preserved_text';
+    unresolved_count: number;
+    reason: string | null;
+    samples: { original: string; parsed: number | null }[];
+  }[];
+}
+
 export interface CleaningReport {
   rows_before?: number;
   rows_after?: number;
@@ -247,6 +259,7 @@ export interface EDAResponse extends StateEnvelope {
   distributions?: { column?: unknown; mean?: unknown; std?: unknown; bins?: { label?: unknown; count?: unknown }[] }[];
   categorical_distributions?: { column?: string; unique_count?: number; top_values?: { label?: string; count?: number }[] }[];
   missing_bars?: { column?: string; missing_pct?: number; [key: string]: unknown }[];
+  number_format_review?: string[];
   correlation_matrix?: { columns?: string[]; values?: (number | null)[][] } | null;
   extra_table?: JsonRow[] | null;
   sampled?: boolean;

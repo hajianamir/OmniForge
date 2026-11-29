@@ -20,6 +20,7 @@ from omniforge.core.exceptions import DataCleaningError
 from omniforge.core.logging import get_logger
 from omniforge.core.performance import parallel_n_jobs
 from omniforge.core.utils import compute_dataframe_checksum
+from omniforge.data.number_parsing import has_padded_integer_text, unresolved_comma_numbers, unresolved_number_columns
 
 logger = get_logger(__name__)
 
@@ -29,7 +30,7 @@ _DEFAULT_MISSING_TOKENS: frozenset[str] = frozenset(
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MULTI_SPACE_RE = re.compile(r"\s+")
-_CURRENCY_RE = re.compile(r"^[\s$€£¥,+-]*\d[\d,]*(?:\.\d+)?%?[\s]*$")
+_CURRENCY_RE = re.compile(r"^[\s$€£¥+-]*\d+(?:\.\d+)?%?[\s]*$")
 
 
 class CleaningConfig(BaseModel):
@@ -674,13 +675,16 @@ class DataCleaner:
         self, df: pd.DataFrame, excluded: set[str], *, fit_mode: bool
     ) -> tuple[pd.DataFrame, dict[str, dict[str, str]]]:
         conversions: dict[str, dict[str, str]] = {}
+        preserved = set(unresolved_number_columns(df))
         for col in df.columns:
-            if col in excluded:
+            if col in excluded or col in preserved:
                 continue
             if not (pd.api.types.is_object_dtype(df[col]) or pd.api.types.is_string_dtype(df[col])):
                 continue
             non_null = df[col].dropna().astype(str)
             if len(non_null) == 0:
+                continue
+            if unresolved_comma_numbers(non_null).any() or has_padded_integer_text(non_null):
                 continue
             orig_dtype = str(df[col].dtype)
 
@@ -691,16 +695,13 @@ class DataCleaner:
                 else float(non_null.apply(lambda s: bool(_CURRENCY_RE.match(s))).mean()) >= 0.85
             )
             if should_numeric:
-                cleaned_num = non_null.str.replace(r"[$€£¥,\s%]", "", regex=True)
-                converted = pd.to_numeric(
-                    df[col].astype(str).str.replace(r"[$€£¥,\s%]", "", regex=True), errors="coerce"
+                df[col] = pd.to_numeric(
+                    df[col].astype(str).str.replace(r"[$€£¥\s%]", "", regex=True), errors="coerce"
                 )
-                if len(cleaned_num) > 0:
-                    df[col] = converted
-                    if fit_mode and str(col) not in self._state.inferred_numeric_cols:
-                        self._state.inferred_numeric_cols.append(str(col))
-                    conversions[str(col)] = {"from": orig_dtype, "to": str(df[col].dtype)}
-                    continue
+                if fit_mode and str(col) not in self._state.inferred_numeric_cols:
+                    self._state.inferred_numeric_cols.append(str(col))
+                conversions[str(col)] = {"from": orig_dtype, "to": str(df[col].dtype)}
+                continue
 
             # Attempt datetime coercion on date-like columns
             should_dt = col in self._state.inferred_datetime_cols

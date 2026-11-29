@@ -21,7 +21,6 @@ from sklearn.metrics import (
     davies_bouldin_score,
     explained_variance_score,
     f1_score,
-    log_loss,
     matthews_corrcoef,
     mean_absolute_error,
     mean_squared_error,
@@ -34,11 +33,60 @@ from sklearn.metrics import (
 )
 
 from omniforge.core.exceptions import EvaluationError
-from omniforge.core.logging import get_logger
+from omniforge.core.utils import model_supports_class_probabilities
 
 _EULER_MASCHERONI = 0.5772156649015329
 
-logger = get_logger(__name__)
+
+def _validate_probabilities(proba: np.ndarray) -> tuple[np.ndarray, int, bool]:
+    try:
+        raw = np.asarray(proba)
+        if np.iscomplexobj(raw):
+            raise EvaluationError("Probabilities must be real numbers.")
+        values = raw.astype(float, copy=False)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise EvaluationError("Probabilities must be real numbers.") from exc
+    if values.ndim not in (1, 2) or (values.ndim == 2 and values.shape[1] == 0) or len(values) == 0:
+        raise EvaluationError("Expected a non-empty probability vector or matrix.")
+    binary_vector = values.ndim == 1 or values.shape[1] == 1
+    if not np.isfinite(values).all() or (values < 0).any() or (values > 1).any():
+        raise EvaluationError("Probabilities must be finite and in [0, 1].")
+    if not binary_vector and not np.allclose(values.sum(axis=1), 1, atol=1e-6, rtol=0):
+        raise EvaluationError("Each probability row must sum to one.")
+    return values, 2 if binary_vector else values.shape[1], binary_vector
+
+
+def _probability_label_indices(
+    y_true: np.ndarray, n_rows: int, n_classes: int, classes: np.ndarray | list[Any] | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    observed = np.asarray(y_true)
+    if observed.ndim != 1 or len(observed) != n_rows or pd.isna(observed).any():
+        raise EvaluationError("Supply one observed label per probability row.")
+    try:
+        class_order = np.unique(observed) if classes is None else np.asarray(classes)
+    except (TypeError, ValueError) as exc:
+        raise EvaluationError("Supply valid estimator classes in probability-column order.") from exc
+    if class_order.ndim != 1 or len(class_order) != n_classes:
+        raise EvaluationError("Supply one class label per probability column in the estimator's order.")
+    labels = pd.Index(class_order)
+    if not labels.is_unique or labels.hasnans:
+        raise EvaluationError("Probability-column class labels must be unique and observed.")
+    observed_indices = labels.get_indexer(observed)
+    if (observed_indices < 0).any():
+        raise EvaluationError("The evaluation labels include a class outside the estimator's class order.")
+    return class_order, observed_indices
+
+
+def validate_class_probabilities(
+    y_true: np.ndarray, y_proba: np.ndarray, *, classes: np.ndarray | list[Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return valid probability columns, their class labels, and the true class indices."""
+    proba, n_classes, binary_vector = _validate_probabilities(y_proba)
+    class_order, observed_indices = _probability_label_indices(y_true, len(proba), n_classes, classes)
+    if binary_vector:
+        positive = proba.ravel()
+        proba = np.column_stack((1.0 - positive, positive))
+    return proba, class_order, observed_indices
 
 
 class MetricsEvaluator:
@@ -49,13 +97,20 @@ class MetricsEvaluator:
         y_true: np.ndarray,
         y_pred: np.ndarray,
         y_proba: np.ndarray | None = None,
+        *,
+        classes: np.ndarray | list[Any] | None = None,
     ) -> dict[str, Any]:
-        """Compute full suite of binary or multiclass classification metrics."""
+        """Score labels and valid probabilities in the supplied estimator class order.
+
+        If the class order is omitted, all columns must correspond to the sorted
+        observed labels. A probability vector or single column denotes the
+        second class in the supplied or inferred order. Binary scores use the
+        greater class label as positive regardless of column order.
+        """
         yt = np.asarray(y_true)
         yp = np.asarray(y_pred)
-        classes = np.unique(yt)
-        all_labels = np.unique(np.concatenate([yt, yp])) if len(yt) > 0 else classes
-        is_binary = len(classes) <= 2
+        observed_labels = np.unique(yt)
+        all_labels = np.unique(np.concatenate([yt, yp])) if len(yt) > 0 else observed_labels
 
         acc = float(accuracy_score(yt, yp))
         if len(all_labels) >= 2:
@@ -82,63 +137,68 @@ class MetricsEvaluator:
             "confusion_matrix": cm_list,
         }
 
-        if y_proba is not None and len(classes) >= 2:
-            proba = np.asarray(y_proba, dtype=float)
-            if proba.ndim == 2 and proba.shape[1] >= 2:
-                proba_safe = np.clip(proba, 1e-12, 1.0)
-                row_sums = proba_safe.sum(axis=1, keepdims=True)
-                proba_norm = np.where(row_sums > 0.0, proba_safe / np.where(row_sums > 0.0, row_sums, 1.0), 1.0 / proba.shape[1])
+        if y_proba is None:
+            return metrics
+        try:
+            proba, class_order, observed = validate_class_probabilities(yt, y_proba, classes=classes)
+        except EvaluationError as exc:
+            metrics["probability_error"] = exc.message
+            return metrics
+
+        # Match scikit-learn's float64 log-loss boundary treatment, using each
+        # observed label's emitted probability without renormalizing its row.
+        eps = np.finfo(proba.dtype).eps
+        assigned = proba[np.arange(len(observed)), observed]
+        metrics["log_loss"] = round(float(-np.log(np.clip(assigned, eps, 1.0 - eps)).mean()), 6)
+
+        if len(class_order) == 2:
+            pos_idx = int(np.argmax(class_order))
+            y_bin = (observed == pos_idx).astype(int)
+            pos_p = proba[:, pos_idx]
+            metrics["brier_score"] = round(float(brier_score_loss(y_bin, pos_p)), 6)
+            if len(observed_labels) == 2:
+                auc = float(roc_auc_score(y_bin, pos_p))
+                metrics["auc_roc"] = round(auc, 6)
+                metrics["gini_coefficient"] = round(2.0 * auc - 1.0, 6)
+                metrics["auc_pr"] = round(float(average_precision_score(y_bin, pos_p)), 6)
+                pos_scores = np.sort(pos_p[y_bin == 1])
+                neg_scores = np.sort(pos_p[y_bin == 0])
+                grid = np.unique(pos_p)
+                cdf_pos = np.searchsorted(pos_scores, grid, side="right") / len(pos_scores)
+                cdf_neg = np.searchsorted(neg_scores, grid, side="right") / len(neg_scores)
+                metrics["ks_statistic"] = round(float(np.max(np.abs(cdf_pos - cdf_neg))), 6)
+        elif len(observed_labels) == len(class_order):
+            metrics["auc_roc_ovr"] = round(
+                float(roc_auc_score(observed, proba, multi_class="ovr", average="weighted")), 6
+            )
+
+        cal = MetricsEvaluator._calibration_summary(proba, class_order, observed, n_bins=10, strategy="uniform")
+        for name in ("ece", "mce", "brier_reliability", "brier_resolution"):
+            metrics[name] = cal[name]
+        return metrics
+
+    @staticmethod
+    def evaluate_classifier(
+        model: Any, X: pd.DataFrame | np.ndarray, y_true: np.ndarray,
+    ) -> dict[str, Any]:
+        """Score a fitted classifier and retain label metrics when probability scoring fails."""
+        y_pred = model.predict(X)
+        probabilities = None
+        try:
+            classes = getattr(model, "classes_", None)
+            if not model_supports_class_probabilities(model):
+                reason = "The estimator provides hard labels without class probabilities."
+            elif classes is None:
+                reason = "The estimator does not expose a fitted probability-column class order."
             else:
-                proba_norm = np.clip(proba, 1e-12, 1.0 - 1e-12)
-            try:
-                ll_labels = (
-                    np.arange(proba_norm.shape[1])
-                    if (
-                        proba_norm.ndim == 2
-                        and proba_norm.shape[1] > len(classes)
-                        and np.issubdtype(yt.dtype, np.integer)
-                        and int(np.min(yt)) >= 0
-                        and int(np.max(yt)) < proba_norm.shape[1]
-                    )
-                    else classes
-                )
-                metrics["log_loss"] = round(float(log_loss(yt, proba_norm, labels=ll_labels)), 6)
-            except Exception as exc:
-                logger.debug("log_loss_metric_skipped", error=str(exc))
-            if is_binary and ((proba.ndim == 2 and proba.shape[1] == 2) or proba.ndim == 1):
-                pos_p = proba_norm[:, 1] if proba.ndim == 2 else proba_norm.ravel()
-                y_bin = (yt == classes[-1]).astype(int)
-                try:
-                    auc = float(roc_auc_score(y_bin, pos_p))
-                    metrics["auc_roc"] = round(auc, 6)
-                    metrics["gini_coefficient"] = round(2.0 * auc - 1.0, 6)
-                    metrics["auc_pr"] = round(float(average_precision_score(y_bin, pos_p)), 6)
-                    metrics["brier_score"] = round(float(brier_score_loss(y_bin, pos_p)), 6)
-                    # Kolmogorov-Smirnov separation statistic
-                    pos_scores = np.sort(pos_p[y_bin == 1])
-                    neg_scores = np.sort(pos_p[y_bin == 0])
-                    if len(pos_scores) > 0 and len(neg_scores) > 0:
-                        grid = np.unique(pos_p)
-                        cdf_pos = np.searchsorted(pos_scores, grid, side="right") / len(pos_scores)
-                        cdf_neg = np.searchsorted(neg_scores, grid, side="right") / len(neg_scores)
-                        metrics["ks_statistic"] = round(float(np.max(np.abs(cdf_pos - cdf_neg))), 6)
-                except Exception as exc:
-                    logger.debug("binary_probability_metrics_skipped", error=str(exc))
-            elif not is_binary and proba.ndim == 2 and proba.shape[1] == len(classes):
-                try:
-                    metrics["auc_roc_ovr"] = round(
-                        float(roc_auc_score(yt, proba_norm, multi_class="ovr", average="weighted")), 6
-                    )
-                except Exception as exc:
-                    logger.debug("multiclass_auc_metric_skipped", error=str(exc))
-            try:
-                cal = MetricsEvaluator.calibration_metrics(yt, proba_norm, n_bins=10, classes=classes)
-                metrics["ece"] = cal["ece"]
-                metrics["mce"] = cal["mce"]
-                metrics["brier_reliability"] = cal["brier_reliability"]
-                metrics["brier_resolution"] = cal["brier_resolution"]
-            except Exception as exc:
-                logger.debug("calibration_metrics_skipped", error=str(exc))
+                probabilities = model.predict_proba(X)
+                reason = "The estimator did not emit class probabilities."
+        except Exception:
+            reason = "The estimator could not supply class probabilities for these observations."
+        if probabilities is not None:
+            return MetricsEvaluator.classification_metrics(y_true, y_pred, probabilities, classes=classes)
+        metrics = MetricsEvaluator.classification_metrics(y_true, y_pred)
+        metrics["probability_error"] = reason
         return metrics
 
     @staticmethod
@@ -152,46 +212,30 @@ class MetricsEvaluator:
     ) -> dict[str, Any]:
         """Compute ECE, MCE (Naeini et al. 2015; Guo et al. 2017), and Murphy (1973) Brier decomposition.
 
-        For binary classification (1D or 2-column ``y_proba``), evaluates positive-class probability
-        calibration against ``o_i = 1[y_i == pos_class]``. For multiclass ``(N, K)`` probabilities,
+        For binary classification, evaluates calibration against the greater class label.
+        A vector or single column denotes the second label in ``classes`` order.
+        For multiclass ``(N, K)`` probabilities,
         evaluates top-label confidence ``f_i = max_k p_{ik}`` against ``o_i = 1[argmax_k p_{ik} == y_i]``.
         """
-        yt = np.asarray(y_true)
-        proba = np.asarray(y_proba, dtype=float)
-        n = len(yt)
-        if n == 0:
-            return {
-                "ece": 0.0,
-                "mce": 0.0,
-                "brier_reliability": 0.0,
-                "brier_resolution": 0.0,
-                "brier_uncertainty": 0.0,
-                "binned_brier_score": 0.0,
-                "reliability_bins": [],
-            }
-        cls_arr = np.asarray(classes) if classes is not None else np.unique(yt)
-        if proba.ndim == 1 or (proba.ndim == 2 and proba.shape[1] == 1):
-            conf = np.clip(proba.ravel(), 0.0, 1.0)
-            pos_label = cls_arr[-1] if len(cls_arr) >= 2 else 1
-            outcomes = (yt == pos_label).astype(float)
-        elif proba.ndim == 2 and proba.shape[1] == 2 and len(cls_arr) <= 2:
-            row_sums = np.maximum(proba.sum(axis=1, keepdims=True), 1e-12)
-            p_norm = np.clip(proba / row_sums, 0.0, 1.0)
-            conf = p_norm[:, 1]
-            pos_label = cls_arr[-1] if len(cls_arr) >= 2 else 1
-            outcomes = (yt == pos_label).astype(float)
-        elif proba.ndim == 2 and proba.shape[1] >= 2:
-            row_sums = np.maximum(proba.sum(axis=1, keepdims=True), 1e-12)
-            p_norm = np.clip(proba / row_sums, 0.0, 1.0)
-            pred_idx = np.argmax(p_norm, axis=1)
-            conf = np.max(p_norm, axis=1)
-            if len(cls_arr) == p_norm.shape[1]:
-                pred_labels = cls_arr[pred_idx]
-            else:
-                pred_labels = pred_idx
-            outcomes = (pred_labels == yt).astype(float)
+        proba, class_order, observed = validate_class_probabilities(y_true, y_proba, classes=classes)
+        return MetricsEvaluator._calibration_summary(proba, class_order, observed, n_bins=n_bins, strategy=strategy)
+
+    @staticmethod
+    def _calibration_summary(
+        proba: np.ndarray, class_order: np.ndarray, observed: np.ndarray, *, n_bins: int, strategy: str,
+    ) -> dict[str, Any]:
+        n = len(observed)
+        if len(class_order) == 2:
+            pos_idx = int(np.argmax(class_order))
+            conf = proba[:, pos_idx]
+            outcomes = (observed == pos_idx).astype(float)
         else:
-            raise EvaluationError(f"Unsupported y_proba shape {proba.shape} for calibration_metrics.")
+            # Canonical class order resolves exact probability ties independently
+            # of how the estimator orders its columns.
+            order = np.argsort(class_order)
+            pred_idx = order[np.argmax(proba[:, order], axis=1)]
+            conf = proba[np.arange(n), pred_idx]
+            outcomes = (pred_idx == observed).astype(float)
 
         b_cnt = max(2, int(n_bins))
         if strategy == "quantile" and n >= b_cnt:
@@ -585,21 +629,6 @@ class ProbabilityCalibrator:
         exps = np.exp(shifted)
         return np.asarray(exps / np.maximum(np.sum(exps, axis=1, keepdims=True), 1e-12), dtype=float)
 
-    @staticmethod
-    def _validate_probabilities(proba: np.ndarray) -> tuple[np.ndarray, int, bool]:
-        try:
-            values = np.asarray(proba, dtype=float)
-        except (TypeError, ValueError) as exc:
-            raise EvaluationError("Probabilities must be numeric.") from exc
-        if values.ndim not in (1, 2) or (values.ndim == 2 and values.shape[1] == 0) or len(values) == 0:
-            raise EvaluationError("Expected a non-empty probability vector or matrix.")
-        binary_vector = values.ndim == 1 or values.shape[1] == 1
-        if not np.isfinite(values).all() or (values < 0).any() or (values > 1).any():
-            raise EvaluationError("Probabilities must be finite and in [0, 1].")
-        if not binary_vector and not np.allclose(values.sum(axis=1), 1, atol=1e-6, rtol=0):
-            raise EvaluationError("Each probability row must sum to one.")
-        return values, 2 if binary_vector else values.shape[1], binary_vector
-
     @property
     def classes_(self) -> np.ndarray:
         """Class labels in the fitted probability-column order."""
@@ -618,25 +647,8 @@ class ProbabilityCalibrator:
         the caller supplies the full class order. Platt and isotonic require
         observations for every class.
         """
-        pv, n_cols, binary_vector = self._validate_probabilities(proba_val)
-        yv = np.asarray(y_val)
-        if yv.ndim != 1 or len(yv) != len(pv) or pd.isna(yv).any():
-            raise EvaluationError("Supply one observed validation label per probability row.")
-        if classes is None:
-            try:
-                class_order = np.unique(yv)
-            except TypeError as exc:
-                raise EvaluationError("Supply the estimator's probability-column class order explicitly.") from exc
-        else:
-            class_order = np.asarray(classes)
-        if class_order.ndim != 1 or len(class_order) != n_cols:
-            raise EvaluationError("Supply one class label per probability column in the estimator's order.")
-        labels = pd.Index(class_order)
-        if not labels.is_unique or labels.hasnans:
-            raise EvaluationError("Probability-column class labels must be unique and observed.")
-        y_idx = labels.get_indexer(yv)
-        if (y_idx < 0).any():
-            raise EvaluationError("Validation contains a label outside the estimator's class order.")
+        pv, n_cols, binary_vector = _validate_probabilities(proba_val)
+        class_order, y_idx = _probability_label_indices(y_val, pv.shape[0], n_cols, classes)
         n_observed = len(np.unique(y_idx))
         if n_observed < 2 or (self.method != "temperature" and n_observed != n_cols):
             raise EvaluationError(f"Insufficient validation class coverage for {self.method} calibration.")
@@ -677,7 +689,7 @@ class ProbabilityCalibrator:
         """Transform probabilities in the class order and representation used during fit."""
         if not self._is_fitted:
             raise EvaluationError("ProbabilityCalibrator must be fitted before transform().")
-        pv, n_cols, binary_vector = self._validate_probabilities(proba)
+        pv, n_cols, binary_vector = _validate_probabilities(proba)
         if n_cols != len(self._classes) or binary_vector != self._is_binary_1d:
             raise EvaluationError("The probability schema differs from the fitted calibration input.")
         logits = self._to_logits(pv)

@@ -5,11 +5,11 @@ This produces everything the Inno Setup script copies — and nothing else:
     dist/omniforge-bootstrap/
     ├── app/                     OmniForge itself (src, configs, docs, SPA bundle, launcher)
     │   ├── src/omniforge/...
-    │   ├── omniforge.py         thin entry point: `OmniForge.exe` -> `python omniforge.py`
+    │   ├── omniforge.py         entry point for the provisioned interpreter
     │   ├── configs/  docs/  examples/  notebooks/
     │   ├── pyproject.toml  requirements.txt  LICENSE  README.md  .env.example
     ├── runtime/
-    │   ├── python/              CPython embeddable (pinned 3.13.x) + `_omegaf_ardenv.pth`
+    │   ├── python/              Official CPython NuGet runtime (pinned 3.13.x)
     │   └── uv.exe               self-contained resolver (extracted from the uv wheel)
     ├── locks/                   hash-pinned lock per tier (simple/advanced/everything)
     └── manifest.json            sizes + sha256 of every staged file (audit trail)
@@ -17,10 +17,10 @@ This produces everything the Inno Setup script copies — and nothing else:
 Usage (Windows, from the repo root):
 
     python scripts/build_bootstrap.py                 # full payload
-    python scripts/build_bootstrap.py --skip-python   # reuse an already downloaded embeddable zip
+    python scripts/build_bootstrap.py --skip-python   # reuse an already staged runtime
     python scripts/build_bootstrap.py --dry-run       # print the plan, touch nothing
 
-Offline/CI: ``--python-zip <file>`` and ``--uv-whl <file>`` avoid any network access.
+Offline/CI: ``--python-archive <file>`` and ``--uv-whl <file>`` avoid any network access.
 """
 
 from __future__ import annotations
@@ -29,17 +29,17 @@ import argparse
 import hashlib
 import json
 import shutil
-import sys
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = PROJECT_ROOT / "dist" / "omniforge-bootstrap"
 
-#: Pinned embeddable runtime — must match the platform tags in ``locks/*.lock`` (cp313).
+#: Official Windows x64 CPython runtime, matching the tags in ``locks/*.lock``.
 DEFAULT_PY_VERSION = "3.13.9"
+DEFAULT_PY_SHA256 = "ea7541c98f77b6f344460b88db6e677573069979bcbf0ba18747cc2c125aba25"
 
 #: Pinned uv release (the resolver shipped inside the installer).
 DEFAULT_UV_VERSION = "0.13.9"
@@ -79,7 +79,7 @@ EXCLUDE_DIRS: frozenset[str] = frozenset(
 )
 EXCLUDE_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo", ".map")
 
-ENTRY_TEMPLATE = '''"""OmniForge desktop entry point (invoked by OmniForge.exe in the installed bundle)."""
+ENTRY_TEMPLATE = '''"""OmniForge desktop entry point for the provisioned Python interpreter."""
 
 from __future__ import annotations
 
@@ -96,6 +96,12 @@ def main() -> int:
     multiprocessing.freeze_support()
     from omniforge.launcher import main as launcher_main
 
+    if sys.argv[1:] == ["--console-help"]:
+        try:
+            return launcher_main(["--mode", "cli", "--", "--help"])
+        finally:
+            if sys.stdin.isatty():
+                input("Press Enter to close this window...")
     return launcher_main(sys.argv[1:])
 
 
@@ -150,38 +156,6 @@ def _is_excluded(path: Path) -> bool:
     return path.suffix in EXCLUDE_SUFFIXES
 
 
-def app_payload_complete(app_dir: Path) -> bool:
-    """Is an existing ``app/`` tree usable, or does it need a (slow) full re-copy?
-
-    A re-copy of the application tree is what invalidated a half-built installer on Windows:
-    replacing ``app/`` while trusting a stale ``LICENSE.txt`` produced
-    ``Line 73: Could not read ...app\\LICENSE.txt``. Prefer a full copy unless the tree is
-    provably complete and carries every derived file we require.
-    """
-    required = (
-        app_dir / "omniforge.py",
-        app_dir / "LICENSE",
-        app_dir / "LICENSE.txt",
-        app_dir / "installer" / "provision.py",
-        app_dir / "omniforge" / "__init__.py",
-    )
-    return all(path.exists() for path in required)
-
-
-def refresh_derived_app_files(app_dir: Path) -> list[str]:
-    """Re-create the files that are generated *from* the payload (never hand-maintained)."""
-    derived: list[str] = []
-    license_src = app_dir / "LICENSE"
-    if license_src.is_file():
-        shutil.copy2(license_src, app_dir / "LICENSE.txt")
-        derived.append("LICENSE.txt")
-    entry = app_dir / "omniforge.py"
-    if not entry.is_file():
-        entry.write_text(ENTRY_TEMPLATE, encoding="utf-8")
-        derived.append("omniforge.py")
-    return derived
-
-
 def copy_app(app_dir: Path, *, dry_run: bool = False) -> dict[str, Any]:
     """Copy the application payload into ``app/``."""
     copied: list[str] = []
@@ -234,35 +208,33 @@ def copy_app(app_dir: Path, *, dry_run: bool = False) -> dict[str, Any]:
     return {"entries": copied, "entry_point": str(entry)}
 
 
-def extract_python(embed_zip: Path, python_dir: Path, *, dry_run: bool = False) -> dict[str, Any]:
-    """Unpack the embeddable CPython and make it venv-capable (``.pth`` import hook)."""
-    if dry_run:
-        log(f"[dry-run] would extract {embed_zip.name} -> {python_dir}")
-        return {"zip": embed_zip.name, "entries": 0}
-
+def extract_python(package: Path, python_dir: Path) -> dict[str, Any]:
+    """Stage the NuGet tools tree, including CPython's supported venv module."""
     if python_dir.exists():
         shutil.rmtree(python_dir)
     python_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(embed_zip) as archive:
-        names = archive.namelist()
-        archive.extractall(python_dir)
+    files = 0
+    with zipfile.ZipFile(package) as archive:
+        for entry in archive.infolist():
+            parts = PurePosixPath(entry.filename).parts
+            if len(parts) < 2 or parts[0] != "tools" or entry.is_dir():
+                continue
+            if ".." in parts or "\\" in entry.filename or ":" in entry.filename:
+                raise StagingError(f"Invalid runtime archive entry: {entry.filename}")
+            target = python_dir.joinpath(*parts[1:])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(entry) as source, target.open("wb") as output:
+                shutil.copyfileobj(source, output)
+            files += 1
+    if not python_payload_complete(python_dir):
+        raise StagingError("CPython package does not contain the Windows interpreter and venv support.")
+    log(f"python runtime: {files} files -> {python_dir}")
+    return {"archive": package.name, "sha256": _sha256(package), "entries": files}
 
-    # The embeddable distribution ships ``python313._pth`` which disables site handling.
-    # Adding ``import site`` keeps the runtime isolated (no %APPDATA% user site) while still
-    # letting ``venv`` / ``Site`` initialise inside the private environment we create.
-    pth_files = sorted(python_dir.glob("python*._pth"))
-    if not pth_files:
-        raise StagingError("embeddable distribution has no python*._pth file")
-    pth = pth_files[0]
-    content = pth.read_text(encoding="utf-8", errors="ignore")
-    if "#import site" in content:
-        content = content.replace("#import site", "import site")
-    elif "import site" not in content:
-        content += "\nimport site\n"
-    pth.write_text(content, encoding="utf-8")
 
-    log(f"python runtime: {len(names)} files -> {python_dir}")
-    return {"zip": embed_zip.name, "entries": len(names), "pth": pth.name}
+def python_payload_complete(python_dir: Path) -> bool:
+    required = ("python.exe", "pythonw.exe", "Lib/venv/__init__.py", "Lib/venv/scripts/nt/venvlauncher.exe")
+    return all((python_dir / name).is_file() for name in required) and not any(python_dir.glob("python*._pth"))
 
 
 def extract_uv(uv_wheel: Path, runtime_dir: Path, *, dry_run: bool = False) -> dict[str, Any]:
@@ -338,24 +310,17 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
     dry_run = bool(args.dry_run)
     parts: dict[str, Any] = {}
 
-    # Make sibling build helpers importable when run as a script (python scripts/build_bootstrap.py)
-    if str(PROJECT_ROOT / "scripts") not in sys.path:
-        sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
-
     if dry_run:
         log(f"[dry-run] target: {out_dir}")
         parts["app"] = copy_app(out_dir / "app", dry_run=True)
         parts["locks"] = stage_locks(out_dir / "locks", dry_run=True)
-        parts["python"] = {"zip": f"python-{args.python_version}-embed-amd64.zip", "entries": 0}
+        parts["python"] = {"archive": f"python.{args.python_version}.nupkg", "entries": 0}
         parts["uv"] = {"wheel": f"uv-{args.uv_version}-py3-none-win_amd64.whl"}
         return write_manifest(out_dir, parts, dry_run=True)
 
-    # Incremental mode: never wipe, and only copy app/ when the existing tree is incomplete.
-    incremental = bool(getattr(args, "skip_staged", False)) and not args.keep
-    reuse_app = incremental and app_payload_complete(out_dir / "app")
-    if reuse_app:
-        log(f"reusing staged app payload: {out_dir / 'app'} (missing nothing)")
-    elif out_dir.exists() and not args.keep:
+    python_dir = out_dir / "runtime" / "python"
+    reuse_python = args.skip_python and python_payload_complete(python_dir)
+    if out_dir.exists() and not args.keep and not reuse_python:
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -363,26 +328,26 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
     cache.mkdir(parents=True, exist_ok=True)
 
     # 1. application payload
-    if reuse_app:
-        refreshed = refresh_derived_app_files(out_dir / "app")
-        parts["app"] = {"entries": ["(reused)"], "derived": refreshed}
-    else:
-        parts["app"] = copy_app(out_dir / "app")
+    if reuse_python and (out_dir / "app").is_dir():
+        shutil.rmtree(out_dir / "app")
+    parts["app"] = copy_app(out_dir / "app")
 
-    # 2. embeddable CPython
-    if args.skip_python and (out_dir / "runtime" / "python").is_dir():
+    # 2. Official Windows x64 CPython NuGet runtime
+    if reuse_python:
         log("python runtime already staged; skipping")
     else:
-        embed_zip = (
-            Path(args.python_zip).resolve()
-            if args.python_zip
+        package_name = f"python.{args.python_version}.nupkg"
+        package = (
+            Path(args.python_archive).resolve()
+            if args.python_archive
             else download(
-                f"https://www.python.org/ftp/python/{args.python_version}/"
-                f"python-{args.python_version}-embed-amd64.zip",
-                cache / f"python-{args.python_version}-embed-amd64.zip",
+                f"https://api.nuget.org/v3-flatcontainer/python/{args.python_version}/{package_name}",
+                cache / package_name,
             )
         )
-        parts["python"] = extract_python(embed_zip, out_dir / "runtime" / "python")
+        if args.python_version == DEFAULT_PY_VERSION and _sha256(package) != DEFAULT_PY_SHA256:
+            raise StagingError(f"CPython {DEFAULT_PY_VERSION} archive failed SHA-256 verification: {package}")
+        parts["python"] = extract_python(package, python_dir)
 
     # 3. uv resolver
     uv_wheel = (
@@ -395,21 +360,6 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
     # 4. lock files
     parts["locks"] = stage_locks(out_dir / "locks")
 
-    # 5. native launcher (OmniForge.exe) — venvlauncher.exe retargeted, no PyInstaller needed.
-    #    Output goes INTO runtime\python: the Windows loader resolves python3XX.dll and the
-    #    vcruntime DLLs from the executable's own directory, so co-locating is mandatory.
-    from make_launcher_shim import build as build_launcher  # noqa: PLC0415 - sibling build script
-    from make_launcher_shim import find_launcher_sources  # noqa: PLC0415
-
-    launcher_zip = Path(args.launcher_zip).resolve() if args.launcher_zip else None
-    console_launcher, gui_launcher = find_launcher_sources(None, None, launcher_zip)
-    parts["launcher"] = build_launcher(
-        out_dir / "runtime" / "python",
-        console_launcher=console_launcher,
-        gui_launcher=gui_launcher,
-    )
-
-    # 6. provenance
     return write_manifest(out_dir, parts)
 
 
@@ -418,21 +368,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="build_bootstrap", description=__doc__.splitlines()[0])
     parser.add_argument("--out", default=str(DEFAULT_OUT), help="Output directory")
     parser.add_argument("--cache", default=None, help="Downloads cache (default .cache/bootstrap)")
-    parser.add_argument("--python-version", default=DEFAULT_PY_VERSION, help="Embeddable CPython version")
+    parser.add_argument("--python-version", default=DEFAULT_PY_VERSION, help="CPython NuGet version")
     parser.add_argument("--uv-version", default=DEFAULT_UV_VERSION, help="uv release to bundle")
-    parser.add_argument("--python-zip", default=None, help="Use a local embeddable zip (offline)")
+    parser.add_argument("--python-archive", default=None, help="Use a local CPython .nupkg (offline)")
     parser.add_argument("--uv-whl", default=None, help="Use a local uv wheel (offline)")
     parser.add_argument("--skip-python", action="store_true", help="Keep an already staged runtime")
-    parser.add_argument(
-        "--launcher-zip",
-        default=None,
-        help="CPython win-amd64 zip to extract venvlauncher.exe from (for OmniForge.exe)",
-    )
-    parser.add_argument(
-        "--skip-staged",
-        action="store_true",
-        help="Reuse an existing, complete app/ tree; only runtime, locks and launchers are rebuilt",
-    )
     parser.add_argument("--keep", action="store_true", help="Do not wipe the output directory")
     parser.add_argument("--dry-run", action="store_true", help="Print the plan without writing")
     return parser

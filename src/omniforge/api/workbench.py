@@ -43,6 +43,15 @@ from omniforge.data.connectors import (
 )
 from omniforge.data.feature_store import LocalFeatureStore
 from omniforge.data.ingestion import DataIngestionEngine
+from omniforge.data.number_parsing import (
+    Delimiter,
+    NumberConvention,
+    mark_unresolved_number_columns,
+    read_delimited_numbers,
+    review_undeclared_numbers,
+    unresolved_comma_numbers,
+    unresolved_number_columns,
+)
 from omniforge.data.quality import DataQualityProfiler
 from omniforge.domains import default_domain_registry
 from omniforge.features.inference import WorkbenchInputPreprocessor, nonconstant_predictors
@@ -247,6 +256,27 @@ def parse_tabular_upload(raw: bytes, filename: str, *, sheet_name: str | None = 
         path = Path(directory) / f"upload{suffix}"
         path.write_bytes(raw)
         return DataIngestionEngine().ingest(path).data
+
+
+def parse_tabular_upload_with_numbers(
+    raw: bytes,
+    filename: str,
+    *,
+    sheet_name: str | None = None,
+    number_convention: NumberConvention | None = None,
+    delimiter: Delimiter = "file_default",
+    preview_only: bool = False,
+) -> tuple[pd.DataFrame, list[dict[str, object]]]:
+    """Share upload parsing and review semantics across the Workbench and REST API."""
+    suffix = Path(filename).suffix.lower() or ".csv"
+    if number_convention is not None:
+        if suffix not in {".csv", ".tsv"}:
+            raise HTTPException(status_code=400, detail="Explicit number formats are supported for CSV and TSV uploads.")
+        return read_delimited_numbers(raw, suffix=suffix, convention=number_convention, delimiter=delimiter)
+    if preview_only or delimiter != "file_default":
+        raise HTTPException(status_code=400, detail="Choose a number format to preview delimited data.")
+    df = parse_tabular_upload(raw, filename, sheet_name=sheet_name)
+    return df, review_undeclared_numbers(df)
 
 
 # ---------------------------------------------------------------------------
@@ -743,6 +773,9 @@ async def s01_excel_sheets(file: UploadFile = File(...)) -> dict[str, Any]:
 async def s01_upload_dataset(
     file: UploadFile = File(...),
     sheet_name: str | None = Form(default=None),
+    number_convention: NumberConvention | None = Form(default=None),
+    delimiter: Delimiter = Form(default="file_default"),
+    preview_only: bool = Form(default=False),
     x_session_id: str | None = Header(default="default"),
 ) -> dict[str, Any]:
     sid = _sid(x_session_id)
@@ -751,7 +784,12 @@ async def s01_upload_dataset(
     suffix = Path(fname).suffix.lower() or ".csv"
     raw = await read_upload_bounded(file)
     t0 = time.perf_counter()
-    df = parse_tabular_upload(raw, fname, sheet_name=sheet_name)
+    df, findings = parse_tabular_upload_with_numbers(
+        raw, fname, sheet_name=sheet_name, number_convention=number_convention, delimiter=delimiter,
+        preview_only=preview_only,
+    )
+    if preview_only:
+        return to_json_object({"rows": len(df), "columns": len(df.columns), "number_parsing": findings})
     if suffix in {".xlsx", ".xls", ".xlsm"}:
         src_label = (
             f"Excel Upload ({fname} · Sheet '{sheet_name}')"
@@ -760,12 +798,24 @@ async def s01_upload_dataset(
         )
     else:
         src_label = f"File Upload ({fname})"
+    if number_convention is not None:
+        src_label += f" · Number format {number_convention}"
+        if delimiter != "file_default":
+            src_label += f" · {delimiter} delimiter"
     load_new_dataset(state, df, name=Path(fname).stem, source=src_label)
+    intake_audit = state.get("uap_intake_audit")
+    review = [
+        {key: finding[key] for key in ("column", "unresolved_count", "reason")}
+        for finding in findings if finding["status"] == "preserved_text"
+    ]
+    if review and isinstance(intake_audit, dict):
+        intake_audit["number_format_review"] = review
     return to_json_object(
         {
             "elapsed_seconds": round(time.perf_counter() - t0, 3),
             "format_audit": state.get("uap_format_audit"),
-            "intake_audit": state.get("uap_intake_audit"),
+            "intake_audit": intake_audit,
+            "number_parsing": findings,
             "state": _state_summary(state, sid),
         }
     )
@@ -992,6 +1042,7 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     } if lock else set()
     protected_columns = list(dict.fromkeys([
         *get_excluded_columns(state, df), *get_selected_targets(state, df), *get_audit_only_columns(state, df),
+        *unresolved_number_columns(df),
         *sorted(lock_columns),
     ]))
 
@@ -1146,6 +1197,7 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     rep_dict["renamed_columns"] = renamed_non_trivial
     audit_only = [rename_map.get(c, c) for c in [*get_audit_only_columns(state, df), *rep_dict["columns_added"]]]
     set_audit_only_columns(cleaned, audit_only)
+    mark_unresolved_number_columns(cleaned, [rename_map.get(c, c) for c in unresolved_number_columns(df)])
     rep_dict["audit_only_columns"] = get_audit_only_columns(state, cleaned)
     rep_dict["rows_before"] = int(len(df))
     rep_dict["rows_after"] = int(len(cleaned))
@@ -1393,6 +1445,7 @@ def _prepare_numeric_feature_frame(
 
     work = df.copy()
     encoded_cols: list[str] = list(cand)
+    unresolved = set(unresolved_number_columns(df))
     pool = requested_features or [c for c in work.columns if c not in helper_cols]
     for col in pool:
         if col not in work.columns:
@@ -1407,10 +1460,10 @@ def _prepare_numeric_feature_frame(
             if col not in encoded_cols:
                 encoded_cols.append(col)
             continue
-        coerced = pd.to_numeric(
-            ser.astype("string").str.strip().str.replace(",", "", regex=False),
-            errors="coerce",
-        )
+        if col in unresolved or unresolved_comma_numbers(ser).any():
+            encoded_cols = [name for name in encoded_cols if name != col]
+            continue
+        coerced = pd.to_numeric(ser.astype("string").str.strip(), errors="coerce")
         non_na = int(ser.notna().sum())
         if non_na >= 3 and float(coerced.notna().sum()) / max(non_na, 1) >= 0.6:
             work[col] = coerced.astype(float)

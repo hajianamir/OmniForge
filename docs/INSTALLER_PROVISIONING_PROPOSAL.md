@@ -3,6 +3,8 @@
 **Status:** proposal / decision paper · **Date:** 2026-11-18 · **Constraint from the user:** installer must stay small;
 capabilities must **not** change.
 
+The build and launcher examples below are historical. The current tiered installer uses the bundled CPython NuGet runtime, provisioned interpreter shortcuts, and hash-pinned locks for the requested profile. See the Windows installer workflow for the current build and native smoke commands.
+
 Every size and feasibility number below was measured in this workspace
 (`pip download --platform win_amd64 --python-version 3.13 --abi cp313`, PyPI JSON API, and the
 existing repo contents). Measurements are reproducible — commands in §8.

@@ -288,11 +288,10 @@ def _builtin_step_handlers() -> dict[str, Callable[..., Any]]:
             raise PipelineError("Evaluation needs observed target values.")
         X = df.drop(columns=[target_column])
         y = df[target_column].to_numpy()
-        preds = model.predict(X)
         if model.task_type in (TaskType.BINARY_CLASSIFICATION, TaskType.MULTICLASS_CLASSIFICATION):
-            metrics = MetricsEvaluator.classification_metrics(y, preds, model.predict_proba(X))
+            metrics = MetricsEvaluator.evaluate_classifier(model, X, y)
         else:
-            metrics = MetricsEvaluator.regression_metrics(y, preds, n_features=X.shape[1])
+            metrics = MetricsEvaluator.regression_metrics(y, model.predict(X), n_features=X.shape[1])
         ctx.set("evaluation_metrics", metrics)
         return metrics
 

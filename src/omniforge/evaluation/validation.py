@@ -214,6 +214,7 @@ class CrossValidator:
         splitter = self.get_splitter()
         y_arr = np.asarray(y)
         fold_metrics: list[dict[str, float]] = []
+        probability_errors: dict[int, str] = {}
 
         if self.strategy in ("group_kfold", "stratified_group_kfold"):
             if groups is None:
@@ -227,14 +228,14 @@ class CrossValidator:
             X_tr = X.iloc[tr_idx] if isinstance(X, pd.DataFrame) else X[tr_idx]
             X_va = X.iloc[va_idx] if isinstance(X, pd.DataFrame) else X[va_idx]
             model.fit(X_tr, y_arr[tr_idx])
-            preds = model.predict(X_va)
 
             if model.task_type in (TaskType.BINARY_CLASSIFICATION, TaskType.MULTICLASS_CLASSIFICATION):
-                proba = model.predict_proba(X_va)
-                m = MetricsEvaluator.classification_metrics(y_arr[va_idx], preds, proba)
+                m = MetricsEvaluator.evaluate_classifier(model, X_va, y_arr[va_idx])
+                if "probability_error" in m:
+                    probability_errors[fold_idx] = m["probability_error"]
                 scalar_m = {k: float(v) for k, v in m.items() if isinstance(v, (int, float))}
             else:
-                scalar_m = MetricsEvaluator.regression_metrics(y_arr[va_idx], preds)
+                scalar_m = MetricsEvaluator.regression_metrics(y_arr[va_idx], model.predict(X_va))
             scalar_m["fold"] = float(fold_idx)
             fold_metrics.append(scalar_m)
 
@@ -259,4 +260,5 @@ class CrossValidator:
             "n_folds_executed": len(fold_metrics),
             "summary": summary,
             "folds": fold_metrics,
+            "probability_errors": probability_errors,
         }

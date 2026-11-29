@@ -13,9 +13,10 @@ from omniforge.api.auth import require_permission
 from omniforge.api.studios.schemas import ExplainReq, FairnessReq
 from omniforge.core.exceptions import MLOpsError
 from omniforge.core.types import ModelMetadata, TaskType
-from omniforge.core.utils import to_json_object
+from omniforge.core.utils import model_supports_class_probabilities, to_json_object
 from omniforge.evaluation.fairness import FairnessAuditor
 from omniforge.evaluation.interpretability import InterpretabilityEngine
+from omniforge.evaluation.metrics import validate_class_probabilities
 from omniforge.evaluation.model_cards import ModelCardGenerator
 from omniforge.mlops.fairness_evidence import FairnessEvidence, holdout_fingerprint
 
@@ -108,10 +109,15 @@ def s07_fairness(req: FairnessReq, x_session_id: str | None = Header(default="de
             "recommendations": ["Use a fairness policy designed for this model's outcome before requesting promotion."],
         })
     recommended_thresholds: dict[str, dict[str, float]] = {}
-    if classes is not None and hasattr(model, "predict_proba") and report.assessment_status != "insufficient_evidence":
+    if (
+        classes is not None
+        and model_supports_class_probabilities(model)
+        and hasattr(model, "predict_proba")
+        and report.assessment_status != "insufficient_evidence"
+    ):
         try:
-            proba = np.asarray(model.predict_proba(X_te), dtype=float)
-            positive_index = int(np.flatnonzero(np.asarray(classes) == unique_labels[-1])[0])
+            proba, class_order, _ = validate_class_probabilities(y_arr, model.predict_proba(X_te), classes=classes)
+            positive_index = int(np.flatnonzero(class_order == unique_labels[-1])[0])
             positive_proba = proba[:, positive_index]
             recommended_thresholds["demographic_parity"] = FairnessAuditor.optimize_group_thresholds(
                 positive_proba, raw_sensitive, criterion="demographic_parity"

@@ -423,7 +423,7 @@ def test_third_pass_metrics_backtesting_and_optimization() -> None:
     from omniforge.evaluation.backtesting import BacktestingEngine
     from omniforge.optimization.solvers import OptimizationEngine
 
-    # 1. Classification 1D probability + unnormalized probability safety
+    # 1. Classification accepts binary vectors and rejects malformed probability rows
     m_1d = MetricsEvaluator.classification_metrics(
         np.array([0, 1, 0, 1]), np.array([0, 1, 0, 1]), np.array([0.1, 0.9, 0.2, 0.8])
     )
@@ -431,7 +431,9 @@ def test_third_pass_metrics_backtesting_and_optimization() -> None:
     m_unnorm = MetricsEvaluator.classification_metrics(
         np.array([0, 1, 0, 1]), np.array([0, 1, 0, 1]), np.array([[0.9, 0.1], [0.2, 0.8], [1.6, 0.4], [0.4, 1.6]])
     )
-    assert math.isclose(m_unnorm["auc_roc"], 1.0) and math.isfinite(m_unnorm["log_loss"])
+    assert m_unnorm["accuracy"] == 1.0
+    assert "auc_roc" not in m_unnorm and "log_loss" not in m_unnorm
+    assert "probability_error" in m_unnorm
 
     # 2. Unbiased sMAPE on tiny non-zero series (no 1e-9 denominator bias)
     r_tiny = MetricsEvaluator.regression_metrics(np.array([1e-11, 2e-11]), np.array([2e-11, 4e-11]))

@@ -322,3 +322,26 @@ test('Studio 05 hands off screened inputs and keeps earlier Studio 03/04 reports
   await expect(page.getByText(/Previous-study EDA/)).toHaveCount(0);
   await expect(page.getByText('Distribution: weak', { exact: true })).toHaveCount(0);
 });
+
+test('declared decimal commas keep their scale in an EDA chart', async ({ page }) => {
+  await page.addInitScript((key) => localStorage.setItem('omniforge_api_key', key), apiKey!);
+  await page.goto('/');
+  await page.getByText('Import CSV or TSV with a number format', { exact: true }).click();
+  await page.getByLabel('CSV or TSV file (required)').setInputFiles({
+    name: 'prices.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('Price;Units\n1,23;1\n2,34;2\n3,45;3\n'),
+  });
+  await page.getByLabel('Field delimiter').selectOption('semicolon');
+  await page.getByLabel('Number format (required)').selectOption('comma_decimal');
+  await page.getByRole('button', { name: 'Preview Number Parsing' }).click();
+  await expect(page.getByRole('cell', { name: /1,23 → 1\.23/ })).toBeVisible();
+  await page.getByRole('button', { name: 'Load Previewed File' }).click();
+  await expect(page.getByText('Loaded the data using the previewed number format.')).toBeVisible();
+  await page.locator('[data-studio="04"]').click();
+  const response = page.waitForResponse((result) => result.url().endsWith('/api/workbench/s04/eda'));
+  await page.getByRole('button', { name: 'Run Automated EDA' }).click();
+  const result = await (await response).json();
+  expect(result.distributions.find((distribution: { column: string }) => distribution.column === 'Price').mean).toBe(2.34);
+  await expect(page.getByText('Distribution: Price', { exact: true })).toBeVisible();
+});

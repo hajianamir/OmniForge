@@ -113,47 +113,94 @@ def test_staged_payload_satisfies_every_iss_reference(checker):
         "app/installer/provision.py",
         "app/packaging/assets/omniforge.ico",
         "runtime/python/python.exe",
-        "runtime/python/OmniForge.exe",
+        "runtime/python/Lib/venv/__init__.py",
         "locks/advanced.lock",
     ]
     missing = [rel for rel in required if not (staged / rel).exists()]
     assert missing == [], f"payload is missing {missing}"
 
 
-def test_payload_completeness_helper_matches_reality(tmp_path):
-    """``app_payload_complete`` decides whether a re-copy is needed; it must be honest."""
-    module = _load_checker.__globals__  # noqa: F841  (keeps ruff quiet about unused import)
-    spec = importlib.util.spec_from_file_location(
-        "build_bootstrap", PROJECT_ROOT / "scripts" / "build_bootstrap.py"
+def test_bootstrap_copies_current_entrypoint_and_license(tmp_path):
+    from scripts.build_bootstrap import copy_app
+
+    (tmp_path / "LICENSE.txt").write_text("stale", encoding="utf-8")
+    (tmp_path / "omniforge.py").write_text("stale", encoding="utf-8")
+    copy_app(tmp_path)
+    assert (tmp_path / "LICENSE.txt").read_bytes() == (tmp_path / "LICENSE").read_bytes()
+    assert "launcher_main(sys.argv[1:])" in (tmp_path / "omniforge.py").read_text(encoding="utf-8")
+
+
+def test_bundle_requires_native_venv_support(tmp_path):
+    from scripts.build_bootstrap import python_payload_complete
+
+    for name in ("python.exe", "pythonw.exe", "Lib/venv/__init__.py", "Lib/venv/scripts/nt/venvlauncher.exe"):
+        payload_file = tmp_path / name
+        payload_file.parent.mkdir(parents=True, exist_ok=True)
+        payload_file.touch()
+    assert python_payload_complete(tmp_path)
+    (tmp_path / "python313._pth").touch()
+    assert not python_payload_complete(tmp_path)
+
+
+def test_advanced_pack_union_uses_one_hash_pinned_sync(tmp_path, monkeypatch):
+    from installer import provision
+
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    for name in ("advanced", "everything", "pack-boosting", "pack-automl"):
+        (lock_dir / f"{name}.lock").touch()
+    monkeypatch.setattr(provision, "find_python", lambda _: tmp_path / "python.exe")
+    monkeypatch.setattr(provision, "find_uv", lambda _: tmp_path / "uv.exe")
+    commands = []
+
+    def run(command, **_):
+        commands.append(command)
+        return 0
+
+    monkeypatch.setattr(provision, "_run", run)
+    parser = provision.build_parser()
+    params = ["--app-dir", str(tmp_path), "--data-dir", str(tmp_path / "profile")]
+    plan = provision.build_plan(parser.parse_args([*params, "--tier", "advanced", "--packs", "automl,boosting"]))
+    assert {lock.name for lock in plan.lock_files} == {"pack-boosting.lock", "pack-automl.lock"}
+    provision.install_packs(plan, tmp_path / "venv")
+    sync, check = commands
+    assert sync[1:5] == ["pip", "sync", "--require-hashes", "--no-build"]
+    assert all(str(lock) in sync for lock in plan.lock_files)
+    assert check[1:3] == ["pip", "check"]
+    everything = provision.build_plan(parser.parse_args([*params, "--tier", "everything", "--packs", "automl"]))
+    assert [lock.name for lock in everything.lock_files] == ["everything.lock"]
+    (lock_dir / "pack-automl.lock").unlink()
+    with pytest.raises(FileNotFoundError, match="pack-automl.lock"):
+        provision.build_plan(parser.parse_args([*params, "--packs", "automl"]))
+
+
+def test_repair_recreates_venv_when_its_base_interpreter_changed(tmp_path, monkeypatch):
+    import os
+    from subprocess import CompletedProcess
+
+    from installer import provision
+
+    venv_dir = tmp_path / "profile" / "venv"
+    python_in_venv = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python_in_venv.parent.mkdir(parents=True)
+    python_in_venv.touch()
+    plan = provision.ProvisionPlan(
+        app_dir=tmp_path, data_dir=venv_dir.parent, tier="advanced",
+        packs=[], requirements=[], python_exe=tmp_path / "python.exe",
+        uv_exe=tmp_path / "uv.exe", lock_files=(),
     )
-    assert spec and spec.loader
-    bb = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bb)
-
-    assert bb.app_payload_complete(tmp_path) is False
-    (tmp_path / "omniforge.py").write_text("", encoding="utf-8")
-    (tmp_path / "LICENSE").write_text("", encoding="utf-8")
-    assert bb.app_payload_complete(tmp_path) is False, "LICENSE.txt twin is required"
-    (tmp_path / "LICENSE.txt").write_text("", encoding="utf-8")
-    (tmp_path / "installer").mkdir()
-    (tmp_path / "installer" / "provision.py").write_text("", encoding="utf-8")
-    (tmp_path / "omniforge").mkdir()
-    (tmp_path / "omniforge" / "__init__.py").write_text("", encoding="utf-8")
-    assert bb.app_payload_complete(tmp_path) is True
-
-
-def test_refresh_derived_files_recreates_the_licence_twin(tmp_path):
-    """`--skip-staged` must repair a stale app/ tree instead of trusting it."""
-    spec = importlib.util.spec_from_file_location(
-        "build_bootstrap2", PROJECT_ROOT / "scripts" / "build_bootstrap.py"
+    monkeypatch.setattr(
+        provision.subprocess, "run",
+        lambda cmd, **_: CompletedProcess(cmd, 0, stdout=str(tmp_path / "old-python.exe")),
     )
-    assert spec and spec.loader
-    bb = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bb)
 
-    (tmp_path / "LICENSE").write_text("Apache License 2.0\n", encoding="utf-8")
-    derived = bb.refresh_derived_app_files(tmp_path)
-    assert "LICENSE.txt" in derived
-    assert (tmp_path / "LICENSE.txt").read_text(encoding="utf-8") == (
-        "Apache License 2.0\n"
-    ), "the twin must be a byte copy of LICENSE"
+    def recreate(command, **_):
+        assert command[:4] == [str(plan.python_exe), "-m", "venv", "--without-pip"]
+        assert not python_in_venv.exists()
+        python_in_venv.parent.mkdir(parents=True)
+        python_in_venv.touch()
+        return 0
+
+    monkeypatch.setattr(provision, "_run", recreate)
+    assert provision.create_venv(plan) == venv_dir
+    assert python_in_venv.is_file()

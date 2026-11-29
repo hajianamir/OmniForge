@@ -33,10 +33,12 @@ from sklearn.metrics import (
 from omniforge.core.exceptions import DataValidationError, EvaluationError, FeatureEngineeringError
 from omniforge.core.task_inference import infer_supervised_task as _infer_task_type
 from omniforge.core.types import TaskType
-from omniforge.core.utils import to_json_object
+from omniforge.core.utils import model_supports_class_probabilities, to_json_object
+from omniforge.data.number_parsing import unresolved_comma_numbers, unresolved_number_columns
 from omniforge.data.quality import DataQualityProfiler
 from omniforge.eda.shapiro_scope import SHAPIRO_CAP, shapiro_sample_disclosure
 from omniforge.eda.statistics import CRAMERS_V_VARIANT, cramers_v_pearson
+from omniforge.evaluation.metrics import validate_class_probabilities
 from omniforge.mlops.supervisory_monitor import SupervisoryPredictionMonitor
 from omniforge.ui.state import (
     get_active_split_frames,
@@ -473,12 +475,13 @@ def _numeric_working_frame(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, st
                 out[str(col)] = vals
                 label_notes[str(col)] = f"{col} (epoch s)"
     if len(out) < 2:
+        unresolved = set(unresolved_number_columns(df))
         for col in df.columns:
             c_name = str(col)
             if c_name in out:
                 continue
             ser = df[col].dropna().astype(str)
-            if ser.nunique() < 2:
+            if c_name in unresolved or unresolved_comma_numbers(ser).any() or ser.nunique() < 2:
                 continue
             # Deterministic frequency-rank encoding for purely categorical frames
             freqs = ser.value_counts(normalize=True)
@@ -594,31 +597,30 @@ def _resolve_model_eval(
         explain("The model emitted missing or invalid predictions for these evaluation rows.")
         return None
     raw_classes = getattr(est, "classes_", None)
-    classes: list[Any] = list(raw_classes) if raw_classes is not None else []
+    class_array = np.asarray(raw_classes) if raw_classes is not None else np.empty(0)
+    classes: list[Any] = list(class_array) if class_array.ndim == 1 else []
     y_proba: np.ndarray | None = None
     decision_scores: np.ndarray | None = None
     probability_error: str | None = None
     if task in (TaskType.BINARY_CLASSIFICATION, TaskType.MULTICLASS_CLASSIFICATION):
         probability_error = "The estimator does not provide valid class probabilities."
-        if hasattr(est, "predict_proba"):
+        if len(classes) >= 2 and model_supports_class_probabilities(est):
             try:
-                raw_p = np.asarray(est.predict_proba(X_eval), dtype=float)
-                if (
-                    len(classes) >= 2
-                    and raw_p.shape == (len(X_eval), len(classes))
-                    and np.isfinite(raw_p).all()
-                    and (raw_p >= 0.0).all()
-                    and (raw_p <= 1.0).all()
-                    and np.allclose(raw_p.sum(axis=1), 1.0, atol=1e-6, rtol=0.0)
-                ):
-                    y_proba = raw_p
-                    probability_error = None
+                y_proba, _, _ = validate_class_probabilities(y_eval.to_numpy(), est.predict_proba(X_eval), classes=classes)
+                probability_error = None
             except Exception:
                 pass
         if y_proba is None and len(classes) == 2 and hasattr(est, "decision_function"):
             try:
                 scores = np.asarray(est.decision_function(X_eval), dtype=float)
-                if scores.shape == (len(X_eval),) and np.isfinite(scores).all():
+                class_index = pd.Index(classes)
+                if (
+                    scores.shape == (len(X_eval),)
+                    and np.isfinite(scores).all()
+                    and class_index.is_unique
+                    and not class_index.hasnans
+                    and y_eval.isin(class_index).all()
+                ):
                     decision_scores = scores
             except Exception:
                 pass
@@ -816,6 +818,11 @@ def generate_live_chart(
     primary_target = targets[0] if targets else None
     num_df, label_notes = _numeric_working_frame(df)
     num_cols: list[str] = [str(c) for c in num_df.columns]
+    unresolved = set(unresolved_number_columns(df))
+    for feature, kind in ((feature_x, spec.feature_x_kind), (feature_y, spec.feature_y_kind)):
+        if feature in df.columns and kind == "numeric" and feature not in num_df.columns:
+            if feature in unresolved or unresolved_comma_numbers(df[feature]).any():
+                raise LiveChartUnavailable(f"Column '{feature}' needs a verified number format before numeric charting.")
 
     def _pick_num_x(prefer_non_target: bool = True) -> str:
         if feature_x and feature_x in num_df.columns:
@@ -2276,7 +2283,7 @@ def _extract_binary_clf_scores(
     classes = model_eval.classes
     if model_eval.y_proba is not None and len(classes) >= 2:
         if len(classes) == 2:
-            pos_idx = 1
+            pos_idx = int(np.argmax(classes))
         else:
             counts = model_eval.y_true.value_counts()
             observed = [(int(counts.get(label, 0)), pos) for pos, label in enumerate(classes)]
@@ -2284,8 +2291,9 @@ def _extract_binary_clf_scores(
         label = classes[pos_idx]
         scores = model_eval.y_proba[:, pos_idx]
     elif not require_probabilities and model_eval.decision_scores is not None and len(classes) == 2:
-        label = classes[1]
-        scores = model_eval.decision_scores
+        pos_idx = int(np.argmax(classes))
+        label = classes[pos_idx]
+        scores = model_eval.decision_scores if pos_idx == 1 else -model_eval.decision_scores
     else:
         raise LiveChartUnavailable(model_eval.probability_error or "The estimator does not provide valid scores for this chart.")
     y_bin = (model_eval.y_true == label).to_numpy(dtype=int)

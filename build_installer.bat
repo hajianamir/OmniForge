@@ -5,7 +5,7 @@ REM
 REM  Produces:  dist\installer\OmniForge-4.0.0-Setup.exe   (~30-35 MB)
 REM
 REM  This replaces the PyInstaller flow for the installer:
-REM      app code + embeddable CPython + uv + hash-pinned locks
+REM      app code + CPython NuGet runtime + uv + hash-pinned locks
 REM  The Python dependencies are installed into a private venv ON THE USER'S PC
 REM  by installer\provision.py (that is what keeps the download small).
 REM
@@ -22,7 +22,6 @@ cd /d "%~dp0"
 set "ROOT=%CD%"
 set "PY_EXE=python"
 set "ISCC="
-set "PY_VERSION=3.13.9"
 set "LAUNCH_MODE=py"
 set "SKIP_LOCKS=0"
 set "DO_CLEAN=0"
@@ -107,21 +106,8 @@ if "%CHECK_ONLY%"=="1" (
     goto done
 )
 
-REM ------------------------------------------------------------ launcher images
 echo.
-echo [2/6] Preparing CPython launcher images ^(venvlauncher.exe^)...
-if not exist ".cache\bootstrap" mkdir ".cache\bootstrap"
-set "LAUNCHER_ZIP=%ROOT%\.cache\bootstrap\python-%PY_VERSION%-amd64.zip"
-if not exist "!LAUNCHER_ZIP!" (
-    echo         Downloading python-%PY_VERSION%-amd64.zip ^(~33 MB, one time^)...
-    %PY_EXE% -c "import urllib.request,sys;urllib.request.urlretrieve('https://www.python.org/ftp/python/%PY_VERSION%/python-%PY_VERSION%-amd64.zip', sys.argv[1])" "!LAUNCHER_ZIP!"
-    if errorlevel 1 (
-        echo [WARN] Download failed. The installer will fall back to OmniForge.cmd instead of OmniForge.exe.
-        set "LAUNCHER_ZIP="
-    )
-) else (
-    echo         Reusing cached !LAUNCHER_ZIP!
-)
+echo [2/6] The staging script will fetch the pinned CPython runtime.
 
 REM ------------------------------------------------------------------- locks
 echo.
@@ -143,15 +129,7 @@ if "%DO_CLEAN%"=="1" if exist "dist\omniforge-bootstrap" (
     echo         Removing old dist\omniforge-bootstrap
     rmdir /S /Q "dist\omniforge-bootstrap"
 )
-REM Incremental: keep a complete app\ tree, refresh runtime/locks/launchers only.
-REM --clean forces a full re-copy of app\ as well.
-set "STAGE_FLAGS=--skip-staged"
-if "%DO_CLEAN%"=="1" set "STAGE_FLAGS="
-if defined LAUNCHER_ZIP (
-    %PY_EXE% scripts\build_bootstrap.py --launcher-zip "!LAUNCHER_ZIP!" %STAGE_FLAGS%
-) else (
-    %PY_EXE% scripts\build_bootstrap.py %STAGE_FLAGS%
-)
+%PY_EXE% scripts\build_bootstrap.py
 if errorlevel 1 (
     echo [ERROR] Payload staging failed. See the messages above.
     goto fail
@@ -160,7 +138,7 @@ if errorlevel 1 (
 REM Every file the installer references must exist in the payload. LICENSE.txt is the one
 REM ISCC actually reads ([Setup] LicenseFile only accepts .txt/.rtf); LICENSE is the original.
 set "PAYLOAD_MISSING=0"
-for %%F in ("app\LICENSE" "app\LICENSE.txt" "app\omniforge.py" "app\installer\provision.py" "runtime\python\python.exe" "runtime\python\OmniForge.exe" "locks\advanced.lock") do (
+for %%F in ("app\LICENSE" "app\LICENSE.txt" "app\omniforge.py" "app\installer\provision.py" "runtime\python\python.exe" "runtime\python\Lib\venv\__init__.py" "locks\advanced.lock") do (
     if not exist "dist\omniforge-bootstrap\%%~F" (
         echo [ERROR] Payload is missing %%~F
         set "PAYLOAD_MISSING=1"
@@ -219,7 +197,7 @@ echo ===========================================================================
 echo   [FAILED] Build aborted. Nothing was installed; dist\ may be incomplete.
 echo   Tip: run the steps manually to see full output:
 echo     python scripts\build_locks.py
-echo     python scripts\build_bootstrap.py --launcher-zip .cache\bootstrap\python-%PY_VERSION%-amd64.zip
+echo     python scripts\build_bootstrap.py
 echo     "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" installer\omniforge_installer_tiers.iss
 echo ============================================================================
 if "%PAUSE_AT_END%"=="1" pause
