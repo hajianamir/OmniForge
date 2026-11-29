@@ -81,13 +81,11 @@ jobs:
           echo "payload MB: $(du -sm dist/omniforge-bootstrap | cut -f1)"
 
       # ------------------------------------------------------------ dry checks
-      - name: Install application and test dependencies
-        run: python -m pip install --quiet -e ".[dev,api,ui,reporting,data,forecasting]"
-
       - name: Lint + type-check the installers / catalogue
         run: |
+          python -m pip install --require-hashes -r locks/dev.lock
           python -m ruff check src/omniforge/capabilities.py installer/ scripts/
-          python -m mypy installer/provision.py src/omniforge/capabilities.py
+          python -m mypy --follow-imports=silent installer/provision.py src/omniforge/capabilities.py
 
       # Inno's own compiler stops at the first bad line and only runs on Windows.
       # This gate surfaces every .iss problem (identifier characters, undefined defines,
@@ -104,7 +102,7 @@ jobs:
       - name: Capability catalogue + installer-script tests
         env:
           PYTHONPATH: src
-        run: python -m pytest tests/unit/test_capability_packs.py tests/unit/test_installer_iss.py -q
+        run: python -m pytest --confcutdir tests/unit tests/unit/test_capability_packs.py tests/unit/test_installer_iss.py -q
 
       # ------------------------------------------------- real provisioning run
       - name: Provision the Simple tier into a clean directory
@@ -138,7 +136,12 @@ jobs:
         run: |
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
             "/DStagingDir=${{ github.workspace }}\dist\omniforge-bootstrap" `
-            "installer\omniforge_installer_tiers.iss"
+            "installer\omniforge_installer_tiers.iss" 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\inno-compile.log"
+          if ($LASTEXITCODE -ne 0) {
+            $details = (Get-Content "$env:RUNNER_TEMP\inno-compile.log" -Tail 5) -join " "
+            Write-Output "::error title=Inno Setup compilation failed::$details"
+            exit $LASTEXITCODE
+          }
 
       - name: Check installer size (budget guard)
         shell: bash

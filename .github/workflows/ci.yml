@@ -20,8 +20,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,api,ui,reporting,data,forecasting]"
+          python -m pip install --require-hashes -r requirements.lock -r requirements-build.lock -r locks/dev.lock
+          python -m pip install --no-deps --no-build-isolation -e .
       - name: Ruff lint
         run: ruff check src tests
       - name: Mypy type check
@@ -97,7 +97,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install the Redis backend and test dependencies
-        run: python -m pip install -e ".[dev,redis,api,data]"
+        run: |
+          python -m pip install --require-hashes -r requirements.lock -r requirements-build.lock -r locks/dev.lock
+          python -m pip install --no-deps --no-build-isolation -e .
+          python -m pip install --only-binary=:all: redis==8.2.0
       - name: Verify the shared rate limit against Redis
         env:
           OMNIFORGE_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/0
@@ -136,8 +139,9 @@ jobs:
           python-version: "3.12"
       - name: Install backend
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,api,ui,reporting,data,forecasting]"
+          python -m pip install --require-hashes -r requirements.lock -r requirements-build.lock -r locks/dev.lock
+          python -m pip install --no-deps --no-build-isolation -e .
+          python -m pip install --only-binary=:all: polars==2.2.0
       - name: Run live Workbench browser regressions
         run: |
           set -euo pipefail
@@ -171,8 +175,8 @@ jobs:
           python-version: "3.12"
       - name: Install backend
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,api,ui,reporting,data,forecasting]"
+          python -m pip install --require-hashes -r requirements.lock -r requirements-build.lock -r locks/dev.lock
+          python -m pip install --no-deps --no-build-isolation -e .
       - name: Enforce latency & memory budgets (p95)
         run: python scripts/latency_budget_benchmark.py
   docker-registry-persistence:
