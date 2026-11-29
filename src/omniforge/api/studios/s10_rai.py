@@ -55,6 +55,8 @@ def s10_run_dag(
     active_df = _wb()._require_df(state)
     df = _wb().get_analysis_dataframe(state, active_df)
     targets = _wb().get_selected_targets(state, df)
+    scope_lock = state.get("uap_split_lock")
+    scope_exclusions = tuple(state.get("uap_excluded_columns") or ())
     target = req.target if (req.target and req.target in df.columns) else (targets[0] if targets else None)
     if target is not None and ("features" in req.stages or "automl" in req.stages):
         df = df.drop(columns=[col for col in targets if col != target])
@@ -194,6 +196,7 @@ def s10_run_dag(
                     "best_model": r.best_model_name,
                     "score": r.best_score,
                     "score_partition": "validation",
+                    "primary_metric": r.primary_metric,
                     "lift": r.lift_over_best_baseline,
                     "reserved_test_rows": len(ctx.get("test_df")),
                     "upstream_data_fingerprint": compute_df_fingerprint(w_df),
@@ -212,6 +215,14 @@ def s10_run_dag(
         dag,
         initial_artifacts={"data": df.copy(), "train_df": init_train, "test_df": init_test},
     )
+    if (
+        _wb().get_session_state(sid) is not state
+        or state.get("uap_df") is not active_df
+        or state.get("uap_split_lock") is not scope_lock
+        or (state.get("uap_targets") or []) != targets
+        or tuple(state.get("uap_excluded_columns") or ()) != scope_exclusions
+    ):
+        raise HTTPException(status_code=409, detail="The study changed during pipeline execution. Run the DAG again on the current study.")
     state["uap_dag_result"] = exec_res
     dump: dict[str, Any] = {
         **exec_res.to_dict(),
@@ -220,4 +231,14 @@ def s10_run_dag(
     _wb().record_lineage(
         state, "Pipeline DAG", f"Executed {len(req.stages)}-stage DAG", f"Status={dump.get('status', 'completed')}"
     )
-    return wb_cache_and_respond(state, sid, "s10_dag", {"execution": dump, "nodes": nodes, "edges": edges})
+    return wb_cache_and_respond(state, sid, "s10_dag", {
+        "execution": dump,
+        "nodes": nodes,
+        "edges": edges,
+        "run_input": {
+            "target": target,
+            "split_source": "split_lock" if locked_split.get("active") else "internal_holdout" if not init_test.empty else "no_holdout",
+            "training_rows": len(init_train),
+            "reserved_rows": len(init_test),
+        },
+    })

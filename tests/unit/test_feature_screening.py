@@ -34,3 +34,19 @@ def test_screen_marks_singleton_class_as_not_evaluable() -> None:
     screen = screen_marginal_features(X, y, {"measurement": "measurement"}, classification=True, alpha=0.05)
     assert not screen.retained and screen.n_tests == 0
     assert screen.adjusted_p_values == {"measurement": None}
+
+
+def test_exactly_redundant_predictors_have_a_stable_tie_break() -> None:
+    levels = list(range(-5, 5))
+    X = pd.DataFrame({
+        "proxy": [v for v in levels for _ in levels],
+        "signal": [v for v in levels for _ in levels],
+        "independent": levels * len(levels),
+    })
+    y = 2.0 * X["signal"] + X["independent"]
+    sources = {name: name for name in X}
+    for columns in (X.columns, X.columns[::-1]):
+        screen = screen_marginal_features(X[columns], y, sources, classification=False, alpha=0.05)
+        assert set(screen.retained) == {"proxy", "independent"}
+        assert screen.correlated_with["signal"].kept == "proxy"
+        assert screen.correlated_with["signal"].absolute_correlation == pytest.approx(1.0)

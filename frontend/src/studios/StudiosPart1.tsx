@@ -1543,7 +1543,7 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
           </div>
         )}
         <label className="row"><input type="checkbox" checked={significantOnly} onChange={(e) => setSignificantOnly(e.target.checked)} /> Screen baseline predictors for significance on training rows only</label>
-        <p>Uses a marginal F-test with Bonferroni correction at the selected α. Not passing is not proof a variable is irrelevant: this screen can miss interactions and assumes independent rows.</p>
+        <p>Uses a marginal F-test with Bonferroni correction at the selected α. When inputs have |Pearson r| ≥ 0.90, the predictor with stronger evidence is considered first. Screening can miss interactions and assumes independent rows.</p>
         {runScope && <label className="row"><input type="checkbox" checked={useRunScope} onChange={(e) => setUseRunScope(e.target.checked)} /> Use prepared Studio 05 scope for baseline fitting</label>}
         {useRunScope && runScope && <p>Ignored by Studio 05 scope: {runScope.ignored_columns.join(', ') || 'None'}</p>}
         <button className="btn btn-primary" disabled={busy || !ws.has_dataset || (mode === 'custom' && !selectedMods.length)} onClick={run}>
@@ -1578,6 +1578,9 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
               <p>{columns.length ? `Used in fitting: ${columns.join(', ')}` : 'Baseline not fitted: no predictor passed the training-only screen.'}</p>
               {screen && <>
                 <p>Excluded by significance screen (α = {screen.alpha}): {screen.excluded.join(', ') || 'None'}</p>
+                {Object.entries(screen.correlated_with ?? {}).map(([name, entry]) => (
+                  <p key={name}>Dropped {name} as redundant with {entry.kept} (|r| = {entry.absolute_correlation.toFixed(3)})</p>
+                ))}
                 {screen.not_evaluable.length > 0 && <p>Not evaluable: {screen.not_evaluable.join(', ')}</p>}
               </>}
             </div>;
@@ -2041,7 +2044,7 @@ export const Studio05Features: React.FC<StudioProps> = ({ ws, onSync, bumpGrid, 
               <input type="number" min={1} max={50} value={topK} onChange={(e) => setTopK(Number(e.target.value))} style={{ width: 80 }} />
             </label>
           </div>
-          <label className="row"><input type="checkbox" checked={significantOnly} onChange={(e) => setSignificantOnly(e.target.checked)} /> Only rank predictors that pass a marginal significance screen (adjusted p &lt; 0.05)</label>
+          <label className="row"><input type="checkbox" checked={significantOnly} onChange={(e) => setSignificantOnly(e.target.checked)} /> Screen for significance (adjusted p &lt; 0.05) and remove highly correlated duplicates (|r| ≥ 0.90) before ranking</label>
           {significantOnly && !ws.split_lock?.active && <p>Without Split Lock, ranking is exploratory. Lock the split to apply this screening to a model or study.</p>}
           <div className="row">
             <button className="btn btn-primary" disabled={busy || !ws.has_dataset} onClick={async () => {
@@ -2081,6 +2084,9 @@ export const Studio05Features: React.FC<StudioProps> = ({ ws, onSync, bumpGrid, 
           )}
           {selRes.significance_screen && <>
             <p>Excluded by significance screen: {selRes.significance_screen.excluded.join(', ') || 'None'}</p>
+            {Object.entries(selRes.significance_screen.correlated_with ?? {}).map(([name, entry]) => (
+              <p key={name}>Dropped {name} as redundant with {entry.kept} (|r| = {entry.absolute_correlation.toFixed(3)})</p>
+            ))}
             {selRes.significance_screen.not_evaluable.length > 0 && <p>Not evaluable: {selRes.significance_screen.not_evaluable.join(', ')}</p>}
             {!selRes.significance_screen.retained.length && <p>No predictor passed. No scope or exclusions were applied.</p>}
           </>}

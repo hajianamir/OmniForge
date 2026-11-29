@@ -184,7 +184,7 @@ export const HANDBOOK_CHAPTERS_PART2: StudioChapter[] = [
     title: 'Visual DAG Pipeline Builder',
     subtitle: 'Reproducible Directed Acyclic Graph (DAG) workflow orchestrator chaining Quality -> Cleaning -> EDA -> Features -> AutoML.',
     overview:
-      'Once you have explored your dataset interactively across Studios 01–06, Studio 10 lets you execute a standardized, deterministic, multi-stage Directed Acyclic Graph (DAG) pipeline in one click. Every stage passes verified typed artifacts to the next stage with per-node runtime logging and complete data-lineage recording.',
+      'Studio 10 runs an ordered workflow on an isolated copy of the active study. It runs the selected steps with pipeline defaults instead of reusing saved reports or interactive studio settings. Use the run report to see which stages completed and what validation score the pipeline produced.',
     realWorldApplications: [
       'Running repeatable weekly or monthly analytics refreshes on new data drops with guaranteed stage ordering.',
       'Benchmarking end-to-end pipeline execution time and verifying zero runtime breakage across stages.',
@@ -193,9 +193,9 @@ export const HANDBOOK_CHAPTERS_PART2: StudioChapter[] = [
     stepByStep: [
       'Toggle which pipeline stages to include (quality, clean, eda, features, automl).',
       'Review the visual DAG dependency graph.',
-      'Click "Execute Visual DAG Pipeline" and inspect per-node execution status, timings, and produced artifacts.',
+      'Click "Execute Pipeline DAG" and inspect the run summary, timings, and stage outputs. Use Studio 06 to train and publish a model for predictions.',
     ],
-    provenanceRule: 'Executes selected stages sequentially on your active session workspace and logs a formal Pipeline DAG event in lineage.',
+    provenanceRule: 'Executes on a copy without committing data changes or replacing the Studio 06 leaderboard and active model. Records a Pipeline DAG event in lineage.',
     methods: [
       {
         name: 'Topological DAG Execution Engine',
@@ -208,7 +208,7 @@ export const HANDBOOK_CHAPTERS_PART2: StudioChapter[] = [
         },
         whenToUse: 'Whenever you want one-click end-to-end automation after confirming dataset schema and target selection.',
         recommendedParams: 'Standard sequence: quality -> clean -> eda -> features -> automl.',
-        pitfalls: 'Enable Split Lock in the topbar BEFORE running a DAG containing clean + features + automl to maintain zero leakage.',
+        pitfalls: 'Enable Split Lock to use your study partitions. The pipeline’s AutoML score is from validation inside the training partition; reserved rows are not used to score the pipeline candidate.',
       },
     ],
     thresholdTables: [

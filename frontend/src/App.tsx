@@ -417,7 +417,11 @@ export const App: React.FC = () => {
       <aside className="sidebar">
         <div className="sidebar-section">CRISP-DM 14-Studio Lifecycle</div>
         {STUDIOS.map((s) => {
-          const isDone = Boolean(ws.studio_completed?.[s.id]);
+          // DAG publishes only its scoped result; its delayed response is not
+          // authoritative for the rest of the workspace.
+          const isDone = Boolean(ws.studio_completed?.[s.id] || (s.id === '10' && studioCache.s10_dag));
+          const isHistorical = isDone && ws.historically_completed_studios?.includes(s.id);
+          const completionLabel = isHistorical ? 'Completed on previous study' : isDone ? 'Completed' : 'Pending';
           return (
             <button
               key={s.id}
@@ -425,12 +429,12 @@ export const App: React.FC = () => {
               data-completed={isDone ? 'true' : 'false'}
               className={`nav-item ${studio === s.id ? 'active' : ''}`}
               onClick={() => navigateStudio(s.id)}
-              title={`${s.id} · ${s.title}${isDone ? ' (Completed)' : ''}`}
+              title={`${s.id} · ${s.title}${isDone ? ` (${completionLabel})` : ''}`}
             >
               <span className="nav-code">{s.id}</span>
               {ICONS[s.id]}
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.short}</span>
-              <span className={`studio-led ${isDone ? 'done' : ''}`} aria-label={isDone ? 'Completed' : 'Pending'} />
+              <span className={`studio-led ${isDone ? 'done' : ''}`} aria-label={completionLabel} />
             </button>
           );
         })}

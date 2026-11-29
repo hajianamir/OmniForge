@@ -152,6 +152,18 @@ test('native AutoML separates candidate validation, test scores, and unconfirmed
   await expect(page.getByText('Point Lift vs Strong Reference:', { exact: false })).toBeVisible();
   await expect(page.getByText('Paired comparison unavailable', { exact: false }).first()).toBeVisible();
   await expect(page.getByText('Validation f1_weighted (higher is better)').first()).toBeVisible();
+
+  await page.locator('[data-studio="10"]').click();
+  for (const stage of ['CLEAN', 'EDA', 'FEATURES', 'AUTOML']) {
+    await page.getByRole('button', { name: stage, exact: true }).click();
+  }
+  await page.getByRole('button', { name: 'Execute Pipeline DAG' }).click();
+  await expect(page.getByText('Last pipeline run · success')).toBeVisible();
+  await page.locator('[data-studio="06"]').click();
+  await expect(launch).toBeEnabled();
+  await expect(page.getByLabel('Target for this run')).toHaveValue('target');
+  await expect(page.getByLabel('Time Budget (sec)')).toHaveValue('10');
+  await expect(page.getByText(`Selected Candidate Leaderboard · target (${result.backend_used})`, { exact: true })).toBeVisible();
 });
 
 test('mining selects each outcome explicitly and live charts follow studio scope', async ({ page }) => {
@@ -295,10 +307,16 @@ test('Studio 05 hands off screened inputs and keeps earlier Studio 03/04 reports
   await expect(page.getByText(/Applied to study .* Source predictors: signal/)).toBeVisible();
   await page.locator('[data-studio="03"]').click();
   await expect(page.getByText(/Previous-study diagnostics/)).toBeVisible();
+  for (const studio of ['03', '04']) {
+    const light = page.locator(`[data-studio="${studio}"]`);
+    await expect(light).toHaveAttribute('data-completed', 'true');
+    await expect(light.getByLabel('Completed on previous study')).toBeAttached();
+  }
   await expect(page.getByText('Used in fitting: signal', { exact: true })).toBeVisible();
   await page.reload();
   await page.locator('[data-studio="04"]').click();
   await expect(page.getByText(/Previous-study EDA/)).toBeVisible();
+  await expect(page.locator('[data-studio="04"]')).toHaveAttribute('data-completed', 'true');
   await expect(page.getByText('Distribution: weak', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Run Automated EDA' }).click();
   await expect(page.getByText(/Previous-study EDA/)).toHaveCount(0);
