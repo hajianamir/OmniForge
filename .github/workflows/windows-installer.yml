@@ -81,9 +81,11 @@ jobs:
           echo "payload MB: $(du -sm dist/omniforge-bootstrap | cut -f1)"
 
       # ------------------------------------------------------------ dry checks
+      - name: Install application and test dependencies
+        run: python -m pip install --quiet -e ".[dev,api,ui,reporting,data,forecasting]"
+
       - name: Lint + type-check the installers / catalogue
         run: |
-          python -m pip install --quiet ruff mypy
           python -m ruff check src/omniforge/capabilities.py installer/ scripts/
           python -m mypy installer/provision.py src/omniforge/capabilities.py
 
@@ -99,14 +101,10 @@ jobs:
           python installer/provision.py --tier advanced --check-only --app-dir dist/omniforge-bootstrap
           python installer/provision.py --tier simple  --check-only --app-dir dist/omniforge-bootstrap
 
-      # tests/conftest.py imports omniforge, which imports the mlops/data stack: installing
-      # only pytest makes this step fail on `import sqlalchemy`. Install the package instead.
       - name: Capability catalogue + installer-script tests
         env:
           PYTHONPATH: src
-        run: |
-          python -m pip install --quiet -e ".[dev,api,ui,reporting,data,forecasting]"
-          python -m pytest tests/unit/test_capability_packs.py tests/unit/test_installer_iss.py -q
+        run: python -m pytest tests/unit/test_capability_packs.py tests/unit/test_installer_iss.py -q
 
       # ------------------------------------------------- real provisioning run
       - name: Provision the Simple tier into a clean directory
