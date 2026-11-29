@@ -110,6 +110,7 @@ export interface WorkspaceState {
   };
   cached_result_keys?: string[];
   historical_result_keys?: string[];
+  historically_completed_studios?: string[];
   split_lock: SplitLockSummary | null;
   total_deleted_rows: number;
   format_audit_issues: number;

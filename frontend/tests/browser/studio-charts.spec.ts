@@ -767,3 +767,35 @@ for (const calibrated of [false, true]) {
     }
   });
 }
+
+
+test('a DAG response cannot clear the Studio 06 leaderboard or disable launch', async ({ page }) => {
+  const results = { s06_automl: {
+    target: 'target', backend_used: 'native', primary_metric: 'f1_weighted',
+    best_model_name: 'random_forest', best_score: 0.93, leaderboard: [],
+  } };
+  const backend = new MockWorkbench(results);
+  await backend.install(page);
+  await page.route('**/api/workbench/s10/run', async route => {
+    await route.fulfill({ json: {
+      execution: { status: 'success', step_outputs: { step_5_automl: {
+        best_model: 'pipeline-only', primary_metric: 'f1_weighted', score: 0.8,
+      } } },
+      state: { ...backend.state, has_dataset: false, targets: [], cached_result_keys: ['s10_dag'] },
+    } });
+  });
+  await page.goto('/');
+  await openStudio(page, '06');
+  const launch = page.getByRole('button', { name: 'Launch AutoML Tournament' });
+  const leaderboard = page.getByText('Selected Candidate Leaderboard · target (native)', { exact: true });
+  await expect(leaderboard).toBeVisible();
+  await page.getByLabel('Time Budget (sec)').fill('67');
+  await openStudio(page, '10');
+  await page.getByRole('button', { name: 'Execute Pipeline DAG' }).click();
+  await expect(page.getByText(/Pipeline-only candidate: pipeline-only/)).toBeVisible();
+  await expect(page.locator('[data-studio="10"]')).toHaveAttribute('data-completed', 'true');
+  await openStudio(page, '06');
+  await expect(leaderboard).toBeVisible();
+  await expect(launch).toBeEnabled();
+  await expect(page.getByLabel('Time Budget (sec)')).toHaveValue('67');
+});

@@ -174,8 +174,9 @@ def test_committed_engineering_preserves_historical_charts_and_invalidates_live_
     assert state["uap_eda_report"] is None and state["uap_mining_result"] is None
     assert state["uap_fs_scores"] is None
     assert not state["uap_baseline_models"] and state["uap_diag_report"] is None
-    assert not engineering.json()["state"]["studio_completed"]["03"]
-    assert not engineering.json()["state"]["studio_completed"]["04"]
+    progress = engineering.json()["state"]
+    assert all(progress["studio_completed"][key] for key in ("01", "02", "03", "04"))
+    assert progress["historically_completed_studios"] == ["02", "03", "04"]
 
     refreshed = client.post("/api/workbench/s04/eda", headers=headers)
     assert refreshed.status_code == 200, refreshed.text
@@ -183,8 +184,13 @@ def test_committed_engineering_preserves_historical_charts_and_invalidates_live_
     rerun = client.post("/api/workbench/s03/run", headers=headers, json=diagnostics_req)
     assert rerun.status_code == 200, rerun.text
     assert rerun.json()["state"]["historical_result_keys"] == ["s04_hypothesis"]
+    assert rerun.json()["state"]["historically_completed_studios"] == ["02"]
     assert set(generated) & {item["column"] for item in refreshed.json()["distributions"]}
     assert client.get("/api/workbench/results", headers=headers).json()["results"]["s04_eda"]["distributions"] == refreshed.json()["distributions"]
+    _upload(client, headers)
+    fresh = client.get("/api/workbench/state", headers=headers).json()
+    assert not fresh["historically_completed_studios"]
+    assert not any(fresh["studio_completed"][key] for key in ("02", "03", "04"))
 
 
 def test_noop_selection_does_not_discard_existing_charts() -> None:
@@ -811,6 +817,7 @@ def test_baseline_and_feature_selection_screen_on_locked_training_rows_only() ->
     client, headers = _client()
     frame = pd.DataFrame({
         "event_time": pd.date_range("2025-01-01", periods=100),
+        "inverse_proxy": [-i + i % 3 for i in range(100)],
         "signal": list(range(100)),
         "holdout_proxy": [-1, 1, 1, -1] * 20 + list(range(240, 300, 3)),
         "target": list(range(0, 300, 3)),
@@ -833,6 +840,9 @@ def test_baseline_and_feature_selection_screen_on_locked_training_rows_only() ->
     screen = report["baseline_feature_screen"]["target"]
     assert screen["retained"] == ["signal"]
     assert screen["excluded"] == ["holdout_proxy"]
+    assert screen["adjusted_p_values"]["inverse_proxy"] < screen["alpha"]
+    assert screen["correlated_with"]["inverse_proxy"]["kept"] == "signal"
+    assert screen["correlated_with"]["inverse_proxy"]["absolute_correlation"] >= 0.90
     assert report["baseline_feature_cols"] == {"target": ["signal"]}
     assert report["baseline_equations"]["target"]
     principal = Principal(subject="api_key_principal", roles=["admin"], tenant_id="default-tenant")
@@ -845,17 +855,17 @@ def test_baseline_and_feature_selection_screen_on_locked_training_rows_only() ->
     scoped = client.post("/api/workbench/s05/select", headers=headers, json={**select, "apply_to_run": True})
     assert scoped.status_code == 200, scoped.text
     assert scoped.json()["significance_screen"] == screen
-    assert scoped.json()["run_scope"] == {"ignored_columns": ["holdout_proxy"]}
+    assert scoped.json()["run_scope"] == {"ignored_columns": ["inverse_proxy", "holdout_proxy"]}
     assert scoped.json()["state"]["historical_result_keys"] == []
     assert scoped.json()["state"]["columns"] == list(frame.columns)
 
-    no_signal = client.post("/api/workbench/s03/run", headers=headers, json={**diagnostics, "ignored_columns": ["signal"]})
+    no_signal = client.post("/api/workbench/s03/run", headers=headers, json={**diagnostics, "ignored_columns": ["inverse_proxy", "signal"]})
     assert no_signal.status_code == 200, no_signal.text
     assert no_signal.json()["report"]["baseline_feature_cols"] == {"target": []}
     assert not no_signal.json()["report"]["baseline_equations"]
     assert not state["uap_baseline_models"]
 
-    excluded = client.post("/api/workbench/exclusions", headers=headers, json={"excluded_columns": ["signal"]})
+    excluded = client.post("/api/workbench/exclusions", headers=headers, json={"excluded_columns": ["inverse_proxy", "signal"]})
     assert excluded.status_code == 200, excluded.text
     for action in ("commit", "apply_to_run"):
         rejected = client.post("/api/workbench/s05/select", headers=headers, json={**select, action: True})

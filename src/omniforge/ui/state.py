@@ -27,6 +27,7 @@ _DOWNSTREAM_KEYS: tuple[str, ...] = (
     "uap_validation_report",
     "uap_eda_report",
     "uap_feature_report",
+    "uap_s02_pre_feature_completed",
     "uap_s05_engineered",
     "uap_digital_twin",
     "uap_mpc_controller",
@@ -145,6 +146,7 @@ def default_workspace_dict() -> dict[str, Any]:
         "uap_s01_cleaned": False,
         "uap_s02_last_cluster_deleted": None,
         "uap_s02_last_anomaly_deleted": None,
+        "uap_s02_pre_feature_completed": False,
         "uap_s02_cluster_committed": False,
         "uap_s02_cluster_summary": None,
         "uap_s02_anomaly_committed": False,
@@ -412,7 +414,7 @@ def _invalidate_split_results(state: dict[str, Any]) -> None:
     _reset_downstream_state(
         state,
         keep_keys={
-            "uap_quality", "uap_clean_report", "uap_mining_result", "uap_eda_report",
+            "uap_quality", "uap_clean_report", "uap_mining_result", "uap_eda_report", "uap_s02_pre_feature_completed",
             "uap_hypothesis_battery", "uap_forecast_report", "uap_forecast_result",
             "uap_causal_result", "uap_opt_result", "uap_sim_result",
         },
@@ -1046,6 +1048,10 @@ def update_active_dataset(
             stage_key = "s05_features"
 
     keep_keys = set(_STAGE_PRESERVE_KEYS.get(stage_key or "", ()))
+    if stage_key == "s05_features":
+        # Remember workflow progress, not the outdated mining/preview objects.
+        state["uap_s02_pre_feature_completed"] = _studio02_completed(state)
+        keep_keys.add("uap_s02_pre_feature_completed")
     saved_vals = {k: state.get(k) for k in keep_keys if k in state}
 
     get_selected_targets(state, updated)
@@ -1382,16 +1388,9 @@ def workflow_completion_status(state: dict[str, Any]) -> list[tuple[str, bool]]:
         or state.get("uap_clean_report") is not None
         or state.get("uap_split_lock") is not None
     )
-    s02_done = bool(
-        state.get("uap_s02_cluster_committed")
-        or state.get("uap_s02_anomaly_committed")
-        or state.get("uap_s02_cluster_summary") is not None
-        or state.get("uap_s02_anomaly_summary") is not None
-        or state.get("uap_clustering_result") is not None
-        or state.get("uap_anomaly_df") is not None
-        or state.get("uap_mining_result") is not None
-    )
-    s03_s04_done = bool(state.get("uap_diag_report") is not None or state.get("uap_eda_report") is not None)
+    completed = studio_completion_map(state)
+    s02_done = completed["02"]
+    s03_s04_done = completed["03"] or completed["04"]
     s05_done = bool(state.get("uap_feature_report") is not None or state.get("uap_fs_selected_cols") is not None)
     s06_done = bool(
         state.get("uap_active_model") is not None
@@ -1416,25 +1415,45 @@ def workflow_completion_status(state: dict[str, Any]) -> list[tuple[str, bool]]:
     ]
 
 
+def _studio02_current(state: dict[str, Any]) -> bool:
+    return bool(
+        state.get("uap_s02_cluster_committed")
+        or state.get("uap_s02_anomaly_committed")
+        or state.get("uap_s02_cluster_summary") is not None
+        or state.get("uap_s02_anomaly_summary") is not None
+        or state.get("uap_clustering_result") is not None
+        or state.get("uap_anomaly_df") is not None
+        or state.get("uap_mining_result") is not None
+    )
+
+
+def _studio02_completed(state: dict[str, Any]) -> bool:
+    return bool(state.get("uap_s02_pre_feature_completed")) or _studio02_current(state)
+
+
+def historically_completed_studios(state: dict[str, Any]) -> list[str]:
+    """Identify green completion lights backed only by previous-study work."""
+    results = get_studio_results(state)
+    historical = set(historical_studio_result_keys(state))
+    studios = []
+    if state.get("uap_s02_pre_feature_completed") and not _studio02_current(state):
+        studios.append("02")
+    if "s03_diagnostics" in historical and state.get("uap_diag_report") is None:
+        studios.append("03")
+    if (historical & {"s04_eda", "s04_hypothesis"} and state.get("uap_eda_report") is None
+            and not ("s04_hypothesis" in results and "s04_hypothesis" not in historical)):
+        studios.append("04")
+    return studios
+
+
 def studio_completion_map(state: dict[str, Any]) -> dict[str, bool]:
     """Return persistent per-studio green completion flags for sidebar status dots (Studios 01..14)."""
     res = state.get("uap_studio_results") or {}
     return {
         "01": state.get("uap_df") is not None,
-        "02": bool(
-            state.get("uap_s02_cluster_committed")
-            or state.get("uap_s02_anomaly_committed")
-            or state.get("uap_s02_cluster_summary") is not None
-            or state.get("uap_s02_anomaly_summary") is not None
-            or state.get("uap_clustering_result") is not None
-            or state.get("uap_anomaly_df") is not None
-            or state.get("uap_mining_result") is not None
-        ),
-        "03": state.get("uap_diag_report") is not None,
-        "04": bool(
-            state.get("uap_eda_report") is not None
-            or ("s04_hypothesis" in res and "s04_hypothesis" not in historical_studio_result_keys(state))
-        ),
+        "02": _studio02_completed(state),
+        "03": state.get("uap_diag_report") is not None or "s03_diagnostics" in res,
+        "04": state.get("uap_eda_report") is not None or "s04_eda" in res or "s04_hypothesis" in res,
         "05": bool(
             state.get("uap_feature_report") is not None
             or state.get("uap_fs_selected_cols") is not None

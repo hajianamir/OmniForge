@@ -208,6 +208,8 @@ export interface MarginalFeatureScreen {
   retained: string[];
   excluded: string[];
   not_evaluable: string[];
+  absolute_pearson_threshold?: number;
+  correlated_with?: Record<string, { kept: string; absolute_correlation: number }>;
 }
 
 export interface DiagnosticsReport {
@@ -583,7 +585,8 @@ export interface SurvivalResponse extends StateEnvelope {
 // ---------------------------------------------------------------------------
 
 export interface DAGResponse extends StateEnvelope {
-  execution?: JsonRow | null;
+  execution?: (JsonRow & { step_outputs?: Record<string, JsonRow> }) | null;
+  run_input?: { target?: string | null; split_source: string; training_rows: number; reserved_rows: number };
   [key: string]: unknown;
 }
 

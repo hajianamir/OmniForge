@@ -283,10 +283,15 @@ def test_studio10_automl_reserves_the_locked_rows(monkeypatch: pytest.MonkeyPatc
     train, test, _ = wb.get_active_split_frames(state, frame)
     assert test is not None
     seen: list[int] = []
+    published = SimpleNamespace()
+    state["uap_active_model"] = published
+    state["uap_active_model_name"] = "Studio 06 candidate"
+    wb.save_studio_result(state, "s06_automl", {"target": "target", "best_score": 0.93})
+    before = client.get("/api/workbench/state").json()
 
     def record_input(data: pd.DataFrame, **options: object) -> SimpleNamespace:
         seen.extend(data["row"].tolist())
-        return SimpleNamespace(best_model_name="fixture", best_score=0.8, lift_over_best_baseline=0.1)
+        return SimpleNamespace(best_model_name="fixture", best_score=0.8, lift_over_best_baseline=0.1, primary_metric="accuracy")
 
     monkeypatch.setattr(AutoMLBackendHub, "run", record_input)
     result = client.post("/api/workbench/s10/run", json={"target": "target", "stages": ["automl"]})
@@ -296,6 +301,16 @@ def test_studio10_automl_reserves_the_locked_rows(monkeypatch: pytest.MonkeyPatc
     step = result.json()["execution"]["step_outputs"]["step_1_automl"]
     assert step["score_partition"] == "validation"
     assert step["reserved_test_rows"] == len(test)
+    assert step["primary_metric"] == "accuracy"
+    assert state["uap_active_model"] is published
+    after = result.json()["state"]
+    for key in ("columns", "targets", "active_model_name", "split_lock", "processing_status"):
+        assert after[key] == before[key]
+    assert after["studio_completed"]["06"]
+    assert after["studio_completed"]["10"]
+    saved = client.get("/api/workbench/results").json()["results"]
+    assert saved["s06_automl"] == {"target": "target", "best_score": 0.93}
+    assert saved["s10_dag"]["execution"]["step_outputs"]["step_1_automl"] == step
 
 
 def test_studio14_uses_locked_holdout_and_reuses_training_preprocessing() -> None:

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { apiDownload, apiGet, apiPost, apiUpload, toErrorMessage } from '../api';
 import { BarChartSVG, LineSeriesSVG, NetworkGraphSVG } from '../components/Charts';
 import { SimpleTable } from '../components/DataGrid';
@@ -403,11 +403,17 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
 // ============================================================================
 // Studio 10 — Visual DAG Pipeline Builder
 // ============================================================================
-export const Studio10DAG: React.FC<StudioProps> = ({ ws, onSync, studioCache, setStudioResult, openHelp }) => {
+export const Studio10DAG: React.FC<StudioProps> = ({ ws, gridVersion, studioCache, setStudioResult, openHelp }) => {
   const [stages, setStages] = useState<string[]>(['quality', 'clean', 'eda', 'features', 'automl']);
   const dagRes = studioCache.s10_dag ?? null;
+  const outputs = Object.entries(dagRes?.execution?.step_outputs ?? {});
+  const latestModel = [...outputs].reverse().find(([step, output]) => step.endsWith('_automl') && typeof output.best_model === 'string')?.[1];
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+
+  const studyScope = JSON.stringify([gridVersion, ws.session_id, ws.targets, ws.excluded_columns, ws.split_lock]);
+  const currentStudyScope = useRef(studyScope);
+  useEffect(() => { currentStudyScope.current = studyScope; }, [studyScope]);
 
   const toggle = (s: string) => setStages((p) => (p.includes(s) ? p.filter((x) => x !== s) : [...p, s]));
 
@@ -415,8 +421,9 @@ export const Studio10DAG: React.FC<StudioProps> = ({ ws, onSync, studioCache, se
     setBusy(true); setErr(null);
     try {
       const res = await apiPost<DAGResponse>('/api/workbench/s10/run', { stages });
-      onSync(res.state);
-      setStudioResult('s10_dag', res);
+      // DAG runs in isolation. Its response must never replace Studio 06 or
+      // other Workbench state, especially if another studio finished meanwhile.
+      if (studyScope === currentStudyScope.current) setStudioResult('s10_dag', res);
     } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
   };
 
@@ -428,7 +435,7 @@ export const Studio10DAG: React.FC<StudioProps> = ({ ws, onSync, studioCache, se
             <h1>10 · Visual DAG Pipeline Builder</h1>
             <StudioHelpButton section="studio-10" onOpenHelp={openHelp} title="Open Chapter 10: Visual DAG Pipeline Builder Reference" />
           </div>
-          <p>Compose reproducible end-to-end directed acyclic analytics pipelines with live topological SVG rendering &amp; execution telemetry.</p>
+          <p>Run a repeatable sequence on a copy of the current study. Each step runs again and passes its output to the next step; it does not replay saved Studio reports.</p>
         </div>
         <div className="row">
           <ProvenancePill ws={ws} />
@@ -440,9 +447,11 @@ export const Studio10DAG: React.FC<StudioProps> = ({ ws, onSync, studioCache, se
       {err && <div className="alert alert-error">{err}</div>}
       <LiveChartGenerator studioId="10" ws={ws} studioCache={studioCache} />
       <div className="card">
+        <div className="card-title">Rehearse a workflow without changing the active study</div>
+        <p>Use this to see whether cleaning and feature engineering run in order and what validation score the pipeline produces. AutoML here is an experiment: it does not publish a model or replace the Studio 06 leaderboard. Use Studio 06 to train and publish a model for prediction.</p>
         <div className="chip-grid" style={{ marginBottom: 14 }}>
           {['quality', 'clean', 'eda', 'features', 'automl'].map((s) => (
-            <button key={s} className={`chip ${stages.includes(s) ? 'selected' : ''}`} onClick={() => toggle(s)}>{s.toUpperCase()}</button>
+            <button key={s} className={`chip ${stages.includes(s) ? 'selected' : ''}`} aria-pressed={stages.includes(s)} disabled={busy} onClick={() => toggle(s)}>{s.toUpperCase()}</button>
           ))}
         </div>
         <InspectableBox title="Topological Pipeline DAG" subtitle={`${stages.length} ordered execution stage(s)`} compact>
@@ -461,6 +470,15 @@ export const Studio10DAG: React.FC<StudioProps> = ({ ws, onSync, studioCache, se
         </InspectableBox>
         {dagRes?.execution && (
           <div style={{ marginTop: 12 }}>
+            <div className="card-title">Last pipeline run · {String(dagRes.execution.status ?? 'unknown')}</div>
+            {dagRes.run_input && <p>
+              {dagRes.run_input.target ? `Target: ${dagRes.run_input.target} · ` : ''}
+              {dagRes.run_input.training_rows} initial training rows · {dagRes.run_input.reserved_rows} reserved rows
+              {dagRes.run_input.split_source === 'split_lock' ? ' · Workspace Split Lock' : dagRes.run_input.split_source === 'internal_holdout' ? ' · Internal holdout' : ' · No holdout'}
+            </p>}
+            {latestModel && <p>
+              Pipeline-only candidate: {String(latestModel.best_model)} · Validation {String(latestModel.primary_metric ?? 'score')}: {typeof latestModel.score === 'number' ? latestModel.score.toFixed(4) : 'unavailable'}. Reserved rows were not scored by this pipeline.
+            </p>}
             {Array.isArray(dagRes.execution.step_records) && dagRes.execution.step_records.length > 0 && (
               <div style={{ marginBottom: 12 }}>
                 <BarChartSVG
@@ -474,7 +492,10 @@ export const Studio10DAG: React.FC<StudioProps> = ({ ws, onSync, studioCache, se
                 />
               </div>
             )}
-            <pre className="code-block" style={{ maxHeight: 320 }}>{JSON.stringify(dagRes.execution, null, 2)}</pre>
+            <details>
+              <summary>Stage outputs and execution details</summary>
+              <pre className="code-block" style={{ maxHeight: 320 }}>{JSON.stringify(dagRes.execution, null, 2)}</pre>
+            </details>
           </div>
         )}
       </div>
