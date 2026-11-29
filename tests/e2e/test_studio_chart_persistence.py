@@ -131,10 +131,16 @@ def test_feature_engineering_reports_real_split_provenance() -> None:
     assert "s05_engineer" not in unlock.json()["state"]["cached_result_keys"]
 
 
-def test_committed_engineering_invalidates_old_study_charts_and_rerun_uses_new_columns() -> None:
+def test_committed_engineering_preserves_historical_charts_and_invalidates_live_fits() -> None:
     client, headers = _client()
     _upload(client, headers)
-    assert client.post("/api/workbench/s04/eda", headers=headers).status_code == 200
+    diagnostics_req = {"mode": "custom", "selected_modules": ["baseline_benchmark"]}
+    diagnostics = client.post("/api/workbench/s03/run", headers=headers, json=diagnostics_req)
+    assert diagnostics.status_code == 200 and diagnostics.json()["report"]["baseline_equations"]["target"]
+    eda = client.post("/api/workbench/s04/eda", headers=headers)
+    assert eda.status_code == 200
+    hypothesis = client.post("/api/workbench/s04/hypothesis", headers=headers, json={"test_type": "shapiro", "col_a": "alpha"})
+    assert hypothesis.status_code == 200, hypothesis.text
     mining = client.post(
         "/api/workbench/s02/mining", headers=headers,
         json={"mode": "custom", "tasks": ["manifold"], "manifold_method": "pca"},
@@ -155,14 +161,28 @@ def test_committed_engineering_invalidates_old_study_charts_and_rerun_uses_new_c
     assert generated
     keys = engineering.json()["state"]["cached_result_keys"]
     assert "s05_engineer" in keys
-    assert not {"s02_mining", "s04_eda", "s05_select"} & set(keys)
+    historical = {"s03_diagnostics", "s04_eda", "s04_hypothesis"}
+    assert historical <= set(keys)
+    assert not {"s02_mining", "s05_select"} & set(keys)
+    assert set(engineering.json()["state"]["historical_result_keys"]) == historical
+    snapshots = client.get("/api/workbench/results", headers=headers).json()["results"]
+    assert snapshots["s03_diagnostics"]["report"] == diagnostics.json()["report"]
+    assert snapshots["s04_eda"]["distributions"] == eda.json()["distributions"]
+    assert all(snapshots[key]["historical"] is True for key in historical)
     principal = Principal(subject="api_key_principal", roles=["admin"], tenant_id="default-tenant")
     state = get_session_state(_sid(headers["X-Session-ID"], principal))
     assert state["uap_eda_report"] is None and state["uap_mining_result"] is None
     assert state["uap_fs_scores"] is None
+    assert not state["uap_baseline_models"] and state["uap_diag_report"] is None
+    assert not engineering.json()["state"]["studio_completed"]["03"]
+    assert not engineering.json()["state"]["studio_completed"]["04"]
 
     refreshed = client.post("/api/workbench/s04/eda", headers=headers)
     assert refreshed.status_code == 200, refreshed.text
+    assert set(refreshed.json()["state"]["historical_result_keys"]) == historical - {"s04_eda"}
+    rerun = client.post("/api/workbench/s03/run", headers=headers, json=diagnostics_req)
+    assert rerun.status_code == 200, rerun.text
+    assert rerun.json()["state"]["historical_result_keys"] == ["s04_hypothesis"]
     assert set(generated) & {item["column"] for item in refreshed.json()["distributions"]}
     assert client.get("/api/workbench/results", headers=headers).json()["results"]["s04_eda"]["distributions"] == refreshed.json()["distributions"]
 
@@ -203,7 +223,8 @@ def test_committed_selection_is_cached_and_preserves_locked_row_membership() -> 
     payload = selected.json()
     assert payload["selected_features"]
     assert "s05_select" in payload["state"]["cached_result_keys"]
-    assert "s04_eda" not in payload["state"]["cached_result_keys"]
+    assert "s04_eda" in payload["state"]["cached_result_keys"]
+    assert payload["state"]["historical_result_keys"] == ["s04_eda"]
     assert state["uap_fs_selected_cols"] == payload["selected_features"]
     assert state["uap_fs_scores"] is not None
     assert list(state["uap_df"].columns) != ["alpha", "beta", "constant", "target"]
@@ -222,6 +243,7 @@ def test_committed_selection_is_cached_and_preserves_locked_row_membership() -> 
     )
     assert restored.status_code == 200, restored.text
     assert restored.json()["state"]["split_lock"]["active"] is True
+    assert restored.json()["state"]["historical_result_keys"] == ["s04_eda"]
     assert client.get("/api/workbench/results", headers=other).json()["results"]["s05_select"]["rankings"] == payload["rankings"]
 
 
@@ -783,3 +805,63 @@ def test_deep_benchmark_discloses_class_mix_and_reference_provenance() -> None:
     assert body['baseline_evidence']['Baseline_most_frequent']['status'] == 'scored'
     analytical = [row for row in body['results'] if 'Nadaraya' in row['model']]
     assert analytical and analytical[0]['framework'] != 'sklearn'
+
+
+def test_baseline_and_feature_selection_screen_on_locked_training_rows_only() -> None:
+    client, headers = _client()
+    frame = pd.DataFrame({
+        "event_time": pd.date_range("2025-01-01", periods=100),
+        "signal": list(range(100)),
+        "holdout_proxy": [-1, 1, 1, -1] * 20 + list(range(240, 300, 3)),
+        "target": list(range(0, 300, 3)),
+    })
+    uploaded = client.post("/api/workbench/s01/upload", headers=headers, files={
+        "file": ("screening.csv", io.BytesIO(frame.to_csv(index=False).encode()), "text/csv"),
+    })
+    assert uploaded.status_code == 200, uploaded.text
+    select = {"method": "f_test", "top_k": 10, "significant_only": True}
+    unguarded = client.post("/api/workbench/s05/select", headers=headers, json={**select, "commit": True})
+    assert unguarded.status_code == 400
+    locked = client.post("/api/workbench/split-lock", headers=headers, json={
+        "strategy": "time_series", "time_col": "event_time", "gap": 0, "test_size": 0.2,
+    })
+    assert locked.status_code == 200, locked.text
+    diagnostics = {"mode": "custom", "selected_modules": ["baseline_benchmark"], "baseline_significant_only": True}
+    run = client.post("/api/workbench/s03/run", headers=headers, json=diagnostics)
+    assert run.status_code == 200, run.text
+    report = run.json()["report"]
+    screen = report["baseline_feature_screen"]["target"]
+    assert screen["retained"] == ["signal"]
+    assert screen["excluded"] == ["holdout_proxy"]
+    assert report["baseline_feature_cols"] == {"target": ["signal"]}
+    assert report["baseline_equations"]["target"]
+    principal = Principal(subject="api_key_principal", roles=["admin"], tenant_id="default-tenant")
+    state = get_session_state(_sid(headers["X-Session-ID"], principal))
+    for model in state["uap_baseline_models"]["target"].values():
+        assert model["input_preprocessor"].input_columns == ["signal"]
+        assert model["feature_cols"] == ["signal"]
+        assert list(model["evaluation_holdout"][0].columns) == ["signal"]
+
+    scoped = client.post("/api/workbench/s05/select", headers=headers, json={**select, "apply_to_run": True})
+    assert scoped.status_code == 200, scoped.text
+    assert scoped.json()["significance_screen"] == screen
+    assert scoped.json()["run_scope"] == {"ignored_columns": ["holdout_proxy"]}
+    assert scoped.json()["state"]["historical_result_keys"] == []
+    assert scoped.json()["state"]["columns"] == list(frame.columns)
+
+    no_signal = client.post("/api/workbench/s03/run", headers=headers, json={**diagnostics, "ignored_columns": ["signal"]})
+    assert no_signal.status_code == 200, no_signal.text
+    assert no_signal.json()["report"]["baseline_feature_cols"] == {"target": []}
+    assert not no_signal.json()["report"]["baseline_equations"]
+    assert not state["uap_baseline_models"]
+
+    excluded = client.post("/api/workbench/exclusions", headers=headers, json={"excluded_columns": ["signal"]})
+    assert excluded.status_code == 200, excluded.text
+    for action in ("commit", "apply_to_run"):
+        rejected = client.post("/api/workbench/s05/select", headers=headers, json={**select, action: True})
+        assert rejected.status_code == 200, rejected.text
+        payload = rejected.json()
+        assert payload["significance_screen"]["excluded"] == ["holdout_proxy"]
+        assert not payload["selected_source_columns"] and payload["run_scope"] is None
+        assert payload["committed"] is False
+        assert payload["state"]["columns"] == list(frame.columns)

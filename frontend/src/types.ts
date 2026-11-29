@@ -109,6 +109,7 @@ export interface WorkspaceState {
     summary?: string;
   };
   cached_result_keys?: string[];
+  historical_result_keys?: string[];
   split_lock: SplitLockSummary | null;
   total_deleted_rows: number;
   format_audit_issues: number;

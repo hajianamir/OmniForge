@@ -328,12 +328,13 @@ _STUDIO_RESULT_KEEP_PREFIXES: dict[str, tuple[str, ...]] = {
     # Studio 02 analyses no longer describe the changed dataset.
     "s02_cluster": ("s01_", "s02_clustering"),
     "s02_anomaly": ("s01_", "s02_anomaly"),
-    # Adding or dropping features changes the study used by earlier analyses.
+    # Prior analyses are retained below as display-only snapshots.
     "s05_features": ("s01_",),
 }
 
 # These operate on explicitly supplied text/images, not the workspace dataset.
 _DATASET_INDEPENDENT_RESULTS = frozenset({"s09_nlp", "s09_vision"})
+_PRE_FEATURE_SNAPSHOTS = frozenset({"s03_diagnostics", "s04_eda", "s04_hypothesis"})
 
 
 def save_studio_result(state: dict[str, Any], key: str, payload: dict[str, Any]) -> None:
@@ -351,6 +352,11 @@ def get_studio_results(state: dict[str, Any]) -> dict[str, Any]:
     return dict(cache) if isinstance(cache, dict) else {}
 
 
+def historical_studio_result_keys(state: dict[str, Any]) -> list[str]:
+    """Identify retained pre-feature snapshots without treating them as active analyses."""
+    return sorted(k for k, v in get_studio_results(state).items() if isinstance(v, dict) and v.get("historical"))
+
+
 def _prune_studio_results_for_stage(state: dict[str, Any], stage_key: str | None) -> None:
     """Preserve upstream cached studio payloads while clearing genuinely invalidated downstream results."""
     cache = state.get("uap_studio_results")
@@ -363,6 +369,11 @@ def _prune_studio_results_for_stage(state: dict[str, Any], stage_key: str | None
         if (k in _DATASET_INDEPENDENT_RESULTS or any(str(k).startswith(p) for p in prefixes))
         and not (k == "s01_clean" and isinstance(v, dict) and v.get("preview_only"))
     }
+    if stage_key == "s05_features":
+        state["uap_studio_results"].update({
+            k: {**v, "historical": True} for k, v in cache.items()
+            if k in _PRE_FEATURE_SNAPSHOTS and isinstance(v, dict)
+        })
 
 
 def _prune_scope_results(state: dict[str, Any], *, split_only: bool = False) -> None:
@@ -380,6 +391,8 @@ def _prune_scope_results(state: dict[str, Any], *, split_only: bool = False) -> 
             "s08_forecast", "s08_causal", "s08_optimize", "s08_simulate",
             "s09_graph", "s09_survival",
         })
+        # Older pre-feature snapshots were already display-only before the split changed.
+        keep.update(historical_studio_result_keys(state))
     state["uap_studio_results"] = {k: v for k, v in cache.items() if k in keep}
 
 
@@ -1418,7 +1431,10 @@ def studio_completion_map(state: dict[str, Any]) -> dict[str, bool]:
             or state.get("uap_mining_result") is not None
         ),
         "03": state.get("uap_diag_report") is not None,
-        "04": bool(state.get("uap_eda_report") is not None or "s04_hypothesis" in res),
+        "04": bool(
+            state.get("uap_eda_report") is not None
+            or ("s04_hypothesis" in res and "s04_hypothesis" not in historical_studio_result_keys(state))
+        ),
         "05": bool(
             state.get("uap_feature_report") is not None
             or state.get("uap_fs_selected_cols") is not None

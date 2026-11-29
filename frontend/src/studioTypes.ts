@@ -203,6 +203,13 @@ export interface RiskAssessment {
   [key: string]: unknown;
 }
 
+export interface MarginalFeatureScreen {
+  alpha: number;
+  retained: string[];
+  excluded: string[];
+  not_evaluable: string[];
+}
+
 export interface DiagnosticsReport {
   criteria?: { vif_threshold?: number };
   vif_scores?: Record<string, number | null>;
@@ -215,6 +222,8 @@ export interface DiagnosticsReport {
   hypothesis_ledger?: JsonRow[];
   risk_assessment?: RiskAssessment | null;
   module_status?: Record<string, string>;
+  baseline_feature_cols?: Record<string, string[]>;
+  baseline_feature_screen?: Record<string, MarginalFeatureScreen>;
   baseline_evidence?: Record<string, Record<string, { status: string; role: string; error?: string }>>;
   baseline_equations?: Record<string, unknown[] | Record<string, unknown>>;
   [key: string]: unknown;
@@ -282,6 +291,7 @@ export interface FeatureRanking extends JsonRow {
 }
 
 export interface SelectionResponse extends StateEnvelope {
+  significance_screen?: MarginalFeatureScreen | null;
   selected_source_columns?: string[];
   fit_scope?: 'train_only' | 'full_frame';
   run_scope?: { ignored_columns: string[] } | null;

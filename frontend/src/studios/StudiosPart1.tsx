@@ -1401,7 +1401,8 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
   const [corrMethod, setCorrMethod] = useState('auto');
   const [vifThresh, setVifThresh] = useState(5.0);
   const [riskAlpha, setRiskAlpha] = useState(0.05);
-  const [useRunScope, setUseRunScope] = useState(false);
+  const [useRunScope, setUseRunScope] = useState(true);
+  const [significantOnly, setSignificantOnly] = useState(true);
   const selection = studioCache.s05_select;
   const runScope = ws.split_lock?.active && ws.targets.length === 1 && selection?.run_scope_target === ws.targets[0] ? selection.run_scope : null;
   const [selectedMods, setSelectedMods] = useState<string[]>([]);
@@ -1452,6 +1453,7 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
         risk_tail_alpha: riskAlpha,
         selected_modules: mode === 'custom' ? selectedMods : [],
         ignored_columns: useRunScope && runScope ? runScope.ignored_columns : [],
+        baseline_significant_only: significantOnly,
       });
       onSync(res.state);
       setStudioResult('s03_diagnostics', res);
@@ -1471,6 +1473,7 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
         <ProvenancePill ws={ws} />
       </div>
       {err && <div className="alert alert-error">{err}</div>}
+      {ws.historical_result_keys?.includes('s03_diagnostics') && <p role="status">Previous-study diagnostics · Saved before Studio 05 changed the features. Re-run to update the results and baseline models.</p>}
       <LiveChartGenerator studioId="03" ws={ws} studioCache={studioCache} />
       <div className="card">
         <div className="card-title">
@@ -1539,7 +1542,10 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
             ))}
           </div>
         )}
-        {runScope && <label className="row"><input type="checkbox" checked={useRunScope} onChange={(e) => setUseRunScope(e.target.checked)} /> Apply Studio 05 selection to this baseline run only</label>}
+        <label className="row"><input type="checkbox" checked={significantOnly} onChange={(e) => setSignificantOnly(e.target.checked)} /> Screen baseline predictors for significance on training rows only</label>
+        <p>Uses a marginal F-test with Bonferroni correction at the selected α. Not passing is not proof a variable is irrelevant: this screen can miss interactions and assumes independent rows.</p>
+        {runScope && <label className="row"><input type="checkbox" checked={useRunScope} onChange={(e) => setUseRunScope(e.target.checked)} /> Use prepared Studio 05 scope for baseline fitting</label>}
+        {useRunScope && runScope && <p>Ignored by Studio 05 scope: {runScope.ignored_columns.join(', ') || 'None'}</p>}
         <button className="btn btn-primary" disabled={busy || !ws.has_dataset || (mode === 'custom' && !selectedMods.length)} onClick={run}>
           {busy ? <span className="spinner" /> : null} Execute Universal Diagnostics ({mode.toUpperCase()})
         </button>
@@ -1564,6 +1570,18 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
           {Object.entries(report.columns_skipped ?? {}).filter(([, cols]) => cols.length > 0).map(([scan, cols]) => (
             <p key={scan}>Columns skipped ({scan}): {cols.join(', ')}</p>
           ))}
+
+          {Object.entries(report.baseline_feature_cols ?? {}).map(([target, columns]) => {
+            const screen = report.baseline_feature_screen?.[target];
+            return <div key={target} className="card">
+              <div className="card-title">Baseline inputs · {target}</div>
+              <p>{columns.length ? `Used in fitting: ${columns.join(', ')}` : 'Baseline not fitted: no predictor passed the training-only screen.'}</p>
+              {screen && <>
+                <p>Excluded by significance screen (α = {screen.alpha}): {screen.excluded.join(', ') || 'None'}</p>
+                {screen.not_evaluable.length > 0 && <p>Not evaluable: {screen.not_evaluable.join(', ')}</p>}
+              </>}
+            </div>;
+          })}
 
           {/* Visual Diagnostics Charts: Baseline Comparison, Hypothesis Significance & VIF */}
           <div className="grid-2" style={{ marginBottom: 14 }}>
@@ -1677,6 +1695,8 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
 // ============================================================================
 export const Studio04EDA: React.FC<StudioProps> = ({ ws, onSync, studioCache, setStudioResult, openHelp }) => {
   const eda = studioCache.s04_eda ?? null;
+  const historicalEda = ws.historical_result_keys?.includes('s04_eda');
+  const historicalHypothesis = ws.historical_result_keys?.includes('s04_hypothesis');
   const [hypMode, setHypMode] = useState<ExecutionMode>('custom');
   const [testType, setTestType] = useState('welch_t');
   const [colA, setColA] = useState('');
@@ -1734,6 +1754,8 @@ export const Studio04EDA: React.FC<StudioProps> = ({ ws, onSync, studioCache, se
           </button>
         </div>
       </div>
+      {historicalEda && <p role="status">Previous-study EDA · Saved before Studio 05 changed the features. Re-run EDA to refresh.</p>}
+      {historicalHypothesis && <p role="status">Previous-study hypothesis results · Saved before Studio 05 changed the features. Re-run the test to refresh.</p>}
       <LiveChartGenerator studioId="04" ws={ws} studioCache={studioCache} />
       {err && <div className="alert alert-error" role="alert">{err}</div>}
       {busy && <div role="status">Analyzing the current study data…</div>}
@@ -1750,7 +1772,7 @@ export const Studio04EDA: React.FC<StudioProps> = ({ ws, onSync, studioCache, se
         <>
           {eda.n_rows_analyzed !== undefined && (
             <div className="alert alert-info" role="status">
-              Analyzed {eda.n_rows_analyzed.toLocaleString()} {eda.sampled ? 'sampled rows' : 'rows'} in the current study.
+              Analyzed {eda.n_rows_analyzed.toLocaleString()} {eda.sampled ? 'sampled rows' : 'rows'} in the {historicalEda ? 'previous' : 'current'} study.
               {eda.n_rows_available !== undefined && ` ${eda.n_rows_available.toLocaleString()} available / ${(eda.n_rows_available - eda.n_rows_analyzed).toLocaleString()} omitted; row cap ${eda.row_cap?.toLocaleString()}.`}
             </div>
           )}
@@ -1945,6 +1967,7 @@ export const Studio05Features: React.FC<StudioProps> = ({ ws, onSync, bumpGrid, 
   const [dtFeat, setDtFeat] = useState(true);
   const [method, setMethod] = useState('mutual_info');
   const [topK, setTopK] = useState(10);
+  const [significantOnly, setSignificantOnly] = useState(true);
   const engRes = studioCache.s05_engineer ?? null;
   const selRes = studioCache.s05_select ?? null;
   const [busy, setBusy] = useState(false);
@@ -2015,14 +2038,16 @@ export const Studio05Features: React.FC<StudioProps> = ({ ws, onSync, bumpGrid, 
               </label>
             )}
             <label className="field">Top K Features
-              <input type="number" min={2} max={50} value={topK} onChange={(e) => setTopK(Number(e.target.value))} style={{ width: 80 }} />
+              <input type="number" min={1} max={50} value={topK} onChange={(e) => setTopK(Number(e.target.value))} style={{ width: 80 }} />
             </label>
           </div>
+          <label className="row"><input type="checkbox" checked={significantOnly} onChange={(e) => setSignificantOnly(e.target.checked)} /> Only rank predictors that pass a marginal significance screen (adjusted p &lt; 0.05)</label>
+          {significantOnly && !ws.split_lock?.active && <p>Without Split Lock, ranking is exploratory. Lock the split to apply this screening to a model or study.</p>}
           <div className="row">
             <button className="btn btn-primary" disabled={busy || !ws.has_dataset} onClick={async () => {
               setBusy(true); setErr(null);
               try {
-                const r = await apiPost<SelectionResponse>('/api/workbench/s05/select', { mode: selMode, method, top_k: topK, commit: false });
+                const r = await apiPost<SelectionResponse>('/api/workbench/s05/select', { mode: selMode, method, top_k: topK, significant_only: significantOnly, commit: false });
                 onSync(r.state);
                 setStudioResult('s05_select', r);
               } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
@@ -2030,15 +2055,15 @@ export const Studio05Features: React.FC<StudioProps> = ({ ws, onSync, bumpGrid, 
             <button className="btn" disabled={busy || !ws.split_lock?.active} onClick={async () => {
               setBusy(true); setErr(null);
               try {
-                const r = await apiPost<SelectionResponse>('/api/workbench/s05/select', { mode: selMode, method, top_k: topK, apply_to_run: true });
+                const r = await apiPost<SelectionResponse>('/api/workbench/s05/select', { mode: selMode, method, top_k: topK, significant_only: significantOnly, apply_to_run: true });
                 onSync(r.state);
                 setStudioResult('s05_select', r);
               } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
             }}>Prepare Scope for One Run</button>
-            <button className="btn btn-success" disabled={busy || !ws.has_dataset} onClick={async () => {
+            <button className="btn btn-success" disabled={busy || !ws.has_dataset || (significantOnly && !ws.split_lock?.active)} onClick={async () => {
               setBusy(true); setErr(null);
               try {
-                const r = await apiPost<SelectionResponse>('/api/workbench/s05/select', { mode: selMode, method, top_k: topK, commit: true });
+                const r = await apiPost<SelectionResponse>('/api/workbench/s05/select', { mode: selMode, method, top_k: topK, significant_only: significantOnly, commit: true });
                 onSync(r.state);
                 setStudioResult('s05_select', r);
                 bumpGrid();
@@ -2052,8 +2077,13 @@ export const Studio05Features: React.FC<StudioProps> = ({ ws, onSync, bumpGrid, 
         <div className="card">
           <div className="card-title">Feature Importance Ranking ({selRes.selected_features?.length || 0} selected · Mode: {String(selRes.mode || selMode).toUpperCase()})</div>
           {selRes.selected_source_columns && (
-            <p>{selRes.committed ? 'Applied to study' : selRes.run_scope ? 'Run scope ready in Studio 03/06' : 'Preview'} · {selRes.fit_scope === 'train_only' ? 'Fitted on locked training rows' : 'Fitted on the full study'} · Source predictors {selRes.selected_source_columns.join(', ')}</p>
+            <p>{selRes.committed ? 'Applied to study' : selRes.run_scope ? 'Run scope ready in Studio 03/06' : 'Preview'} · {selRes.fit_scope === 'train_only' ? 'Fitted on locked training rows' : 'Fitted on the full study'} · Source predictors: {selRes.selected_source_columns.join(', ') || 'None'}</p>
           )}
+          {selRes.significance_screen && <>
+            <p>Excluded by significance screen: {selRes.significance_screen.excluded.join(', ') || 'None'}</p>
+            {selRes.significance_screen.not_evaluable.length > 0 && <p>Not evaluable: {selRes.significance_screen.not_evaluable.join(', ')}</p>}
+            {!selRes.significance_screen.retained.length && <p>No predictor passed. No scope or exclusions were applied.</p>}
+          </>}
           <BarChartSVG
             title="Feature Importance / Consensus Ranking"
             horizontal

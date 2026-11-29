@@ -252,3 +252,55 @@ test('real Studio 03 controls run diagnostics and chart the returned VIF map', a
   await expect(chart.getByText('feature_a', { exact: true })).toBeVisible();
   await expect(chart.getByText(report.vif_scores.feature_a.toFixed(4), { exact: true }).first()).toBeVisible();
 });
+
+test('Studio 05 hands off screened inputs and keeps earlier Studio 03/04 reports visible', async ({ page }) => {
+  await page.addInitScript((key) => localStorage.setItem('omniforge_api_key', key), apiKey!);
+  await page.goto('/');
+  const rows = ['signal,weak,target'];
+  for (let i = 0; i < 120; i++) rows.push(`${i},${(i * 7) % 31},${3 * i + (i % 4)}`);
+  await page.locator('input[accept=".csv,.tsv,.xlsx,.xls,.xlsm,.parquet,.json"]').setInputFiles({
+    name: 'feature-handoff.csv', mimeType: 'text/csv', buffer: Buffer.from(rows.join('\n')),
+  });
+  await expect(page.getByText(/Ingested 'feature-handoff.csv'/)).toBeVisible();
+  await page.getByRole('button', { name: 'Split Lock', exact: true }).click();
+  await page.getByRole('button', { name: 'Lock Train/Test Split' }).click();
+  await expect(page.getByRole('button', { name: /^Split Locked/ })).toBeVisible();
+
+  await page.locator('[data-studio="03"]').click();
+  const diagnostics = page.getByRole('button', { name: 'Execute Universal Diagnostics (COMPLETE)' });
+  await expect(page.getByLabel(/Screen baseline predictors for significance/)).toBeChecked();
+  await diagnostics.click();
+  await expect(page.getByText('Used in fitting: signal', { exact: true })).toBeVisible();
+  await expect(page.getByText(/Excluded by significance screen .*: weak/)).toBeVisible();
+
+  await page.locator('[data-studio="04"]').click();
+  await page.getByRole('button', { name: 'Run Automated EDA' }).click();
+  await expect(page.getByText('Distribution: weak', { exact: true })).toBeVisible();
+
+  await page.locator('[data-studio="05"]').click();
+  await page.getByRole('button', { name: 'Prepare Scope for One Run' }).click();
+  await expect(page.getByText(/Run scope ready in Studio 03\/06/)).toBeVisible();
+  await expect(page.getByText('Excluded by significance screen: weak', { exact: true })).toBeVisible();
+  await page.locator('[data-studio="03"]').click();
+  await expect(page.getByLabel(/Use prepared Studio 05 scope/)).toBeChecked();
+  await expect(page.getByText(/Previous-study diagnostics/)).toHaveCount(0);
+  const scopedRun = page.waitForResponse('**/api/workbench/s03/run');
+  await diagnostics.click();
+  const response = await scopedRun;
+  expect(response.request().postDataJSON().ignored_columns).toEqual(['weak']);
+  expect((await response.json()).report.baseline_feature_cols).toEqual({ target: ['signal'] });
+
+  await page.locator('[data-studio="05"]').click();
+  await page.getByRole('button', { name: 'Rank & Apply Exclusions' }).click();
+  await expect(page.getByText(/Applied to study .* Source predictors: signal/)).toBeVisible();
+  await page.locator('[data-studio="03"]').click();
+  await expect(page.getByText(/Previous-study diagnostics/)).toBeVisible();
+  await expect(page.getByText('Used in fitting: signal', { exact: true })).toBeVisible();
+  await page.reload();
+  await page.locator('[data-studio="04"]').click();
+  await expect(page.getByText(/Previous-study EDA/)).toBeVisible();
+  await expect(page.getByText('Distribution: weak', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Run Automated EDA' }).click();
+  await expect(page.getByText(/Previous-study EDA/)).toHaveCount(0);
+  await expect(page.getByText('Distribution: weak', { exact: true })).toHaveCount(0);
+});
