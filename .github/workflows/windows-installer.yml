@@ -194,8 +194,11 @@ jobs:
               }
               if (!$healthy) { throw "Packaged API did not start through its installed shortcut" }
             } finally {
-              Get-NetTCPConnection -LocalPort 18701 -State Listen -ErrorAction SilentlyContinue |
-                Select-Object -ExpandProperty OwningProcess -Unique | Stop-Process -Force
+              $listeners = Get-NetTCPConnection -LocalPort 18701 -State Listen -ErrorAction SilentlyContinue |
+                Select-Object -ExpandProperty OwningProcess -Unique
+              foreach ($processId in $listeners) {
+                Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+              }
             }
             $repair = $shell.CreateShortcut("$menu\Repair OmniForge installation.lnk")
             if (!$repair.TargetPath) { throw "Repair shortcut missing" }
@@ -208,7 +211,7 @@ jobs:
             if ((Test-Path -LiteralPath "$target\omniforge.py") -or (Test-Path -LiteralPath "$profile\venv") -or
                 (Test-Path -LiteralPath "$menu\OmniForge REST API.lnk")) { throw "Uninstall left managed files or shortcuts" }
           } catch {
-            $reason = $_.Exception.Message -replace '[\r\n]+', ' '
+            $reason = "$($_.Exception.Message) (script line $($_.InvocationInfo.ScriptLineNumber))" -replace '[\r\n]+', ' '
             Write-Output "::error title=Native installer verification::$reason"
             $setupLog = "$env:RUNNER_TEMP\omniforge-setup.log"
             if (Test-Path -LiteralPath $setupLog) {
