@@ -12,6 +12,7 @@ from omniforge.api.auth import authorize_principal, require_permission
 from omniforge.api.studios.schemas import FeatureEngReq, FeatureSelReq, wb_cache_and_respond
 from omniforge.core.types import Principal
 from omniforge.features import FeatureConfig, FeatureEngineeringPipeline, FeatureSelector
+from omniforge.features.screening import screen_marginal_features
 
 router = APIRouter(tags=["workbench-s05"])
 
@@ -123,8 +124,8 @@ def s05_select_features(
     if not target:
         raise HTTPException(status_code=400, detail="Select a target column before running Feature Selection.")
     train_df, _test_df, lock = _wb().get_active_split_frames(state, full_df)
-    if req.apply_to_run and lock is None:
-        raise HTTPException(status_code=400, detail="Lock the training split before preparing a feature scope for model evaluation.")
+    if (req.apply_to_run or (req.significant_only and req.commit)) and lock is None:
+        raise HTTPException(status_code=400, detail="Lock the training split before applying feature screening to a model or study.")
     train_df = train_df.loc[:, df.columns]
     protected = set(targets) | {target}
     if isinstance(lock, dict) and lock.get("active"):
@@ -133,12 +134,30 @@ def s05_select_features(
     try:
         # Keep historical preview/commit behavior; trim constants only for a model run scope.
         X_fit, y_fit, task, preprocessor = _wb()._prepare_xy_fitted(
-            train_df.drop(columns=dropped_from_inputs), target, prune_constants=req.apply_to_run,
+            train_df.drop(columns=dropped_from_inputs), target, prune_constants=req.apply_to_run and not req.significant_only,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="The feature selection input schema could not be fitted.") from exc
     task_str = "classification" if task in (_wb().TaskType.BINARY_CLASSIFICATION, _wb().TaskType.MULTICLASS_CLASSIFICATION) else "regression"
     mode = req.mode.lower()
+    fit_scope = "train_only" if isinstance(lock, dict) and lock.get("active") else "full_frame"
+    screen = None
+    sources = preprocessor.feature_sources()
+    if req.significant_only:
+        screen = screen_marginal_features(
+            X_fit, y_fit, sources, classification=task_str == "classification", alpha=req.alpha,
+        )
+        keep = set(screen.retained)
+        X_fit = X_fit.loc[:, [col for col in X_fit if sources[col] in keep]]
+        if X_fit.empty:
+            state["uap_fs_selected_cols"] = []
+            state["uap_fs_scores"] = {}
+            return wb_cache_and_respond(state, sid, "s05_select", {
+                "mode": mode, "fit_scope": fit_scope, "committed": False,
+                "run_scope": None, "run_scope_target": None,
+                "selected_features": [], "selected_source_columns": [], "rankings": [],
+                "significance_screen": screen.to_dict(),
+            })
     methods = ["mutual_info", "f_test", "importance", "l1"] if mode in ("complete", "auto") else [req.method]
 
     consensus: dict[str, list[float]] = {c: [] for c in X_fit.columns}
@@ -182,17 +201,11 @@ def s05_select_features(
         key=lambda r: float(str(r["score"])),
         reverse=True,
     )
-    sources = preprocessor.feature_sources()
     selected_raw = list(dict.fromkeys(sources[feature] for feature in selected))
     if req.commit and selected_raw:
         keep_raw = protected | set(selected_raw) | set(_wb().get_audit_only_columns(state, full_df))
         dropped = [c for c in full_df.columns if c not in keep_raw]
         if dropped:
-            _wb().set_excluded_columns(
-                state,
-                list(set(_wb().get_excluded_columns(state, full_df)) | set(dropped)),
-                df=full_df,
-            )
             _wb().record_exclusion(
                 state,
                 stage="Studio 05 Feature Selection",
@@ -200,7 +213,8 @@ def s05_select_features(
                 affected_scope=f"{len(dropped)} unselected columns",
                 count=len(dropped),
                 total_before=full_df.shape[1],
-                criterion_rule=f"mode={mode}, method={req.method}, top_k={req.top_k}",
+                criterion_rule=(f"mode={mode}, method={req.method}, top_k={req.top_k}"
+                                + (f", train-only Bonferroni screen at alpha={req.alpha}" if screen else "")),
                 reason=f"Feature selection kept {len(selected_raw)} source predictors for {len(selected)} ranked features.",
                 sample_identifiers=dropped[:10],
             )
@@ -229,11 +243,12 @@ def s05_select_features(
             "method_breakdown": method_breakdown,
             "selected_features": selected,
             "selected_source_columns": selected_raw,
-            "fit_scope": "train_only" if isinstance(lock, dict) and lock.get("active") else "full_frame",
+            "fit_scope": fit_scope,
+            "significance_screen": screen.to_dict() if screen else None,
             "committed": req.commit,
             "run_scope": {"ignored_columns": [c for c in df.columns if c not in protected and c not in selected_raw]}
-            if req.apply_to_run else None,
-            "run_scope_target": target if req.apply_to_run else None,
+            if req.apply_to_run and selected_raw else None,
+            "run_scope_target": target if req.apply_to_run and selected_raw else None,
             "rankings": ranked,
         },
     )

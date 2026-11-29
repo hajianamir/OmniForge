@@ -67,6 +67,7 @@ def s03_run_diagnostics(
         vif_threshold=req.vif_threshold,
         risk_tail_alpha=req.risk_tail_alpha,
         holdout_ratio=req.holdout_ratio,
+        baseline_significant_only=req.baseline_significant_only,
     )
     suite = UniversalDiagnosticsSuite()
     modules: list[str]

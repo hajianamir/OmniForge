@@ -19,6 +19,7 @@ from omniforge.data.quality import DataQualityProfiler
 from omniforge.eda.statistics import HypothesisTestResult, MultipleTestingMethod, NormalityMethod, StatisticalAnalyzer
 from omniforge.evaluation.paired_comparison import paired_score_interval
 from omniforge.features.inference import WorkbenchInputPreprocessor, nonconstant_predictors
+from omniforge.features.screening import screen_marginal_features
 from omniforge.models.baselines import (
     BaselineBenchmarkSuite,
     BaselineEvidence,
@@ -74,6 +75,7 @@ class StatisticalCriteriaConfig(BaseModel):
     risk_tail_alpha: float = Field(default=0.05, gt=0.001, lt=0.5)
     bootstrap_samples: int = Field(default=250, ge=50, le=2000)
     holdout_ratio: float = Field(default=0.20, ge=0.10, le=0.45)
+    baseline_significant_only: bool = False
 
 
 @dataclass
@@ -97,6 +99,7 @@ class UniversalDiagnosticsReport:
     baseline_evidence: dict[str, BaselineEvidence] = field(default_factory=dict)
     baseline_equations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     baseline_feature_cols: dict[str, list[str]] = field(default_factory=dict)
+    baseline_feature_screen: dict[str, dict[str, object]] = field(default_factory=dict)
     baseline_split: dict[str, dict[str, Any]] = field(default_factory=dict)
     risk_assessment: dict[str, Any] | None = None
     recommendations: list[str] = field(default_factory=list)
@@ -522,7 +525,6 @@ class UniversalDiagnosticsSuite:
 
                     preprocessor = WorkbenchInputPreprocessor(mode="numeric").fit(train[pred_cols])
                     X_tr = preprocessor.transform(train[pred_cols])
-                    X_val = preprocessor.transform(test[pred_cols])
                     report.baseline_split[t_col] = {
                         "source": partition_source,
                         "training_rows": len(train),
@@ -539,6 +541,23 @@ class UniversalDiagnosticsSuite:
                             f"Skipped regression baselines for '{t_col}': target has zero variance in the training split."
                         )
                         continue
+
+                    if cfg.baseline_significant_only:
+                        screen = screen_marginal_features(
+                            X_tr, y_tr, preprocessor.feature_sources(), classification=is_clf, alpha=cfg.alpha,
+                        )
+                        report.baseline_feature_screen[t_col] = screen.to_dict()
+                        keep = set(screen.retained)
+                        pred_cols = [col for col in pred_cols if col in keep]
+                        if not pred_cols:
+                            report.baseline_feature_cols[t_col] = []
+                            report.recommendations.append(
+                                f"Skipped baseline for '{t_col}': no predictor passed the training-only marginal significance screen."
+                            )
+                            continue
+                        preprocessor = WorkbenchInputPreprocessor(mode="numeric").fit(train[pred_cols])
+                        X_tr = preprocessor.transform(train[pred_cols])
+                    X_val = preprocessor.transform(test[pred_cols])
 
                     baseline_evidence: BaselineEvidence = {}
                     baseline_predictions: dict[str, np.ndarray] = {}

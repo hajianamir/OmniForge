@@ -124,6 +124,7 @@ class MiningReq(BaseModel):
 
 
 class DiagnosticsReq(BaseModel):
+    baseline_significant_only: bool = False
     ignored_columns: list[str] = Field(default_factory=list)
     mode: Literal["all", "complete", "auto", "custom"] = "all"
     alpha: float = Field(default=0.05, gt=0.0, lt=0.5)
@@ -172,6 +173,8 @@ class FeatureEngReq(BaseModel):
 
 class FeatureSelReq(BaseModel):
     apply_to_run: bool = False
+    significant_only: bool = False
+    alpha: float = Field(default=0.05, gt=0.0, lt=0.5)
 
     @model_validator(mode="after")
     def validate_commit_scope(self) -> Self:
