@@ -162,6 +162,7 @@ jobs:
           $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\OmniForge Smoke"
           $installArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TYPE=advanced", "/TASKS=startmenu", "/DIR=""$target""", "/GROUP=""OmniForge Smoke""", "/LOG=""$env:RUNNER_TEMP\omniforge-setup.log""")
           function Invoke-CheckedProcess($file, $parameters) {
+            Write-Output "Running $file"
             $process = Start-Process -FilePath $file -ArgumentList $parameters -Wait -PassThru
             if ($process.ExitCode -ne 0) { throw "$file failed with exit code $($process.ExitCode)" }
           }
@@ -170,41 +171,53 @@ jobs:
               if (!(Test-Path -LiteralPath $path)) { throw "Installation omitted $path" }
             }
           }
-          Invoke-CheckedProcess $setup $installArgs
-          Confirm-Installed
-          $shell = New-Object -ComObject WScript.Shell
           try {
-            $apiShortcut = "$menu\OmniForge REST API.lnk"
-            if (!(Test-Path -LiteralPath $apiShortcut)) { throw "API shortcut missing" }
-            $shortcut = $shell.CreateShortcut($apiShortcut)
-            if ($shortcut.TargetPath -ne "$profile\venv\Scripts\python.exe") { throw "Unexpected API shortcut target" }
-            Start-Process -FilePath $shortcut.TargetPath -ArgumentList "$($shortcut.Arguments) --api-port 18701 --no-browser" -WorkingDirectory $shortcut.WorkingDirectory
-            $healthy = $false
-            foreach ($attempt in 1..30) {
-              try {
-                if ((Invoke-WebRequest -Uri "http://127.0.0.1:18701/health" -TimeoutSec 2).StatusCode -eq 200) {
-                  $healthy = $true
-                  break
+            Invoke-CheckedProcess $setup $installArgs
+            Confirm-Installed
+            $shell = New-Object -ComObject WScript.Shell
+            try {
+              $apiShortcut = "$menu\OmniForge REST API.lnk"
+              if (!(Test-Path -LiteralPath $apiShortcut)) { throw "API shortcut missing" }
+              $shortcut = $shell.CreateShortcut($apiShortcut)
+              if ($shortcut.TargetPath -ne "$profile\venv\Scripts\python.exe") { throw "Unexpected API shortcut target" }
+              Start-Process -FilePath $shortcut.TargetPath -ArgumentList "$($shortcut.Arguments) --api-port 18701 --no-browser" -WorkingDirectory $shortcut.WorkingDirectory
+              $healthy = $false
+              foreach ($attempt in 1..30) {
+                try {
+                  if ((Invoke-WebRequest -Uri "http://127.0.0.1:18701/health" -TimeoutSec 2).StatusCode -eq 200) {
+                    $healthy = $true
+                    break
+                  }
+                } catch {
+                  Start-Sleep -Seconds 2
                 }
-              } catch {
-                Start-Sleep -Seconds 2
               }
+              if (!$healthy) { throw "Packaged API did not start through its installed shortcut" }
+            } finally {
+              Get-NetTCPConnection -LocalPort 18701 -State Listen -ErrorAction SilentlyContinue |
+                Select-Object -ExpandProperty OwningProcess -Unique | Stop-Process -Force
             }
-            if (!$healthy) { throw "Packaged API did not start through its installed shortcut" }
-          } finally {
-            Get-NetTCPConnection -LocalPort 18701 -State Listen -ErrorAction SilentlyContinue |
-              Select-Object -ExpandProperty OwningProcess -Unique | Stop-Process -Force
+            $repair = $shell.CreateShortcut("$menu\Repair OmniForge installation.lnk")
+            if (!$repair.TargetPath) { throw "Repair shortcut missing" }
+            Invoke-CheckedProcess $repair.TargetPath $repair.Arguments
+            Confirm-Installed
+            Invoke-CheckedProcess $setup $installArgs
+            Confirm-Installed
+            $uninstaller = (Get-ChildItem -LiteralPath $target -Filter "unins*.exe" | Select-Object -First 1).FullName
+            Invoke-CheckedProcess $uninstaller @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+            if ((Test-Path -LiteralPath "$target\omniforge.py") -or (Test-Path -LiteralPath "$profile\venv") -or
+                (Test-Path -LiteralPath "$menu\OmniForge REST API.lnk")) { throw "Uninstall left managed files or shortcuts" }
+          } catch {
+            $reason = $_.Exception.Message -replace '[\r\n]+', ' '
+            Write-Output "::error title=Native installer verification::$reason"
+            $setupLog = "$env:RUNNER_TEMP\omniforge-setup.log"
+            if (Test-Path -LiteralPath $setupLog) {
+              $details = (Select-String -LiteralPath $setupLog -Pattern 'provision|error|exception|exit code' |
+                Select-Object -Last 6 | ForEach-Object { $_.Line.Trim() }) -join ' | '
+              if ($details) { Write-Output "::error title=Installer diagnostics::$details" }
+            }
+            exit 1
           }
-          $repair = $shell.CreateShortcut("$menu\Repair OmniForge installation.lnk")
-          if (!$repair.TargetPath) { throw "Repair shortcut missing" }
-          Invoke-CheckedProcess $repair.TargetPath $repair.Arguments
-          Confirm-Installed
-          Invoke-CheckedProcess $setup $installArgs
-          Confirm-Installed
-          $uninstaller = (Get-ChildItem -LiteralPath $target -Filter "unins*.exe" | Select-Object -First 1).FullName
-          Invoke-CheckedProcess $uninstaller @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
-          if ((Test-Path -LiteralPath "$target\omniforge.py") -or (Test-Path -LiteralPath "$profile\venv") -or
-              (Test-Path -LiteralPath "$menu\OmniForge REST API.lnk")) { throw "Uninstall left managed files or shortcuts" }
 
       # ------------------------------------------------------------- artifacts
       - name: Write SHA256SUMS
