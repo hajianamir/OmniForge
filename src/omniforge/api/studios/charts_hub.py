@@ -9,6 +9,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from omniforge.api.auth import require_permission
+from omniforge.core.exceptions import DataValidationError, ReportingError
 from omniforge.reporting.chart_exporter import export_live_chart_artifact
 from omniforge.reporting.live_charts import LiveChartUnavailable, generate_live_chart, get_live_chart_catalog
 
@@ -46,7 +47,7 @@ def charts_catalog(
         return get_live_chart_catalog(state, studio_id=studio_id)
     except LiveChartUnavailable as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except ValueError as exc:
+    except (DataValidationError, ReportingError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="The chart could not be produced from the supplied data.") from exc
 
 
@@ -69,7 +70,7 @@ def charts_generate_single(
         )
     except LiveChartUnavailable as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except ValueError as exc:
+    except (DataValidationError, ReportingError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="The chart could not be produced from the supplied data.") from exc
 
 
@@ -97,7 +98,7 @@ def charts_export_single(
         )
     except LiveChartUnavailable as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except ValueError as exc:
+    except (DataValidationError, ReportingError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="The chart could not be produced from the supplied data.") from exc
 
     return Response(

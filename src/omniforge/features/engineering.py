@@ -415,8 +415,9 @@ class FeatureEngineeringPipeline:
         if ts_target and (ts_target in X.columns or not fit_medians):
             for lag in self.config.lags:
                 if lag <= 0:
-                    raise ValueError(
-                        f"Causal time-series lag must be > 0 to prevent future data leakage (got lag={lag})."
+                    raise FeatureEngineeringError(
+                        f"Causal time-series lag must be > 0 to prevent future data leakage (got lag={lag}).",
+                        suggestions=['Specify strictly positive lags.'],
                     )
             if ts_target in X.columns:
                 series = pd.to_numeric(X[ts_target], errors="coerce")

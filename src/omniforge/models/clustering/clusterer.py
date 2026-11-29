@@ -21,7 +21,7 @@ from sklearn.mixture import GaussianMixture
 from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import MinMaxScaler, RobustScaler, StandardScaler
 
-from omniforge.core.exceptions import ModelTrainingError
+from omniforge.core.exceptions import DataValidationError, ModelTrainingError
 from omniforge.core.performance import parallel_n_jobs
 from omniforge.core.types import TaskType
 from omniforge.evaluation.metrics import MetricsEvaluator
@@ -667,10 +667,16 @@ class ClusteringEngine(BaseOmniForgeModel):
         num_cols = list(df.select_dtypes(include=[np.number]).columns)
         cat_cols = [c for c in df.columns if c not in num_cols]
         if not num_cols and not cat_cols:
-            raise ValueError("k_prototypes_fit requires at least one column.")
+            raise DataValidationError(
+                "k_prototypes_fit requires at least one column.",
+                suggestions=["Provide a nonempty feature matrix and choose a feasible cluster count."],
+            )
         n = len(df)
         if n < n_clusters or n_clusters < 2:
-            raise ValueError("n_clusters must be >= 2 and <= number of rows.")
+            raise DataValidationError(
+                "n_clusters must be >= 2 and <= number of rows.",
+                suggestions=["Provide a nonempty feature matrix and choose a feasible cluster count."],
+            )
 
         rng = np.random.default_rng(random_state)
         if num_cols:

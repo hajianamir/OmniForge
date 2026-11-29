@@ -23,6 +23,7 @@ from fastapi.responses import Response
 from omniforge.api.auth import require_permission, require_workbench_auth
 from omniforge.api.jobs import job_manager
 from omniforge.config.settings import get_settings
+from omniforge.core.exceptions import DataValidationError, FeatureEngineeringError
 from omniforge.core.logging import get_logger
 from omniforge.core.performance import (
     compact_scatter_payload,
@@ -460,7 +461,7 @@ def _prepare_xy_fitted(
     try:
         preprocessor = WorkbenchInputPreprocessor(mode="raw" if raw_features else "numeric").fit(raw)
         prepared = preprocessor.transform(raw)
-    except ValueError as exc:
+    except (FeatureEngineeringError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if prepared.shape[1] == 0:
         raise HTTPException(status_code=400, detail="No usable predictor columns remain after excluding target.")
@@ -658,7 +659,7 @@ async def load_workspace_uap(
     try:
         info = restore_workspace_project_bytes(state, raw, source_label=file.filename or "Uploaded .omniforge")
     except Exception as exc:
-        from omniforge.core.exceptions import DataValidationError, SecurityError
+        from omniforge.core.exceptions import SecurityError
 
         if isinstance(exc, SecurityError):
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -951,10 +952,13 @@ async def s01_profile_reference(
         with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
             header = next(csv.reader(stream), [])
             if not header or len(set(header)) != len(header):
-                raise ValueError("Reference CSV must have unique header labels.")
+                raise DataValidationError(
+                    "Reference CSV must have unique header labels.",
+                    suggestions=["Check the input or select columns in the active study."],
+                )
             stream.seek(0)
             reference = pd.read_csv(stream, dtype=dtype, keep_default_na=False, na_values=[""])
-    except (csv.Error, UnicodeError, ValueError) as exc:
+    except (csv.Error, UnicodeError, DataValidationError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="The trusted CSV could not be read.") from exc
     return _respond_with_quality(state, sid, df, reference=reference, reference_keys=[key_column])
 
@@ -1736,7 +1740,7 @@ def s02_run_anomaly(req: AnomalyReq, x_session_id: str | None = Header(default="
         preprocessor = WorkbenchInputPreprocessor(mode="numeric").fit(train_df.loc[:, candidate_cols])
         X_fit = preprocessor.transform(train_df.loc[:, candidate_cols])
         X_num = preprocessor.transform(raw_audit_df.loc[:, candidate_cols])
-    except ValueError as exc:
+    except (FeatureEngineeringError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="The anomaly predictor schema could not be fitted.") from exc
     num_cols = list(X_num.columns)
 
@@ -1940,7 +1944,10 @@ def s02_data_mining(req: MiningReq, x_session_id: str | None = Header(default="d
         try:
             color = req.color_col or target or (targets[0] if len(targets) == 1 else None)
             if color is not None and color not in df.columns:
-                raise ValueError("Choose a color column inside the study scope.")
+                raise DataValidationError(
+                    "Choose a color column inside the study scope.",
+                    suggestions=["Check the input or select columns in the active study."],
+                )
             proj_df = predictors.drop(columns=[color], errors="ignore")
             if proj_df.select_dtypes(include=[np.number]).shape[1] < 2:
                 proj_df, _ = _prepare_numeric_feature_frame(proj_df, set(), None, min_cols=2)

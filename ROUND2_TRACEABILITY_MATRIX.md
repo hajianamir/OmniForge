@@ -74,3 +74,54 @@ source, using NumPy 2.5.5, SciPy 1.18.1, pandas 3.1.1 and statsmodels 0.15.0.
 | F-02 — Cramér’s V parity | `v03` C3: SDK 0.6975, live chart 0.6633 on the same 2×2. | Both 0.6975, chart Yates p-value unchanged at 2.775e−07 (as displayed). C2/C3 in the original script check for the old discrepancy and now fail as expected. New cross-layer assertions use the uncorrected Pearson oracle and preserve the chart’s Yates and ledger’s sparse Fisher p-value policies. |
 | F-03 — unsupported adjustment | `v01`: both `fdr_by` and `garbage` silently ran BH; valid-method oracles passed. | The four supported-method/family checks still pass in the original script. It then stops at the first unguarded `fdr_by` call with `DataValidationError`; separate tests cover both unknown names, including empty and all-NaN families. |
 | F-07 — regression gaps | `v04` PBO matched independent CSCV already; P1-6 could not distinguish the ADF backends. | Added independent CSCV checks for PBO, rank logits, signed OOS loss and degradation on noise and clear-skill fixtures; no PBO implementation change. Replaced P1-6 with direct statsmodels checks; the new tests cover chart variant and backend behavior. Original `v04` preserves its out-of-scope legacy/canonical C4 difference. |
+
+## Numerical audit of `main` at `1a2a0be` — F-M01 through F-M08
+
+The finding IDs below refer to the independent audit of the **PR #35 merge**,
+not the prior audit of `7a6e78a`. This section records a local engineering replay,
+not a new independent verdict. The original Phase 2 audit scripts were supplied
+as references in the report, not as files in this checkout. The new reproduction
+script uses its own fixed seeds and explicitly checks which SDK tree it imports.
+
+| ID | Where to review | Expected behavior / regression evidence |
+| --- | --- | --- |
+| F-M01 | `eda/statistics.py::two_sample_test`, `_pairwise_difference_quantiles`, `eda/diagnostics.py`, Studio 04 hypothesis route | Both cutoffs and the HL median use the full-data pairwise ranks; enumeration agrees above/below the allocation threshold, for imbalanced samples, and with ties. The method is disclosed as `moses_full_sample_normal_rank`. The cutoff approximation is not a finite-sample exact interval. U, p and rank-biserial effect are unchanged on finite inputs; the large-sample HL point estimate is now also full-data (baseline computed it on the subsample). |
+| F-M02 | `causal/inference.py` PSM and user guide | Matching and the 2006 variance formula with the conditional SATE floor are unchanged. Results flag `estimated_propensity_variance_adjusted: false` and disclose that the interval was conservative in the audited simulation, not guaranteed conservative in general. |
+| F-M03 | `mlops/drift.py::detect_concept_drift_adwin`, RR-021 | Window variance leads the cutoff; observed range scales only the linear term. No alert on constant input. Decisions are invariant to changes of units to floating-point precision. RR-021 no longer counts this SDK-only detector as a production monitoring control. |
+| F-M04 | `causal/inference.py`, `/api/v1/causal/estimate` | Bounds `[0.05, 0.95]` and the affected prediction share appear for AIPW, IPW, PSM and X-learner. AIPW counts the same out-of-fold predictions that enter its estimate. The old IPW key remains as a compatibility alias; no observations are dropped by clipping. |
+| F-M05 | `causal/inference.py::_run_refutations` | Each threshold is `max(relative × abs(ATE), multiplier × scale)` with pairs `(0.35, 2)`, `(0.15, 1)`, `(0.25, 2)` for placebo, random common cause and subset, respectively. Scale is the ATE SE or fallback `SD(Y)/sqrt(n)`. Each row discloses its tolerance and basis. Tests rescale outcomes by 0.001 and 1,000. |
+| F-M06 | `examples/background_jobs.py`, installed SDK wheel, existing job and promotion tests | Move the process-local helpers out of the SDK. The old `omniforge.mlops.job_queue` import is removed. The example job queue, MLflow helper and card check are not the SQLite-backed Workbench manager or actual registry promotion gate. |
+| F-M07 | `models/baselines.py::LogisticBaseline`, equation extractor, Studio 03 handbook | L1 label in new leaderboard entries (`Baseline_L1LogisticRegression`), model metadata and equation notes. No change to the fitted penalty or prediction link. Existing persisted results can retain the old name. |
+| F-M08 | `core/exceptions.py` consumers across the SDK, boundary handlers and Pydantic validators | AST inventory goes from 79 explicit `raise ValueError(...)` sites in 26 files to zero. SDK failures use the appropriate exception subtype. Pydantic validators use `PydanticCustomError` so cross-field errors still become `ValidationError`/HTTP 422. This count does not cover built-ins raised by dependencies. |
+
+### Replay the two numerical changes
+
+Run from the candidate checkout in the same Python 3.12 environment for both
+commands. The baseline directory must be separate from the working tree.
+
+```sh
+baseline=$(mktemp -d)
+git archive 1a2a0befb85273e3e47b513d38538354e9182664 | tar -x -C "$baseline"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+PYTHONPATH="$baseline/src" python scripts/verify_post_pr35_numerical_audit.py --expected-src "$baseline/src"
+PYTHONPATH="$PWD/src" python scripts/verify_post_pr35_numerical_audit.py --expected-src "$PWD/src"
+python -m pytest -q tests/unit/test_post_pr35_numerical_audit.py tests/e2e/test_phase_2_4_residual_contracts.py
+```
+
+| Local fixed-seed replay (CPython 3.12.16) | Archived baseline | Candidate |
+| --- | ---: | ---: |
+| Nominal 95% HL interval coverage, 500 / arm | 112/120 (93.3%) | 119/120 (99.2%) |
+| Nominal 95% HL interval coverage, 2,000 / arm | 74/120 (61.7%) | 112/120 (93.3%) |
+| Nominal 95% HL interval coverage, 8,000 / arm | 45/120 (37.5%) | 117/120 (97.5%) |
+| Gaussian +2σ mean shift, detections / median delay | 39/40 / 132 samples | 40/40 / 38 samples |
+| Bernoulli 0.2→0.5, detections / median delay | 38/40 / 70 samples | 38/40 / 69 samples |
+| Pre-shift alarms, and any alarms on separate stationary controls | 0 in each 40-stream condition | 0 in each 40-stream condition |
+
+These are finite-run estimates, not coverage or false-alarm guarantees. The
+ADWIN replay compares implementations in the two OmniForge trees, not in River.
+
+As a separate comparison, River 0.27.0 default ADWIN (same generated streams,
+`delta=0.002`, imported without OmniForge) detected 40/40 Gaussian shifts at
+median delay 19 and 34/40 binary shifts at median delay 99, with zero false
+alarms on these controls. The SDK cutoff improves continuous sensitivity over
+its own baseline; it does not claim alarm-by-alarm parity with River.

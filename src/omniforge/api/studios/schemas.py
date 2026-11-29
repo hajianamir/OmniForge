@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
+from pydantic_core import PydanticCustomError
 
 from omniforge.eda.diagnostics import EXECUTABLE_MODULES, CorrelationMethod, OutlierMethod, ParametricMode
 from omniforge.eda.statistics import MultipleTestingMethod, NormalityMethod
@@ -139,14 +140,15 @@ class DiagnosticsReq(BaseModel):
 
     @model_validator(mode="after")
     def validate_module_selection(self) -> Self:
+        # Native Pydantic errors keep cross-field request failures as HTTP 422.
         if self.mode == "custom" and not self.selected_modules:
-            raise ValueError("Custom mode requires at least one executable module.")
+            raise PydanticCustomError("missing_diagnostic_modules", "Custom mode requires at least one executable module.")
         if self.mode != "custom" and self.selected_modules:
-            raise ValueError("Select modules only in custom mode.")
+            raise PydanticCustomError("unexpected_diagnostic_modules", "Select modules only in custom mode.")
         if set(self.selected_modules) - EXECUTABLE_MODULES.keys():
-            raise ValueError("Unknown or non-executable diagnostic module; consult the diagnostics catalog.")
+            raise PydanticCustomError("invalid_diagnostic_module", "Unknown or non-executable diagnostic module; consult the diagnostics catalog.")
         if len(set(self.selected_modules)) != len(self.selected_modules):
-            raise ValueError("Diagnostic modules must not be repeated.")
+            raise PydanticCustomError("duplicate_diagnostic_modules", "Diagnostic modules must not be repeated.")
         return self
 
 
@@ -174,7 +176,7 @@ class FeatureSelReq(BaseModel):
     @model_validator(mode="after")
     def validate_commit_scope(self) -> Self:
         if self.commit and self.apply_to_run:
-            raise ValueError("Choose either a session commit or a non-mutating model-run scope.")
+            raise PydanticCustomError("conflicting_feature_scopes", "Choose either a session commit or a non-mutating model-run scope.")
         return self
 
     mode: str = "custom"  # custom | auto | complete

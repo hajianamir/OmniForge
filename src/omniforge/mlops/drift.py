@@ -10,6 +10,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 from scipy import stats
 
+from omniforge.core.exceptions import DataValidationError
 from omniforge.core.logging import get_logger
 from omniforge.core.types import DriftStatus
 
@@ -334,50 +335,53 @@ class DriftDetector:
         delta: float = 0.002,
         min_window_length: int = 10,
     ) -> dict[str, Any]:
-        """ADWIN (Bifet & Gavalda, 2007) adaptive windowing concept drift detector."""
+        """Detect mean shifts with a variance-sensitive ADWIN2-style cutoff.
+
+        Uses all admissible cuts rather than a bucket approximation. The window's
+        observed range scales only the linear term. Without a known bound on the
+        stream, ``delta`` tunes sensitivity, not a guaranteed false-alarm rate.
+        Indices refer to the stream after removing non-finite observations.
+        """
+        if not 0.0 < delta < 1.0 or min_window_length < 2:
+            raise DataValidationError(
+                "ADWIN requires 0 < delta < 1 and min_window_length >= 2.",
+                suggestions=["Use delta=0.002 and at least two observations on each side of a cut."],
+            )
         arr = np.asarray(stream, dtype=float).ravel()
         arr = arr[np.isfinite(arr)]
-        if len(arr) < max(4, min_window_length):
-            return {
-                "drift_detected": False,
-                "drift_indices": [],
-                "n_observations": int(len(arr)),
-                "final_window_size": int(len(arr)),
-            }
-
-        window: list[float] = []
+        start = 0
         drift_indices: list[int] = []
-        for idx, val in enumerate(arr):
-            window.append(float(val))
-            n = len(window)
-            if n < min_window_length:
+        for idx in range(2 * min_window_length - 1, len(arr)):
+            n = idx + 1 - start
+            if n < 2 * min_window_length:
                 continue
-            w_arr = np.asarray(window, dtype=float)
-            w_range = float(np.max(w_arr) - np.min(w_arr))
-            if w_range <= 1e-15:
+            window = arr[start:idx + 1]
+            # Normalize before taking differences to avoid overflow and make
+            # decisions independent of positive/negative changes of units.
+            scale = float(np.max(np.abs(window)))
+            if scale == 0.0:
                 continue
-            prefix_sum = np.cumsum(w_arr)
-            total_sum = float(prefix_sum[-1])
-            ddof = np.log(4.0 * n / max(delta, 1e-12))
-            for cut in range(1, n):
-                n0 = cut
-                n1 = n - cut
-                if n0 < 2 or n1 < 2:
-                    continue
-                mu0 = float(prefix_sum[cut - 1]) / n0
-                mu1 = (total_sum - float(prefix_sum[cut - 1])) / n1
-                m = 1.0 / (1.0 / n0 + 1.0 / n1)
-                # Bifet & Gavaldà (2007, SDM Theorem 1): Hoeffding bound scales with observed range R = max(W) - min(W)
-                eps_cut = w_range * float(np.sqrt((1.0 / (2.0 * m)) * ddof))
-                if abs(mu0 - mu1) >= eps_cut:
-                    drift_indices.append(idx)
-                    window = window[cut:]
-                    break
+            centered = window / scale
+            centered -= centered[0]
+            span = float(np.ptp(centered))
+            if span == 0.0:
+                continue
+            prefix = np.cumsum(centered)
+            cuts = np.arange(min_window_length, n - min_window_length + 1)
+            sums = prefix[cuts - 1]
+            mean_diff = np.abs(sums / cuts - (prefix[-1] - sums) / (n - cuts))
+            inv_m = 1.0 / cuts + 1.0 / (n - cuts)
+            log_term = np.log(2.0 * np.log(n)) - np.log(delta)
+            cutoff = np.sqrt(2.0 * np.var(centered) * log_term * inv_m) + (2.0 / 3.0) * span * log_term * inv_m
+            excess = mean_diff - cutoff
+            best = int(np.argmax(excess))
+            if excess[best] > 0.0:
+                drift_indices.append(idx)
+                start += int(cuts[best])
 
         return {
-            "drift_detected": len(drift_indices) > 0,
+            "drift_detected": bool(drift_indices),
             "drift_indices": drift_indices,
             "n_observations": int(len(arr)),
-            "final_window_size": int(len(window)),
+            "final_window_size": int(len(arr) - start),
         }
-

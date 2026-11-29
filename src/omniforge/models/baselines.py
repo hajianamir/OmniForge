@@ -13,6 +13,7 @@ from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error, root_
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
+from omniforge.core.exceptions import ConfigurationError
 from omniforge.core.types import TaskType
 from omniforge.models.base import BaseOmniForgeModel
 from omniforge.models.nonparametric import (
@@ -49,17 +50,18 @@ class DummyClassifierBaseline(BaseOmniForgeModel):
 
 
 class LogisticBaseline(BaseOmniForgeModel):
-    """Regularized standardized logistic regression strong baseline."""
+    """Standardized L1 (lasso) logistic regression strong baseline."""
 
     model_family = "baseline_classification"
 
     def __init__(self, C: float = 1.0, **kwargs: Any) -> None:
         super().__init__(
-            name="Baseline_LogisticRegression",
+            name="Baseline_L1LogisticRegression",
             task_type=TaskType.BINARY_CLASSIFICATION,
             C=C,
             **kwargs,
         )
+        self.metadata_.hyperparameters["regularization"] = "L1 (lasso)"
         self._scaler = StandardScaler()
         self._model = LogisticRegression(
             C=C,
@@ -143,7 +145,10 @@ class RidgeLinearBaseline(BaseOmniForgeModel):
 
     def __init__(self, alpha: float = 1.0, **kwargs: Any) -> None:
         if isinstance(alpha, bool) or not math.isfinite(float(alpha)) or float(alpha) < 0.0:
-            raise ValueError("RidgeLinearBaseline requires a finite regularization parameter alpha >= 0.0.")
+            raise ConfigurationError(
+                "RidgeLinearBaseline requires a finite regularization parameter alpha >= 0.0.",
+                suggestions=["Choose a valid regularization strength and fold count."],
+            )
         self.alpha = float(alpha)
         super().__init__(
             name="Baseline_RidgeLinear",
@@ -186,9 +191,15 @@ class LassoLinearBaseline(BaseOmniForgeModel):
         **kwargs: Any,
     ) -> None:
         if alpha is not None and (isinstance(alpha, bool) or not math.isfinite(float(alpha)) or float(alpha) <= 0.0):
-            raise ValueError("LassoLinearBaseline requires alpha > 0.0 when explicitly specified.")
+            raise ConfigurationError(
+                "LassoLinearBaseline requires alpha > 0.0 when explicitly specified.",
+                suggestions=["Choose a valid regularization strength and fold count."],
+            )
         if isinstance(cv, bool) or int(cv) < 2:
-            raise ValueError("LassoLinearBaseline requires cv >= 2.")
+            raise ConfigurationError(
+                "LassoLinearBaseline requires cv >= 2.",
+                suggestions=["Choose a valid regularization strength and fold count."],
+            )
         self.alpha = float(alpha) if alpha is not None else None
         self.cv = int(cv)
         self.max_iter = max(100, int(max_iter))

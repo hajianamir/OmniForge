@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+- Mann–Whitney reports the full-sample Hodges–Lehmann shift and two-sided Moses normal-rank interval, without subsampling. U and its p-value are unchanged for finite inputs.
+- SDK adaptive-window drift detection uses an ADWIN2-style variance-sensitive cutoff. Both sides of a candidate cut now require `min_window_length` observations. Unbounded-stream alarms are heuristic; this is not a change to the production API drift monitor.
+- Causal results disclose propensity clipping and unadjusted matching uncertainty. Refutation tolerances are now in outcome units, with an uncertainty-based floor; checks remain heuristic.
+- `LogisticBaseline` uses the same estimator as before. New leaderboard/model-card entries use `Baseline_L1LogisticRegression`; saved records may still use `Baseline_LogisticRegression`.
+- `omniforge.mlops.job_queue` helpers moved to the source checkout's `examples/background_jobs.py`. Workbench job routes, leases and promotion policy are unchanged.
+- Explicit SDK validation errors formerly raised as `ValueError` now use the appropriate `OmniForgeError` subtype. Pydantic request validation still returns HTTP 422.
+- PR #35 restored the statsmodels ADF path. The result now uses `test_name=augmented_dickey_fuller` with a `backend` key; p-values may differ from the previously silent approximation.
+
 ## [4.0.0] - 2026-11-22
 ### Added
 - **Phase 6 — C5 Causal Drift Root-Cause Attribution:** `DriftRootCauseAnalyzer` (`omniforge/mlops/root_cause.py`) connects `DriftDetector` PSI/Wasserstein shifts with Delta-attribution per drifted feature and `CausalDiscovery` structural DAG upstream-ancestor traversal to isolate root-cause upstream sensor/source shifts from downstream correlated symptoms; remediation prescriptions emitted in Studios 11 (`/s11/root-cause`) and 14 (`/s14/root-cause`).

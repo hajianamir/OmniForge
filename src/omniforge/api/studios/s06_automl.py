@@ -21,6 +21,7 @@ from omniforge.api.studios.schemas import (
     wb_cache_and_respond,
 )
 from omniforge.automl.backends import AutoMLBackendHub, probe_automl_backends
+from omniforge.core.exceptions import FeatureEngineeringError
 from omniforge.core.utils import to_json_object
 from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig
 from omniforge.evaluation.equations import ModelEquationExtractor
@@ -499,7 +500,7 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
     X_tr, y_tr, _inferred_task, preprocessor = _wb()._prepare_xy_fitted(train, target)
     try:
         X_te = preprocessor.transform(test.drop(columns=[target]))
-    except ValueError as exc:
+    except (FeatureEngineeringError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="The holdout predictors do not match the training schema.") from exc
     y_te = test[target]
 
@@ -604,7 +605,7 @@ def _prediction_frame(state: dict[str, Any], frame: pd.DataFrame) -> pd.DataFram
     if isinstance(preprocessor, WorkbenchInputPreprocessor):
         try:
             return preprocessor.transform(frame)
-        except (TypeError, ValueError) as exc:
+        except (FeatureEngineeringError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail="The supplied values do not match the fitted input schema.") from exc
     # Older saved workspaces may only contain already-encoded numeric feature names.
     # Preserve their historic scoring behavior until they are retrained.

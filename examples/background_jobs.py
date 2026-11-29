@@ -1,4 +1,8 @@
-"""Asynchronous background job queue and remote MLflow/S3 tracking configuration for OmniForge."""
+"""Standalone examples for local jobs and optional MLflow configuration.
+
+These are not the Workbench job manager or model registry promotion gate.
+They are repository examples and are not included in the OmniForge SDK wheel.
+"""
 
 from __future__ import annotations
 
@@ -17,10 +21,13 @@ def configure_remote_mlflow_tracking(
     *,
     artifact_location: str | None = None,
 ) -> dict[str, Any]:
-    """Validate and configure remote MLflow tracking URI and optional S3/object-store artifact URI."""
+    """Set the tracking URI if MLflow is installed and return the requested artifact location."""
     uri = tracking_uri.strip()
     if not uri:
-        raise ValueError("tracking_uri must be a non-empty URI.")
+        raise ConfigurationError(
+            "tracking_uri must be a non-empty URI.",
+            suggestions=["Provide a nonempty MLflow tracking URI."],
+        )
     mlflow_avail = importlib.util.find_spec("mlflow") is not None
     if mlflow_avail:
         import mlflow
@@ -53,7 +60,10 @@ class BackgroundJobQueue:
             if self._closed:
                 raise MLOpsError("The background job queue has shut down.")
             if sum(not job.done() for job in self._jobs.values()) >= self._max_unfinished:
-                raise MLOpsError("The background job queue is full.", suggestions=["Retry after a waiting job finishes."])
+                raise MLOpsError(
+                    "The background job queue is full.",
+                    suggestions=["Retry after a waiting job finishes."],
+                )
             fut = self._executor.submit(fn, *args, **kwargs)
             self._jobs[job_id] = fut
         # Future invokes callbacks synchronously if it has already finished.
@@ -95,10 +105,16 @@ def validate_production_promotion_gate(
     model_card: dict[str, Any] | None,
     data_card: dict[str, Any] | None,
 ) -> dict[str, bool]:
-    """Enforce mandatory Model Card and Data Card presence before Production promotion."""
+    """Example-only check for model and data cards; does not promote a registry version."""
     if not model_card or not isinstance(model_card, dict):
-        raise ValueError("Production promotion blocked: Model Card is required.")
+        raise MLOpsError(
+            "Production promotion blocked: Model Card is required.",
+            suggestions=["Provide both cards before invoking the example gate."],
+        )
     if not data_card or not isinstance(data_card, dict):
-        raise ValueError("Production promotion blocked: Data Card is required.")
+        raise MLOpsError(
+            "Production promotion blocked: Data Card is required.",
+            suggestions=["Provide both cards before invoking the example gate."],
+        )
     return {"approved": True, "model_card_present": True, "data_card_present": True}
 

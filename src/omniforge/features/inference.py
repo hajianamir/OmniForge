@@ -12,6 +12,8 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from omniforge.core.exceptions import FeatureEngineeringError
+
 MAX_CATEGORY_INDICATORS = 32
 
 
@@ -57,7 +59,10 @@ class WorkbenchInputPreprocessor:
         numeric = pd.to_numeric(values, errors="coerce").astype(float)
         invalid = values.notna() & numeric.isna()
         if invalid.any():
-            raise ValueError(f"Feature '{column}' must contain numeric values.")
+            raise FeatureEngineeringError(
+                f"Feature '{column}' must contain numeric values.",
+                suggestions=["Check the input schema for the fitted preprocessor."],
+            )
         return numeric.replace([np.inf, -np.inf], np.nan)
 
     @classmethod
@@ -76,7 +81,10 @@ class WorkbenchInputPreprocessor:
             parsed.loc[is_number] = pd.to_datetime(seconds, errors="coerce", utc=True, unit="s")
         invalid = values.notna() & parsed.isna()
         if invalid.any():
-            raise ValueError(f"Feature '{column}' must contain valid datetimes.")
+            raise FeatureEngineeringError(
+                f"Feature '{column}' must contain valid datetimes.",
+                suggestions=["Check the input schema for the fitted preprocessor."],
+            )
         seconds = parsed.astype("datetime64[ns, UTC]").astype("int64").astype(float) / 1e9
         return seconds.where(parsed.notna(), np.nan)
 
@@ -87,10 +95,16 @@ class WorkbenchInputPreprocessor:
 
     def fit(self, frame: pd.DataFrame) -> WorkbenchInputPreprocessor:
         if not frame.columns.is_unique:
-            raise ValueError("Feature column names must be unique.")
+            raise FeatureEngineeringError(
+                "Feature column names must be unique.",
+                suggestions=["Check the input schema for the fitted preprocessor."],
+            )
         self.input_columns = [str(column) for column in frame.columns]
         if list(frame.columns) != self.input_columns:
-            raise ValueError("Feature column names must be strings.")
+            raise FeatureEngineeringError(
+                "Feature column names must be strings.",
+                suggestions=["Check the input schema for the fitted preprocessor."],
+            )
         self.column_types = {}
         self.medians = {}
         self.categories = {}
@@ -127,7 +141,10 @@ class WorkbenchInputPreprocessor:
 
     def _transform(self, frame: pd.DataFrame) -> pd.DataFrame:
         if not frame.columns.is_unique:
-            raise ValueError("Feature column names must be unique.")
+            raise FeatureEngineeringError(
+                "Feature column names must be unique.",
+                suggestions=["Check the input schema for the fitted preprocessor."],
+            )
         aligned = frame.reindex(columns=self.input_columns)
         normalized: dict[str, pd.Series] = {}
         for column in self.input_columns:
@@ -156,19 +173,28 @@ class WorkbenchInputPreprocessor:
                 for category in sorted(categories):
                     name = f"{column}_{category}"
                     if name in result:
-                        raise ValueError(f"Encoded feature name '{name}' conflicts with another feature.")
+                        raise FeatureEngineeringError(
+                            "An encoded feature name conflicts with another feature.",
+                            suggestions=["Check the input schema for the fitted preprocessor."],
+                        )
                     result[name] = (values == category).astype(float)
                 name_suffix = getattr(self, "infrequent_names", {}).get(column)
                 if name_suffix:
                     name = f"{column}_{name_suffix}"
                     if name in result:
-                        raise ValueError(f"Encoded feature name '{name}' conflicts with another feature.")
+                        raise FeatureEngineeringError(
+                            "An encoded feature name conflicts with another feature.",
+                            suggestions=["Check the input schema for the fitted preprocessor."],
+                        )
                     result[name] = values.isin(self.infrequent_categories[column]).astype(float)
             else:
                 # Older persisted Workbench models expect this exact ordinal representation.
                 name = f"{column}_code"
                 if name in result:
-                    raise ValueError(f"Encoded feature name '{name}' conflicts with another feature.")
+                    raise FeatureEngineeringError(
+                        "An encoded feature name conflicts with another feature.",
+                        suggestions=["Check the input schema for the fitted preprocessor."],
+                    )
                 mapping = {value: index for index, value in enumerate(categories)}
                 result[name] = values.map(mapping).fillna(-1).astype(float)
         return pd.DataFrame(result, index=frame.index)
@@ -176,14 +202,20 @@ class WorkbenchInputPreprocessor:
     def transform(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Apply the same fitted schema to raw records in training order."""
         if not self._fitted:
-            raise ValueError("Input preprocessor has not been fitted.")
+            raise FeatureEngineeringError(
+                "Input preprocessor has not been fitted.",
+                suggestions=["Fit the preprocessor on training data before transforming."],
+            )
         result = self._transform(frame)
         return result.reindex(columns=self.output_columns)
 
     def feature_sources(self) -> dict[str, str]:
         """Map each fitted output feature to its original input column."""
         if not self._fitted:
-            raise ValueError("Input preprocessor has not been fitted.")
+            raise FeatureEngineeringError(
+                "Input preprocessor has not been fitted.",
+                suggestions=["Fit the preprocessor on training data before transforming."],
+            )
         sources = {}
         for column in self.input_columns:
             if self.mode == "raw" or self.column_types[column] != "categorical":

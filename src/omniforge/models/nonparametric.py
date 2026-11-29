@@ -34,6 +34,7 @@ from sklearn.model_selection import KFold, StratifiedKFold
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.preprocessing import SplineTransformer, StandardScaler
 
+from omniforge.core.exceptions import EvaluationError
 from omniforge.core.logging import get_logger
 from omniforge.core.types import TaskType
 from omniforge.models.base import BaseOmniForgeModel
@@ -762,7 +763,10 @@ class NonParametricAnalyticalSuite:
                         yt = np.asarray(y_arr[va_i], dtype=float)
                         yp = np.asarray(preds, dtype=float)
                         if not np.isfinite(yt).all() or not np.isfinite(yp).all():
-                            raise ValueError("Non-finite regression outcomes or predictions.")
+                            raise EvaluationError(
+                                "Non-finite regression outcomes or predictions.",
+                                suggestions=["Use finite numeric outcomes and verify that all folds can be evaluated."],
+                            )
                         fold_primary.append(_safe_r2(yt, yp))
                         fold_sec.append(float(root_mean_squared_error(yt, yp)))
 
@@ -773,7 +777,10 @@ class NonParametricAnalyticalSuite:
                 std_p = round(float(np.std(fold_primary, ddof=1) if len(fold_primary) > 1 else 0.0), 5)
                 mean_s = round(float(np.mean(fold_sec)), 5)
                 if not all(math.isfinite(score) for score in (mean_p, std_p, mean_s)):
-                    raise ValueError("Non-finite cross-validation scores.")
+                    raise EvaluationError(
+                        "Non-finite cross-validation scores.",
+                        suggestions=["Use finite numeric outcomes and verify that all folds can be evaluated."],
+                    )
 
                 row: dict[str, Any] = {
                     "model_name": name,

@@ -315,17 +315,17 @@ class MetricsEvaluator:
             lo = np.asarray(y_lower, dtype=float).ravel()
             hi = np.asarray(y_upper, dtype=float).ravel()
             if len(lo) != len(yt) or len(hi) != len(yt):
-                raise ValueError(
+                raise EvaluationError(
                     f"y_lower and y_upper must have same length as y_true "
-                    f"({len(yt)}), got {len(lo)} and {len(hi)}."
+                    f"({len(yt)}), got {len(lo)} and {len(hi)}.",
+                    suggestions=['Supply one ordered pair of interval bounds per true observation.'],
                 )
             inverted = lo > hi
             if np.any(inverted):
                 n_inv = int(inverted.sum())
-                raise ValueError(
-                    f"Inverted prediction intervals: {n_inv} sample(s) have "
-                    f"y_lower > y_upper. First inverted pair: "
-                    f"y_lower={float(lo[inverted][0])}, y_upper={float(hi[inverted][0])}."
+                raise EvaluationError(
+                    f"Inverted prediction intervals: {n_inv} sample(s) have y_lower > y_upper.",
+                    suggestions=["Supply one ordered pair of interval bounds per true observation."],
                 )
             coverage = float(np.mean((yt >= lo) & (yt <= hi)))
             width = hi - lo

@@ -33,6 +33,7 @@ import pytest
 # ---------------------------------------------------------------------------
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
+from examples.background_jobs import BackgroundJobQueue  # noqa: E402
 from omniforge.api import workbench as wb_module  # noqa: E402
 from omniforge.api.studios import s05_features, s06_automl, s11_mlops  # noqa: E402
 from omniforge.causal.inference import CausalInferenceEngine  # noqa: E402
@@ -44,7 +45,6 @@ from omniforge.data.quality import DataQualityProfiler  # noqa: E402
 from omniforge.evaluation.backtesting import BacktestingEngine  # noqa: E402
 from omniforge.evaluation.fairness import FairnessAuditor  # noqa: E402
 from omniforge.mlops.continuous_training import ContinuousTrainingOrchestrator  # noqa: E402
-from omniforge.mlops.job_queue import BackgroundJobQueue  # noqa: E402
 from omniforge.mlops.registry import ModelRegistry  # noqa: E402
 from omniforge.mlops.tracking import ExperimentTracker  # noqa: E402
 from omniforge.models.base import BaseOmniForgeModel  # noqa: E402

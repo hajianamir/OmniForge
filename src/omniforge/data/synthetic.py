@@ -91,8 +91,9 @@ class SyntheticDataGenerator:
         """
         if dp_epsilon is not None:
             if isinstance(dp_epsilon, bool) or not math.isfinite(float(dp_epsilon)) or float(dp_epsilon) <= 0.0:
-                raise ValueError(
-                    "dp_epsilon must be a finite positive float (> 0) to guarantee epsilon-differential privacy."
+                raise DataValidationError(
+                    "dp_epsilon must be a finite positive float (> 0) to guarantee epsilon-differential privacy.",
+                    suggestions=['Use a finite positive privacy budget, or omit it for non-private synthesis.'],
                 )
 
         rng = np.random.default_rng(self.random_seed if dp_epsilon is None else None)

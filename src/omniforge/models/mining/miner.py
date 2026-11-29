@@ -12,6 +12,7 @@ from sklearn.decomposition import PCA, TruncatedSVD
 from sklearn.manifold import MDS, TSNE, Isomap, SpectralEmbedding
 from sklearn.preprocessing import StandardScaler
 
+from omniforge.core.exceptions import DataValidationError
 from omniforge.core.logging import get_logger
 from omniforge.core.performance import compact_scatter_payload, smart_sample_df
 from omniforge.core.utils import to_json_safe
@@ -216,7 +217,10 @@ class AssociationRuleMiner:
         from itertools import combinations
 
         if transaction_col not in df.columns or item_col not in df.columns:
-            raise ValueError(f"Columns '{transaction_col}' and '{item_col}' must exist in DataFrame.")
+            raise DataValidationError(
+                f"Columns '{transaction_col}' and '{item_col}' must exist in DataFrame.",
+                suggestions=["Check the required transaction/item columns or numeric projection features."],
+            )
         grouped = (
             df[[transaction_col, item_col]]
             .dropna()
@@ -412,7 +416,10 @@ class ManifoldProjector:
         excl = set(exclude_cols or []) | ({color_col} if color_col else set())
         num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c not in excl]
         if len(num_cols) < 2:
-            raise ValueError("Manifold projection requires at least 2 numeric feature columns.")
+            raise DataValidationError(
+                "Manifold projection requires at least 2 numeric feature columns.",
+                suggestions=["Check the required transaction/item columns or numeric projection features."],
+            )
 
         # Non-linear manifold embeddings scale O(N^2), cap sample cleanly for interactive speed
         cap = max_points if m in ("pca", "svd") else min(max_points, 700)

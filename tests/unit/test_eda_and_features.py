@@ -83,7 +83,7 @@ def test_universal_diagnostics_criteria_baselines_and_risk(classification_df: pd
     assert len(diag.outlier_profiles) > 0
     assert len(diag.vif_scores) > 0
     assert "target" in diag.baseline_benchmarks
-    assert "Baseline_LogisticRegression" in diag.baseline_benchmarks["target"]
+    assert "Baseline_L1LogisticRegression" in diag.baseline_benchmarks["target"]
     assert diag.risk_assessment is not None
     assert 0.0 <= diag.risk_assessment["structural_risk_index"] <= 100.0
     assert len(diag.risk_assessment["tail_risk_table"]) > 0

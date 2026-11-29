@@ -11,6 +11,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 from scipy import stats
 
+from omniforge.core.exceptions import DataValidationError
 from omniforge.core.logging import get_logger
 from omniforge.core.types import DriftStatus
 from omniforge.evaluation.interpretability import InterpretabilityEngine
@@ -433,7 +434,10 @@ class DriftRootCauseAnalyzer:
         else:
             feat_cols = [c for c in all_cols if c != target_col and c != time_col]
         if not feat_cols:
-            raise ValueError("No shared feature columns between reference and current.")
+            raise DataValidationError(
+                "No shared feature columns between reference and current.",
+                suggestions=["Load the reference dataset and select shared feature columns."],
+            )
 
         ref = reference_df[feat_cols].copy()
         cur = current_df[feat_cols].copy()
@@ -643,7 +647,10 @@ class DriftRootCauseAnalyzer:
         """
         ref_df = state.get("uap_df")
         if not isinstance(ref_df, pd.DataFrame) or ref_df.empty:
-            raise ValueError("No reference dataset in workbench state (load Studio 01 first).")
+            raise DataValidationError(
+                "No reference dataset in workbench state (load Studio 01 first).",
+                suggestions=["Load the reference dataset and select shared feature columns."],
+            )
         if current_df is None:
             from omniforge.api import workbench as wb
 

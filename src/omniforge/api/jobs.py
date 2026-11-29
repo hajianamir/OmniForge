@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from omniforge.config.settings import get_settings
+from omniforge.core.exceptions import ConfigurationError
 from omniforge.core.logging import get_logger
 from omniforge.core.utils import to_json_object, to_json_safe
 
@@ -117,7 +118,10 @@ class BackgroundJobManager:
         worker_timeout_seconds: float = 120.0,
     ) -> None:
         if max_workers < 1 or max_history < 1 or max_queue_depth < 1 or worker_timeout_seconds <= 0:
-            raise ValueError("Worker count, history, queue depth and worker timeout must be positive.")
+            raise ConfigurationError(
+                "Worker count, history, queue depth and worker timeout must be positive.",
+                suggestions=["Configure positive worker, queue, history and lease limits."],
+            )
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="omniforge-job")
         self._lock = threading.RLock()
         self._submission_lock = threading.Lock()

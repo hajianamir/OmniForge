@@ -969,7 +969,10 @@ class DataCleaner:
 
         num_df = df.select_dtypes(include=[np.number]).copy()
         if num_df.empty or m < 2:
-            raise ValueError("multiple_imputation_rubin requires numeric columns and m >= 2.")
+            raise DataCleaningError(
+                "multiple_imputation_rubin requires numeric columns and m >= 2.",
+                suggestions=["Provide numeric columns and matching estimates and variances for at least two imputations."],
+            )
 
         imputed_datasets: list[pd.DataFrame] = []
         means_per_m: list[np.ndarray] = []
@@ -1015,7 +1018,10 @@ class DataCleaner:
         """Generic Rubin's Rules pooling for any downstream estimator (e.g. regression coefficients)."""
         m = len(estimates)
         if m < 2 or len(variances) != m:
-            raise ValueError("pool_rubin_estimates requires m >= 2 estimates and matching variances.")
+            raise DataCleaningError(
+                "pool_rubin_estimates requires m >= 2 estimates and matching variances.",
+                suggestions=["Provide numeric columns and matching estimates and variances for at least two imputations."],
+            )
         q_mat = np.vstack([np.asarray(e, dtype=float) for e in estimates])
         u_mat = np.vstack([np.asarray(v, dtype=float) for v in variances])
         q_bar = q_mat.mean(axis=0)

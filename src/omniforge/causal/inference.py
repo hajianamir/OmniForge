@@ -20,6 +20,7 @@ from omniforge.core.exceptions import CausalInferenceError
 from omniforge.core.logging import get_logger
 
 logger = get_logger(__name__)
+_PROPENSITY_CLIP_BOUNDS = (0.05, 0.95)
 
 
 class CausalEffectResult(BaseModel):
@@ -174,7 +175,7 @@ class CausalInferenceEngine:
 
         refutations: dict[str, Any] = {}
         if run_refutations:
-            refutations = self._run_refutations(est_method, X, T, Y, Z, ate)
+            refutations = self._run_refutations(est_method, X, T, Y, Z, ate, se)
             refutations["unobserved_confounder_sensitivity"] = sens_bounds
 
         logger.info("causal_ate_estimated", method=est_method, ate=round(ate, 4), p_value=round(p_val, 6))
@@ -328,7 +329,6 @@ class CausalInferenceEngine:
             ate_ht = float(np.mean(w1 * Y - w0 * Y))
             ess1 = float((sum_w1**2) / max(float(np.sum(w1**2)), 1e-12))
             ess0 = float((sum_w0**2) / max(float(np.sum(w0**2)), 1e-12))
-            trimmed = float(np.mean((ps_raw < 0.05) | (ps_raw > 0.95)))
             bal = self._compute_covariate_balance_smd(
                 X,
                 T,
@@ -344,14 +344,16 @@ class CausalInferenceEngine:
                     "mean_propensity": round(float(np.mean(ps)), 4),
                     "effective_sample_size_treated": round(ess1, 2),
                     "effective_sample_size_control": round(ess0, 2),
-                    "propensity_trimmed_share": round(trimmed, 4),
+                    "propensity_trimmed_share": round(float(np.mean(ps_raw != ps)), 4),  # Legacy alias; no rows trimmed.
+                    **self._propensity_clip_details(ps_raw, ps),
                     **bal,
                 },
                 None,
             )
 
         if method == "psm":
-            ps = self._fit_propensity(X, T).reshape(-1, 1)
+            ps_raw, ps_clipped = self._fit_propensity_with_raw(X, T)
+            ps = ps_clipped.reshape(-1, 1)
             n = len(Y)
             t_idx = np.where(T == 1)[0]
             c_idx = np.where(T == 0)[0]
@@ -416,6 +418,12 @@ class CausalInferenceEngine:
                     "att": round(att, 6),
                     "atc": round(atc, 6),
                     "se_method": "abadie_imbens_2006_analytical",
+                    "estimated_propensity_variance_adjusted": False,
+                    "uncertainty_note": (
+                        "Does not apply the Abadie–Imbens (2016) estimated-propensity correction. "
+                        "The interval was conservative in the audited simulation; nominal coverage is not guaranteed."
+                    ),
+                    **self._propensity_clip_details(ps_raw, ps_clipped),
                     "variance_rule": "maximum_of_pate_and_conditional_sate_variance",
                     "max_match_multiplicity": int(np.max(k_m)),
                     "sate_std_error": round(float(np.sqrt(max(var_sate, 0.0))), 6),
@@ -512,7 +520,7 @@ class CausalInferenceEngine:
             return float(np.mean(cate)), cate, {}, None
 
         if method == "x_learner":
-            ps = self._fit_propensity(X, T)
+            ps_raw, ps = self._fit_propensity_with_raw(X, T)
             m1 = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(X[T == 1], Y[T == 1])
             m0 = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(X[T == 0], Y[T == 0])
             d1 = Y[T == 1] - m0.predict(X[T == 1])
@@ -520,13 +528,14 @@ class CausalInferenceEngine:
             tau1 = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(X[T == 1], d1).predict(X)
             tau0 = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(X[T == 0], d0).predict(X)
             cate = ps * tau0 + (1.0 - ps) * tau1
-            return float(np.mean(cate)), cate, {}, None
+            return float(np.mean(cate)), cate, self._propensity_clip_details(ps_raw, ps), None
 
         # Default: Cross-fitted Doubly Robust Augmented IPW (AIPW; Robins, Rotnitzky & Zhao 1994)
         n = len(Y)
         t_int = T.astype(int)
         min_arm = int(min(np.sum(t_int == 1), np.sum(t_int == 0)))
         n_splits = min(5, max(2, min_arm // 3))
+        ps_raw_oof = np.empty(n, dtype=float)
         ps_oof = np.empty(n, dtype=float)
         m1_oof = np.empty(n, dtype=float)
         m0_oof = np.empty(n, dtype=float)
@@ -534,13 +543,13 @@ class CausalInferenceEngine:
         if n_splits >= 2 and min_arm >= 4:
             skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=self.random_seed)
             for tr, va in skf.split(X, t_int):
-                ps_oof[va] = self._fit_propensity(X[tr], T[tr], X_eval=X[va])
+                ps_raw_oof[va], ps_oof[va] = self._fit_propensity_with_raw(X[tr], T[tr], X_eval=X[va])
                 r1 = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(X[tr][T[tr] == 1], Y[tr][T[tr] == 1])
                 r0 = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(X[tr][T[tr] == 0], Y[tr][T[tr] == 0])
                 m1_oof[va] = r1.predict(X[va])
                 m0_oof[va] = r0.predict(X[va])
         else:
-            ps_oof = self._fit_propensity(X, T)
+            ps_raw_oof, ps_oof = self._fit_propensity_with_raw(X, T)
             m1_oof = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(X[T == 1], Y[T == 1]).predict(X)
             m0_oof = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(X[T == 0], Y[T == 0]).predict(X)
 
@@ -559,6 +568,7 @@ class CausalInferenceEngine:
             (m1_oof - m0_oof),
             {
                 "mean_propensity": round(float(np.mean(ps_oof)), 4),
+                **self._propensity_clip_details(ps_raw_oof, ps_oof),
                 "cross_fit_folds": n_splits if min_arm >= 4 else 1,
                 "se_method": "efficient_influence_function",
                 "variance_rule": "sample_variance_of_influence_scores_divided_by_n",
@@ -577,13 +587,14 @@ class CausalInferenceEngine:
         clf.fit(X, T.astype(int))
         target_X = X if X_eval is None else X_eval
         raw = np.asarray(clf.predict_proba(target_X)[:, 1], dtype=float)
-        return raw, np.clip(raw, 0.05, 0.95)
+        return raw, np.clip(raw, *_PROPENSITY_CLIP_BOUNDS)
 
-    def _fit_propensity(
-        self, X: np.ndarray, T: np.ndarray, X_eval: np.ndarray | None = None
-    ) -> np.ndarray:
-        _, clipped = self._fit_propensity_with_raw(X, T, X_eval=X_eval)
-        return clipped
+    @staticmethod
+    def _propensity_clip_details(raw: np.ndarray, clipped: np.ndarray) -> dict[str, Any]:
+        return {
+            "propensity_clip_bounds": list(_PROPENSITY_CLIP_BOUNDS),
+            "propensity_clipped_share": float(np.mean(raw != clipped)),
+        }
 
     def _run_refutations(
         self,
@@ -593,6 +604,7 @@ class CausalInferenceEngine:
         Y: np.ndarray,
         Z: np.ndarray | None,
         original_ate: float,
+        original_se: float,
     ) -> dict[str, Any]:
         rng = np.random.default_rng(self.random_seed + 101)
         # 1. Placebo treatment test (permuted treatment should give ATE ~ 0)
@@ -615,21 +627,26 @@ class CausalInferenceEngine:
             method, X[sub_idx], T[sub_idx], Y[sub_idx], Z[sub_idx] if Z is not None else None
         )
 
+        # Sensitivity diagnostics, not hypothesis tests. Both the relative
+        # term and the uncertainty floor scale with the outcome's units.
+        se_available = np.isfinite(original_se) and original_se > 0.0
+        scale = original_se if se_available else float(np.std(Y, ddof=1) / np.sqrt(len(Y)))
+        scale_basis = "ate_standard_error" if se_available else "outcome_sd_over_sqrt_n"
+
+        def assess(estimate: float, reference: float, relative: float, se_multiplier: float) -> dict[str, Any]:
+            tolerance = max(abs(original_ate) * relative, se_multiplier * scale)
+            return {
+                "estimated_ate": round(float(estimate), 6),
+                "delta": round(abs(estimate - reference), 6),
+                "tolerance": tolerance,
+                "tolerance_scale_basis": scale_basis,
+                "passed": abs(estimate - reference) <= tolerance,
+            }
+
         return {
-            "placebo_treatment": {
-                "estimated_ate": round(float(placebo_ate), 6),
-                "passed": abs(placebo_ate) < max(abs(original_ate) * 0.35, 0.5),
-            },
-            "random_common_cause": {
-                "estimated_ate": round(float(rcc_ate), 6),
-                "delta": round(float(abs(rcc_ate - original_ate)), 6),
-                "passed": abs(rcc_ate - original_ate) < max(abs(original_ate) * 0.15, 0.25),
-            },
-            "data_subset_80pct": {
-                "estimated_ate": round(float(sub_ate), 6),
-                "delta": round(float(abs(sub_ate - original_ate)), 6),
-                "passed": abs(sub_ate - original_ate) < max(abs(original_ate) * 0.25, 0.5),
-            },
+            "placebo_treatment": assess(placebo_ate, 0.0, 0.35, 2.0),
+            "random_common_cause": assess(rcc_ate, original_ate, 0.15, 1.0),
+            "data_subset_80pct": assess(sub_ate, original_ate, 0.25, 2.0),
         }
 
     @staticmethod

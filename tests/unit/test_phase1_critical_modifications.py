@@ -25,7 +25,7 @@ from sklearn.linear_model import Lasso, LassoCV, Ridge
 import omniforge
 from omniforge.api.auth import get_api_key
 from omniforge.api.main import app
-from omniforge.core.exceptions import DataError, DataValidationError, FeatureEngineeringError
+from omniforge.core.exceptions import ConfigurationError, DataError, DataValidationError, FeatureEngineeringError
 from omniforge.data.cleaning import CleaningConfig, DataCleaner
 from omniforge.data.feature_store import FeatureEntity, LocalFeatureStore
 from omniforge.data.synthetic import SyntheticDataGenerator
@@ -101,7 +101,7 @@ def test_ridge_and_lasso_baselines_mathematical_integrity() -> None:
 
     # Invalid alpha values must be rejected explicitly
     for bad_alpha in (-0.5, float("nan"), float("inf"), True):
-        with pytest.raises(ValueError, match="alpha"):
+        with pytest.raises(ConfigurationError, match="alpha"):
             RidgeLinearBaseline(alpha=bad_alpha)  # type: ignore[arg-type]
 
     # LassoLinearBaseline (L1) zeroes out pure noise predictors and works via catalog + suite + equation extractor
@@ -384,7 +384,7 @@ def test_differential_privacy_copula_validation_bounds_and_composition() -> None
 
     gen = SyntheticDataGenerator(random_seed=99)
     for invalid_eps in (0.0, -1.0, float("nan"), float("inf"), True):
-        with pytest.raises(ValueError, match="dp_epsilon"):
+        with pytest.raises(DataValidationError, match="dp_epsilon"):
             gen.fit_generate_copula(df, n_samples=50, dp_epsilon=invalid_eps)  # type: ignore[arg-type]
 
     bounds = {

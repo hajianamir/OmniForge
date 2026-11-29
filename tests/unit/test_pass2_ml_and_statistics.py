@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from omniforge.core.exceptions import DataValidationError
 from omniforge.eda.statistics import StatisticalAnalyzer
 from omniforge.models.baselines import DummyClassifierBaseline, DummyRegressorBaseline, LogisticBaseline
 
@@ -98,7 +99,7 @@ def test_mcnemar_test_edwards_continuity_correction_when_discordant_counts_equal
     assert zero_disc.p_value == 1.0
 
     # Negative counts must raise ValueError
-    with pytest.raises(ValueError, match="negative"):
+    with pytest.raises(DataValidationError, match="negative"):
         StatisticalAnalyzer.mcnemar_test([[10, -1], [2, 10]])
 
 

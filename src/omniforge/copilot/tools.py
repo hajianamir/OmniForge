@@ -550,7 +550,10 @@ class CopilotToolRegistry:
             plugin = default_domain_registry.get(domain)
             if plugin is None:
                 available = ", ".join(p.metadata.name for p in default_domain_registry.list_plugins())
-                raise ValueError(f"Unknown domain '{domain}'. Available: {available}")
+                raise CopilotError(
+                    f"Unknown domain '{domain}'. Available: {available}",
+                    suggestions=["Select an available domain or train a model before registering it."],
+                )
             checks = {}
             if hasattr(plugin, "validate_dataset"):
                 checks = plugin.validate_dataset(df)
@@ -585,9 +588,10 @@ class CopilotToolRegistry:
             )
             if model is None:
                 available = ", ".join(sorted(state["models"].keys())) or "none"
-                raise ValueError(
+                raise CopilotError(
                     f"No trained model '{model_name}' in Copilot memory. "
-                    f"Available models: {available}. Run train_automl or pareto_automl first."
+                    f"Available models: {available}. Run train_automl or pareto_automl first.",
+                    suggestions=['Select an available domain or train a model before registering it.'],
                 )
             try:
                 ms = ModelStage(stage.strip().title() if isinstance(stage, str) else stage)

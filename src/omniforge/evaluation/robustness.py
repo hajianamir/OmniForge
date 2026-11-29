@@ -277,9 +277,15 @@ def adaptive_conformal_intervals(
     yt = np.asarray(y_true, dtype=float).ravel()
     yp = np.asarray(y_pred, dtype=float).ravel()
     if len(yt) != len(yp) or len(yt) < 5:
-        raise ValueError("y_true and y_pred must have identical length >= 5.")
+        raise EvaluationError(
+            "y_true and y_pred must have identical length >= 5.",
+            suggestions=["Check the residual sequence lengths and interval calibration settings."],
+        )
     if not (0.0 < alpha < 1.0) or gamma <= 0.0:
-        raise ValueError("alpha must be in (0, 1) and gamma > 0.")
+        raise EvaluationError(
+            "alpha must be in (0, 1) and gamma > 0.",
+            suggestions=["Check the residual sequence lengths and interval calibration settings."],
+        )
 
     residuals = np.abs(yt - yp)
     n = len(yt)

@@ -206,3 +206,35 @@ def test_automated_eda_reports_original_size_and_chart_limits() -> None:
     assert body["n_rows_available"] == 25_001
     assert body["n_rows_analyzed"] == body["row_cap"] == 25_000
     assert body["display_limits"]["correlation_columns"] == 12
+
+
+def test_studio04_reports_full_sample_moses_interval() -> None:
+    rng = np.random.default_rng(405)
+    a, b = rng.normal(0.75, 1, 500), rng.normal(0, 1, 500)
+    with _data(pd.DataFrame({"measurement": np.r_[a, b], "group": np.repeat(["A", "B"], 500)})) as client:
+        response = client.post("/api/workbench/s04/hypothesis", json={
+            "test_type": "mann_whitney", "col_a": "measurement", "col_b": "group", "mode": "custom",
+        })
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    diffs = np.sort((a[:, None] - b).ravel())
+    low = int(np.floor(len(diffs) / 2 - stats.norm.isf(0.025) * np.sqrt(len(diffs) * 1001 / 12)))
+    assert result["ci_low"] == round(float(diffs[low]), 4)
+    assert result["ci_high"] == round(float(diffs[-low - 1]), 4)
+    assert result["details"]["ci_method"] == "moses_full_sample_normal_rank"
+
+
+def test_causal_api_exposes_aipw_clipping_and_keeps_validation_structured() -> None:
+    rng = np.random.default_rng(804)
+    x = rng.normal(size=200)
+    t = rng.binomial(1, 1 / (1 + np.exp(-9 * x)))
+    frame = pd.DataFrame({"x": x, "t": t, "y": 2 * t + x + rng.normal(size=len(x))})
+    with TestClient(create_app(), headers={"X-API-Key": get_api_key()}) as client:
+        req = {"records": frame.to_dict("records"), "treatment_col": "t", "outcome_col": "y", "confounders": ["x"]}
+        result = client.post("/api/v1/causal/estimate", json=req)
+        malformed = client.post("/api/workbench/s03/run", json={"mode": "custom"})
+    assert result.status_code == 200, result.text
+    details = result.json()["details"]
+    assert details["propensity_clip_bounds"] == [0.05, 0.95]
+    assert 0.0 < details["propensity_clipped_share"] < 1.0
+    assert malformed.status_code == 422, malformed.text
