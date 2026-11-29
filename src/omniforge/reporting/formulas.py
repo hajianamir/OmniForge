@@ -425,14 +425,15 @@ class FormulaRulesCatalog:
                     name="Value-at-Risk (VaR), Conditional VaR (CVaR / Expected Shortfall) & Structural Risk Index",
                     mathematical_expression=(
                         "VaR_alpha = Quantile_alpha(L);   "
-                        "CVaR_alpha = E[L | L >= VaR_alpha]"
+                        "ES_alpha = (1/(1-alpha)) * integral_alpha^1 Quantile_u(L) du"
                     ),
                     variables_and_parameters=(
                         "L = adverse tail distribution loss/metric; alpha = tail confidence level (e.g., 95% or 99%)."
                     ),
                     computational_rule=(
-                        "VaR bounds worst-case outcomes at confidence alpha; CVaR averages severity strictly beyond VaR "
-                        "to capture fat-tail catastrophe exposure."
+                        "VaR is the inverse empirical CDF cutoff. Expected shortfall averages exactly the worst "
+                        "1-alpha share of losses, with fractional weight at the boundary when needed. "
+                        "Diagnostics display upper and lower tails in source units."
                     ),
                     detailed_explanation=(
                         "Essential for heavy-tailed engineering, clinical, and financial series where Gaussian variance "

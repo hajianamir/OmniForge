@@ -33,6 +33,27 @@ class MLForecaster:
         self._native_half_width: float = 1.0
         self._native_interval_method: str | None = None
         self._max_lag: int = 1
+        self._exog_columns: pd.Index | None = None
+
+    @staticmethod
+    def _exog_values(exog: pd.DataFrame, rows: int, columns: pd.Index | None = None) -> np.ndarray:
+        if not isinstance(exog, pd.DataFrame) or not exog.columns.is_unique or exog.shape[1] == 0:
+            raise ForecastingError("Exogenous regressors must have unique, nonempty DataFrame columns.")
+        if len(exog) != rows:
+            raise ForecastingError(f"Exogenous regressors must supply exactly {rows} rows.")
+        if columns is not None:
+            if len(columns) != len(exog.columns) or not columns.isin(exog.columns).all():
+                raise ForecastingError("Future exogenous regressors must match the fitted columns.")
+            exog = exog.reindex(columns=columns)
+        try:
+            if any(pd.api.types.is_complex_dtype(dtype) for dtype in exog.dtypes):
+                raise ForecastingError("Exogenous regressors must contain finite real numbers.")
+            values = exog.to_numpy(dtype=float, na_value=np.nan)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ForecastingError("Exogenous regressors must contain finite real numbers.") from exc
+        if not np.isfinite(values).all():
+            raise ForecastingError("Exogenous regressors must contain finite real numbers.")
+        return np.asarray(values)
 
     def _make_row(self, hist: np.ndarray, t_idx: int) -> np.ndarray:
         feats: list[float] = []
@@ -60,6 +81,7 @@ class MLForecaster:
         if not s_y.notna().any():
             raise ForecastingError("MLForecaster target series contains no valid numeric values.")
         arr = s_y.ffill().fillna(float(s_y.dropna().iloc[0])).to_numpy(dtype=float).ravel()
+        exog_arr = self._exog_values(exog, len(arr)) if exog is not None else None
         self._max_lag = min(max(self.lags), max(1, len(arr) // 3))
         self.lags = [lag for lag in self.lags if lag <= self._max_lag] or [1]
         if len(arr) <= self._max_lag + 4:
@@ -68,7 +90,6 @@ class MLForecaster:
 
         rows: list[np.ndarray] = []
         targets: list[float] = []
-        exog_arr = exog.to_numpy(dtype=float) if exog is not None else None
 
         for t in range(self._max_lag, len(arr)):
             base = self._make_row(arr[:t], t)
@@ -109,6 +130,7 @@ class MLForecaster:
             track_carbon=False,
         )
         self._model.fit(X_mat, y_vec)
+        self._exog_columns = exog.columns.copy() if exog is not None else None
         return self
 
     def predict(self, horizon: int, future_exog: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -118,12 +140,19 @@ class MLForecaster:
         h = max(1, int(horizon))
         buffer = list(self._history)
         n_start = len(self._history)
-        exog_arr = future_exog.to_numpy(dtype=float) if future_exog is not None else None
+        columns = getattr(self, "_exog_columns", None)
+        if columns is None and getattr(self._model, "n_features_in_", 0) > len(self.lags) + 7:
+            raise ForecastingError("Refit this model to record its exogenous column schema before forecasting.")
+        if columns is not None and future_exog is None:
+            raise ForecastingError("Supply future exogenous regressors for every forecast step.")
+        if columns is None and future_exog is not None:
+            raise ForecastingError("This model was fitted without exogenous regressors.")
+        exog_arr = self._exog_values(future_exog, h, columns) if future_exog is not None else None
         preds = np.empty(h, dtype=float)
 
         for step in range(h):
             row = self._make_row(np.asarray(buffer, dtype=float), n_start + step)
-            if exog_arr is not None and step < len(exog_arr):
+            if exog_arr is not None:
                 row = np.concatenate([row, exog_arr[step]])
             yhat = float(self._model.predict(row.reshape(1, -1))[0])
             preds[step] = yhat

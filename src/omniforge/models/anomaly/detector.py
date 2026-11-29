@@ -199,35 +199,30 @@ class AnomalyDetector(BaseOmniForgeModel):
         z_threshold: float = 3.0,
     ) -> pd.DataFrame:
         """Strictly causal time-series anomaly detection using backward-looking EWMA & shifted rolling MAD (zero look-ahead)."""
-        raw = pd.Series(series, dtype=float)
-        # Strictly causal past-only forward-fill (never bfill from future!)
-        first_valid = float(raw.dropna().iloc[0]) if raw.notna().any() else 0.0
-        s = raw.ffill().fillna(first_valid)
+        raw = pd.Series(series, dtype=float).replace([np.inf, -np.inf], np.nan)
+        s = raw.ffill()
 
         # Predict t from strictly past EWMA(t-1) to prevent point t from masking itself
-        ewma_expected = s.ewm(span=max(2, span), adjust=False).mean().shift(1).fillna(s.iloc[0] if len(s) > 0 else 0.0)
-        resid = s - ewma_expected
+        ewma_expected = s.ewm(span=max(2, span), adjust=False).mean().shift(1)
+        resid = raw - ewma_expected
 
         # Strictly backward-looking rolling/expanding median & MAD shifted by 1 step (no future peeking!)
         win = max(6, int(window or (span * 2)))
-        min_p = min(4, max(2, len(s) // 5))
         past_resid = resid.shift(1)
         def _window_mad(w: np.ndarray) -> float:
             med = float(np.median(w))
             return float(np.median(np.abs(w - med)))
 
-        roll_med = past_resid.rolling(window=win, min_periods=min_p, center=False).median()
-        roll_mad = past_resid.rolling(window=win, min_periods=min_p, center=False).apply(_window_mad, raw=True)
+        roll_med = past_resid.rolling(window=win, min_periods=4).median()
+        roll_mad = past_resid.rolling(window=win, min_periods=4).apply(_window_mad, raw=True)
         # Warm-up fallback using strictly expanding past residuals (never future!)
         exp_med = past_resid.expanding(min_periods=1).median().fillna(0.0)
         exp_mad = past_resid.expanding(min_periods=1).apply(_window_mad, raw=True)
         med_series = roll_med.fillna(exp_med).fillna(0.0)
         mad_series = roll_mad.fillna(exp_mad).fillna(1e-6).clip(lower=1e-6)
 
-        mod_z = (resid - med_series).abs() / (1.4826 * mad_series)
-        # Do not falsely flag t=0 warm-up point
-        if len(mod_z) > 0:
-            mod_z.iloc[0] = 0.0
+        scorable = raw.notna() & past_resid.expanding(min_periods=1).count().gt(0)
+        mod_z = ((resid - med_series).abs() / (1.4826 * mad_series)).where(scorable, 0.0)
 
         return pd.DataFrame(
             {
@@ -235,6 +230,7 @@ class AnomalyDetector(BaseOmniForgeModel):
                 "ewma_expected": ewma_expected.values,
                 "residual": resid.values,
                 "anomaly_score": mod_z.values,
+                "scorable": scorable.values,
                 "is_anomaly": (mod_z > z_threshold).astype(int).values,
             }
         )

@@ -11,6 +11,8 @@ name: Windows installer
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - "v*"
     paths:
@@ -20,6 +22,7 @@ on:
       - "scripts/build_locks.py"
       - "locks/**"
       - "pyproject.toml"
+      - ".github/workflows/windows-installer.yml"
 
 concurrency:
   group: windows-installer-${{ github.ref }}

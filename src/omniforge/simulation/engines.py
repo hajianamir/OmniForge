@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import heapq
+from collections import deque
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -13,6 +14,7 @@ from scipy import stats
 
 from omniforge.core.exceptions import SimulationError
 from omniforge.core.logging import get_logger
+from omniforge.core.tail_risk import empirical_tail_risk
 
 logger = get_logger(__name__)
 
@@ -116,9 +118,9 @@ class MonteCarloSimulator:
                 raise SimulationError(f"Unsupported distribution '{dist}' for input '{name}'.")
 
         outcomes = np.asarray(model_fn(samples), dtype=float).ravel()
-        q05 = float(np.quantile(outcomes, 0.05))
-        tail = outcomes[outcomes <= q05]
-        cvar_95 = float(np.mean(tail)) if len(tail) > 0 else q05
+        if len(outcomes) != self.n_simulations or not np.isfinite(outcomes).all():
+            raise SimulationError("The simulation model must return one finite outcome per draw.")
+        q05, cvar_95, _, _ = empirical_tail_risk(outcomes)
 
         sens: dict[str, float] = {}
         out_const = float(np.std(outcomes)) <= 1e-12
@@ -161,10 +163,15 @@ class DiscreteEventSimulator:
         service_rate: float,
         n_servers: int = 2,
         horizon_time: float = 500.0,
+        end_policy: Literal["censor", "drain"] = "censor",
     ) -> dict[str, Any]:
-        """Simulate a multi-server M/M/c queuing network over ``horizon_time``."""
-        if arrival_rate <= 0 or service_rate <= 0 or n_servers < 1:
-            raise SimulationError("arrival_rate, service_rate must be > 0 and n_servers >= 1.")
+        """Simulate an initially empty M/M/c queue over a finite arrivals window."""
+        if not np.isfinite([arrival_rate, service_rate, horizon_time]).all() or min(
+            arrival_rate, service_rate, horizon_time
+        ) <= 0 or n_servers < 1:
+            raise SimulationError("Arrival rate, service rate, and horizon must be finite and positive, with at least one server.")
+        if end_policy not in {"censor", "drain"}:
+            raise SimulationError("Queue end policy must be 'censor' or 'drain'.")
         rng = np.random.default_rng(self.random_seed)
 
         # Priority queue events: (time, event_type, entity_id)
@@ -178,7 +185,7 @@ class DiscreteEventSimulator:
             t += float(rng.exponential(1.0 / arrival_rate))
 
         busy_servers = 0
-        waiting_queue: list[tuple[int, float]] = []
+        waiting_queue: deque[tuple[int, float]] = deque()
         wait_times: list[float] = []
         system_times: list[float] = []
         arrival_time_map: dict[int, float] = {}
@@ -186,35 +193,39 @@ class DiscreteEventSimulator:
         busy_area = 0.0
         queue_area = 0.0
         max_queue_len = 0
-        completed = 0
+        started_by_horizon = completed_by_horizon = 0
+        study_end = horizon_time
 
         while events:
             now, etype, eid = heapq.heappop(events)
-            # Hard horizon: stop processing events scheduled beyond horizon_time.
-            # Entries still in service/waiting at horizon are not counted as completed.
-            if now > horizon_time:
+            within_horizon = now <= horizon_time
+            if not within_horizon and end_policy == "censor":
                 break
-            dt = now - last_time
+            observed_time = min(now, horizon_time)
+            dt = observed_time - last_time
             busy_area += busy_servers * dt
             queue_area += len(waiting_queue) * dt
-            last_time = now
+            last_time = observed_time
+            study_end = max(study_end, now)
 
             if etype == 1:  # Arrival
                 arrival_time_map[eid] = now
                 if busy_servers < n_servers:
                     busy_servers += 1
                     wait_times.append(0.0)
+                    started_by_horizon += 1
                     svc = float(rng.exponential(1.0 / service_rate))
                     heapq.heappush(events, (now + svc, 0, eid))
                 else:
                     waiting_queue.append((eid, now))
                     max_queue_len = max(max_queue_len, len(waiting_queue))
             else:  # Departure
-                completed += 1
-                system_times.append(now - arrival_time_map[eid])
+                completed_by_horizon += int(within_horizon)
+                system_times.append(now - arrival_time_map.pop(eid))
                 if waiting_queue:
-                    next_eid, arr_t = waiting_queue.pop(0)
+                    next_eid, arr_t = waiting_queue.popleft()
                     wait_times.append(now - arr_t)
+                    started_by_horizon += int(within_horizon)
                     svc = float(rng.exponential(1.0 / service_rate))
                     heapq.heappush(events, (now + svc, 0, next_eid))
                 else:
@@ -228,14 +239,27 @@ class DiscreteEventSimulator:
             queue_area += len(waiting_queue) * dt
             last_time = horizon_time
 
-        total_t = max(last_time, 1e-9)
+        total_t = horizon_time
         return {
+            "end_policy": end_policy,
+            "horizon_time": horizon_time,
+            "study_end_time": study_end,
+            "estimation_scope": "finite_window_initially_empty",
+            "offered_load": arrival_rate / (n_servers * service_rate),
             "total_arrivals": entity_id,
-            "completed_entities": completed,
-            "throughput_per_time_unit": round(completed / total_t, 4),
-            "avg_wait_time": round(float(np.mean(wait_times)) if wait_times else 0.0, 4),
-            "p95_wait_time": round(float(np.quantile(wait_times, 0.95)) if wait_times else 0.0, 4),
-            "avg_system_time": round(float(np.mean(system_times)) if system_times else 0.0, 4),
+            "completed_entities": len(system_times),
+            "service_starts_by_horizon": started_by_horizon,
+            "completions_by_horizon": completed_by_horizon,
+            "waiting_at_horizon": entity_id - started_by_horizon,
+            "in_service_at_horizon": started_by_horizon - completed_by_horizon,
+            "wait_time_observations": len(wait_times),
+            "system_time_observations": len(system_times),
+            "wait_times_right_censored": entity_id - len(wait_times),
+            "system_times_right_censored": entity_id - len(system_times),
+            "throughput_per_time_unit": round(completed_by_horizon / total_t, 4),
+            "avg_wait_time": round(float(np.mean(wait_times)), 4) if wait_times else None,
+            "p95_wait_time": round(float(np.quantile(wait_times, 0.95)), 4) if wait_times else None,
+            "avg_system_time": round(float(np.mean(system_times)), 4) if system_times else None,
             "server_utilization_pct": round((busy_area / (n_servers * total_t)) * 100.0, 2),
             "avg_queue_length": round(queue_area / total_t, 4),
             "max_queue_length": max_queue_len,

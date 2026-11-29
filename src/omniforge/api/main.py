@@ -7,6 +7,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +82,12 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        # Optional statsmodels imports Polars during requests, while sklearn
+        # inspects sys.modules directly. Finish that import before concurrent work.
+        try:
+            import_module("polars")
+        except (ImportError, OSError):
+            pass
         try:
             async with job_manager.lifespan():
                 yield

@@ -33,6 +33,7 @@ from sklearn.metrics import (
 )
 
 from omniforge.core.exceptions import EvaluationError
+from omniforge.core.tail_risk import empirical_tail_risk
 from omniforge.core.utils import model_supports_class_probabilities
 
 _EULER_MASCHERONI = 0.5772156649015329
@@ -402,6 +403,8 @@ class MetricsEvaluator:
     ) -> dict[str, float]:
         """Compute risk-adjusted financial performance metrics from periodic returns.
 
+        VaR and expected shortfall use signed one-period loss (negative return).
+
         Uses the authoritative Target Downside Deviation (TDD = sqrt(LPM_2(MAR)))
         defined by Sortino & Price (1994) and Rollinger & Hoffman (2013), dividing
         squared shortfalls below ``mar`` by the full observation count ``N`` rather
@@ -464,11 +467,8 @@ class MetricsEvaluator:
         else:
             calmar = 0.0
 
-        # Historical 95% Value-at-Risk & Expected Shortfall / CVaR (Artzner et al. 1999; positive loss convention)
-        q05 = float(np.quantile(r, 0.05))
-        tail_losses = r[r <= q05]
-        var_95 = max(0.0, -q05)
-        cvar_95 = max(0.0, -float(np.mean(tail_losses))) if len(tail_losses) > 0 else var_95
+        # Signed loss = negative periodic return. Positive values represent losses.
+        _, _, var_95, cvar_95 = empirical_tail_risk(-r)
 
         psr_info = MetricsEvaluator.deflated_sharpe_ratio(r, benchmark_sr=0.0, n_trials=1, mar=mar)
         return {

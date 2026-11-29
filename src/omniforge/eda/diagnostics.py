@@ -13,6 +13,7 @@ from sklearn.model_selection import train_test_split
 
 from omniforge.core.exceptions import DataValidationError
 from omniforge.core.performance import smart_sample_df
+from omniforge.core.tail_risk import empirical_tail_risk
 from omniforge.core.task_inference import infer_supervised_task
 from omniforge.core.types import TaskType
 from omniforge.data.quality import DataQualityProfiler
@@ -804,16 +805,12 @@ class UniversalDiagnosticsSuite:
         fat_tail_count = 0
         for col in tail_columns:
             vals = pd.to_numeric(df[col], errors="coerce").dropna().to_numpy(dtype=float)
+            vals = vals[np.isfinite(vals)]
             if len(vals) < 5:
                 continue
             mean_v = float(np.mean(vals))
             std_v = float(np.std(vals, ddof=1))
-            var_low = float(np.quantile(vals, cfg.risk_tail_alpha))
-            var_high = float(np.quantile(vals, 1.0 - cfg.risk_tail_alpha))
-            low_tail = vals[vals <= var_low]
-            high_tail = vals[vals >= var_high]
-            cvar_low = float(np.mean(low_tail)) if len(low_tail) else var_low
-            cvar_high = float(np.mean(high_tail)) if len(high_tail) else var_high
+            var_low, cvar_low, var_high, cvar_high = empirical_tail_risk(vals, cfg.risk_tail_alpha)
             # Below-mean semi-deviation: sqrt((1/N) * sum(min(0, x_i - mean)^2)) (Markowitz 1959; Sortino & Price 1994)
             downside_std = float(np.sqrt(np.mean(np.minimum(0.0, vals - mean_v) ** 2)))
             kurt = float(stats.kurtosis(vals)) if std_v > 1e-12 else 0.0
@@ -909,6 +906,9 @@ class UniversalDiagnosticsSuite:
             "risk_band": risk_band,
             "confidence_level": cfg.confidence_level,
             "tail_alpha": cfg.risk_tail_alpha,
+            "tail_convention": "signed_source_units_per_observation",
+            "tail_quantile_method": "empirical_inverse_cdf",
+            "expected_shortfall_method": "exact_tail_mass_with_fractional_boundary",
             "risk_components": risk_components,
             "tail_risk_table": tail_rows,
             "target_uncertainty": target_uncertainty,

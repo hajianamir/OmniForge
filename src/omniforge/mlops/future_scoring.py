@@ -17,6 +17,7 @@ import pandas as pd
 
 from omniforge.core.exceptions import DataIngestionError, DependencyMissingError, SecurityError
 from omniforge.core.logging import get_logger
+from omniforge.core.tail_risk import empirical_tail_risk
 from omniforge.core.types import TaskType
 from omniforge.data.connectors import _create_readonly_sql_engine, _validated_sql_url, validate_readonly_sql
 from omniforge.data.ingestion import DataIngestionEngine
@@ -512,6 +513,7 @@ class FutureTargetPredictor:
                 spread_std = np.std(num_matrix, axis=1) if num_matrix.shape[1] > 1 else np.zeros(n_rows, dtype=float)
                 # Use model spread or 10% of historical target std as conservative uncertainty half-width
                 hist_vals = pd.to_numeric(hist_s, errors="coerce").dropna().to_numpy(dtype=float)
+                hist_vals = hist_vals[np.isfinite(hist_vals)]
                 hist_mean = float(np.mean(hist_vals)) if len(hist_vals) else 0.0
                 hist_median = float(np.median(hist_vals)) if len(hist_vals) else 0.0
                 hist_std = float(np.std(hist_vals, ddof=1)) if len(hist_vals) > 1 else 0.0
@@ -523,9 +525,9 @@ class FutureTargetPredictor:
                 if len(hist_vals) > 0:
                     pct_ranks = [round(float(np.mean(hist_vals <= v) * 100.0), 1) for v in prim_f]
                     out[f"historical_pct_rank_{t_col}"] = pct_ranks
-                    # Tail risk comparison using 5% / 95% empirical quantiles (aligned with Studio 03 VaR)
+                    # Share the empirical cutoffs reported by Studio 03.
                     tail_a = float((risk_report or {}).get("tail_alpha", 0.05))
-                    q_lo, q_hi = float(np.quantile(hist_vals, tail_a)), float(np.quantile(hist_vals, 1.0 - tail_a))
+                    q_lo, _, q_hi, _ = empirical_tail_risk(hist_vals, tail_a)
                     out[f"tail_alert_{t_col}"] = [
                         "Upper Tail Risk" if v >= q_hi else ("Lower Tail Risk" if v <= q_lo else "Normal Range")
                         for v in prim_f

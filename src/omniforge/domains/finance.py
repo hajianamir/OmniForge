@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from omniforge.core.tail_risk import empirical_tail_risk
 from omniforge.data.validation import ValidationRule
 from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata
 
@@ -37,13 +38,13 @@ class FinanceDomainPlugin(BaseDomainPlugin):
         kpis: dict[str, float] = {}
         if "daily_return" in df.columns:
             rets = df["daily_return"].dropna().to_numpy(dtype=float)
+            rets = rets[np.isfinite(rets)]
             if len(rets) > 2:
                 std = float(np.std(rets, ddof=1))
                 kpis["sharpe_ratio"] = round(float(np.mean(rets) / max(std, 1e-9) * np.sqrt(252)), 4)
-                var95 = float(np.quantile(rets, 0.05))
+                _, _, var95, shortfall95 = empirical_tail_risk(-rets)
                 kpis["value_at_risk_95"] = round(var95, 6)
-                tail = rets[rets <= var95]
-                kpis["expected_shortfall_95"] = round(float(np.mean(tail)) if len(tail) else var95, 6)
+                kpis["expected_shortfall_95"] = round(shortfall95, 6)
         if "default_flag" in df.columns:
             kpis["default_rate"] = round(float(df["default_flag"].mean()), 4)
         if "loan_amount" in df.columns and predictions is not None:
