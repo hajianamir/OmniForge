@@ -259,11 +259,20 @@ begin
   WheelhouseEdit.Text := ExpandConstant('{param:WHEELHOUSE|}');
 end;
 
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if WheelhousePage <> nil then
+    Result := WizardSilent and (PageID = WheelhousePage.ID);
+end;
+
 { Refuse to continue when the user picked an online install but nothing can reach PyPI.
   (A full connectivity probe lives in provision.py; this is the fast pre-flight.) }
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
+  if WizardSilent then
+    Exit;
   if (CurPageID = wpSelectComponents) and not IsComponentSelected('api_server') and
     (GetPackList('') <> '') then begin
     MsgBox('Optional capability packs require the Workbench server component.', mbError, MB_OK);

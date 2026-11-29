@@ -160,7 +160,7 @@ jobs:
           $target = "$env:RUNNER_TEMP\OmniForge Smoke"
           $profile = "$env:LOCALAPPDATA\OmniForge"
           $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\OmniForge Smoke"
-          $installArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TYPE=advanced", "/TASKS=startmenu", "/DIR=""$target""", "/GROUP=""OmniForge Smoke""", "/LOG=""$env:RUNNER_TEMP\omniforge-setup.log""")
+          $installArgs = @("/SP-", "/CURRENTUSER", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TYPE=advanced", "/TASKS=startmenu", "/DIR=""$target""", "/GROUP=""OmniForge Smoke""", "/LOG=""$env:RUNNER_TEMP\omniforge-setup.log""")
           function Invoke-CheckedProcess($file, $parameters) {
             Write-Output "Running $file"
             $process = Start-Process -FilePath $file -ArgumentList $parameters -Wait -PassThru
@@ -212,8 +212,7 @@ jobs:
             Write-Output "::error title=Native installer verification::$reason"
             $setupLog = "$env:RUNNER_TEMP\omniforge-setup.log"
             if (Test-Path -LiteralPath $setupLog) {
-              $details = (Select-String -LiteralPath $setupLog -Pattern 'provision|error|exception|exit code' |
-                Select-Object -Last 6 | ForEach-Object { $_.Line.Trim() }) -join ' | '
+              $details = (Get-Content -LiteralPath $setupLog -Tail 18 | ForEach-Object { $_.Trim() }) -join ' | '
               if ($details) { Write-Output "::error title=Installer diagnostics::$details" }
             }
             exit 1
