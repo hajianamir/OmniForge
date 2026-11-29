@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from examples.background_jobs import BackgroundJobQueue
 from omniforge.core.exceptions import MLOpsError
 from omniforge.mlops import tracking
-from omniforge.mlops.job_queue import BackgroundJobQueue
 
 
 def test_sdk_job_capacity_never_evicts_unfinished_work() -> None:

@@ -8,6 +8,7 @@ import pandas as pd
 from fastapi import HTTPException
 
 from omniforge.api.studios.schemas import RootCauseReq
+from omniforge.core.exceptions import DataValidationError
 from omniforge.features.inference import WorkbenchInputPreprocessor
 from omniforge.mlops.root_cause import DriftRootCauseAnalyzer
 from omniforge.mlops.supervisory_monitor import SupervisoryPredictionMonitor
@@ -43,7 +44,7 @@ def analyze_study_cohorts(state: dict[str, Any], req: RootCauseReq) -> dict[str,
     if req.reference_dataset in {"reference_dataset", "active_dataset"}:
         try:
             train, _, lock = get_active_split_frames(state, active)
-        except ValueError as exc:
+        except DataValidationError as exc:
             raise HTTPException(status_code=400, detail="The active Split Lock cannot be verified.") from exc
         reference = train.loc[:, analysis.columns]
         reference_label = "active_training_partition" if lock else "active_study"

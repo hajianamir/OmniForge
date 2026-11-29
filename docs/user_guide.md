@@ -343,7 +343,7 @@ The deep benchmark uses the active Split Lock or creates a separate holdout befo
 
 **Background AutoML jobs:** Set `async_job: true` on `POST /api/workbench/s06/automl`, then poll `GET /api/workbench/jobs/{job_id}` or list `GET /api/workbench/jobs`. Cancel via `POST /api/workbench/jobs/{job_id}/cancel`. Queued jobs cancel immediately; running AutoML jobs return 202 (`cancelling`) and stop at the next checkpoint before the model is published. A training step already in progress cannot be forcibly interrupted. Once publication begins, or for running jobs that do not opt into cooperative cancellation, the endpoint returns 409. A full queue returns 429 with `Retry-After`.
 
-Job status and JSON results are stored in SQLite (default `paths.workspace_dir/workbench_jobs.db`). Configure `OMNIFORGE_JOBS__MAX_WORKERS` (per process), `OMNIFORGE_JOBS__MAX_QUEUE_DEPTH` (shared waiting-job limit), `OMNIFORGE_JOBS__MAX_HISTORY` (terminal records), `OMNIFORGE_JOBS__WORKER_TIMEOUT_SECONDS`, and optionally `OMNIFORGE_JOBS__DB_PATH`. API workers must use the same settings and a shared filesystem with reliable SQLite locking. A vanished worker's queued/running jobs are marked failed after the lease expires; Python callables are **not** persisted or automatically resumed. Workspace datasets and active models remain process-local, so multi-worker workspace operations still require sticky routing or a separate shared workspace implementation. The separate `omniforge.mlops.job_queue.BackgroundJobQueue` helper remains in-memory.
+Job status and JSON results are stored in SQLite (default `paths.workspace_dir/workbench_jobs.db`). Configure `OMNIFORGE_JOBS__MAX_WORKERS` (per process), `OMNIFORGE_JOBS__MAX_QUEUE_DEPTH` (shared waiting-job limit), `OMNIFORGE_JOBS__MAX_HISTORY` (terminal records), `OMNIFORGE_JOBS__WORKER_TIMEOUT_SECONDS`, and optionally `OMNIFORGE_JOBS__DB_PATH`. API workers must use the same settings and a shared filesystem with reliable SQLite locking. A vanished worker's queued/running jobs are marked failed after the lease expires; Python callables are **not** persisted or automatically resumed. Workspace datasets and active models remain process-local, so multi-worker workspace operations still require sticky routing or a separate shared workspace implementation. The process-local queue and tracking/card examples now live in the source checkout at [`examples/background_jobs.py`](../examples/background_jobs.py). They are not part of the installed SDK or Workbench job/promotion paths.
 
 On graceful API shutdown the worker drains accepted work and then releases its SQLite lease. Set the deployment stop timeout to accommodate the remaining jobs. SDK queue owners can call `shutdown(wait=True, cancel_pending=True)` to cancel waiting tasks and join running threads. The SDK queue defaults to 128 waiting tasks and 128 terminal records. The in-memory API rate limiter also bounds tracked client keys at 10,000 per process. When all slots hold active windows, it returns HTTP 429 to new clients until a slot expires.
 
@@ -1284,7 +1284,20 @@ random-walk band (normal quantile × SD of first differences × √h) is not con
 
 PSM uses the one-nearest-neighbor Abadie–Imbens population variance expression with a
 conditional **SATE variance floor**: the reported error is `sqrt(max(V_PATE, V_SATE, 0))`.
-It is not the unmodified population variance formula. AIPW instead reports
+It is not the unmodified population variance formula, and it does not apply the
+Abadie–Imbens (2016) estimated-propensity correction. This SE was conservative in the
+audited simulation (98.5% coverage for a nominal 95% interval); coverage is not guaranteed.
+AIPW, IPW, PSM and the X-learner expose `propensity_clip_bounds` and `propensity_clipped_share`
+for the predictions used by the estimate (out of fold when AIPW cross-fits). Clipping
+caps scores; it does not remove rows. IPW retains the old misleadingly named
+`propensity_trimmed_share` as a compatibility alias.
+
+Refutations are heuristic sensitivity checks, not hypothesis tests. Their tolerances use
+the larger of a relative fraction of the fitted effect and a multiple of its standard error.
+When no positive SE is available, the scale is the observed outcome SD divided by the square
+root of sample size. The returned `tolerance` and `tolerance_scale_basis` expose the decision rule.
+
+AIPW reports
 `sd(psi, ddof=1) / sqrt(n)` over the fitted influence scores; cross-fitting is used when both
 arms support it, otherwise nuisance predictions are in-sample. These normal-approximation
 intervals have different inferential assumptions and are not interchangeable.
@@ -1320,3 +1333,21 @@ Native recursive ML forecast bands are heuristic: their one-step residual width 
 first-difference fallback) is scaled by `min(sqrt(step), 3)` around a full-data refit.
 They are not split-conformal intervals. The separate rolling interval evaluation reports
 observed coverage, not a guarantee for a new forecasting window.
+
+### Numerical audit follow-ups
+
+The Mann–Whitney result reports a two-sided Moses normal-rank interval for an additive
+location shift, even when a one-sided p-value is requested. The cutoffs are normal approximations
+without tie adjustment; the selected order statistics and Hodges–Lehmann estimate use all
+finite observations. `details.ci_method` identifies the method. For a distribution change that
+isn't a common location shift, do not interpret this as a general difference in medians.
+
+The SDK `LogisticBaseline` fits L1 (lasso) logistic regression using standardized predictors.
+New model and leaderboard outputs use `Baseline_L1LogisticRegression`.
+
+`DriftDetector.detect_concept_drift_adwin` uses the window variance in the leading term and
+the observed range in the smaller linear term. Each side of a cut must have at least
+`min_window_length` finite observations. The returned alarm indices refer to the finite-only
+stream. The detector is scale-equivariant up to floating-point precision, but does not
+promise a false-alarm rate for unbounded streams or reproduce River's bucketized alarms.
+It is an SDK method, not the live API or CLI drift path.

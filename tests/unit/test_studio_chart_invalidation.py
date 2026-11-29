@@ -288,14 +288,14 @@ def test_split_with_unknown_or_missing_row_ids_is_not_silently_reinterpreted() -
     lock = state["uap_split_lock"]
     lock.update(row_id_col="row_id", train_row_ids=df["row_id"].iloc[:32].tolist(), test_row_ids=df["row_id"].iloc[32:].tolist())
     lock["test_row_ids"][0] = "not-in-dataset"
-    with pytest.raises(ValueError, match="Active Split Lock is invalid"):
+    with pytest.raises(DataValidationError, match="Active Split Lock is invalid"):
         get_active_split_frames(state)
     update_active_dataset(state, df, "Cleaning", "Changed dataset", row_index_preserved=True)
     assert state["uap_split_lock"] is None
 
     # A partially populated row-ID lock must not fall back to positional indices.
     state["uap_split_lock"] = {"active": True, "row_id_col": "row_id", "train_indices": list(range(32)), "test_indices": list(range(32, 40))}
-    with pytest.raises(ValueError, match="Active Split Lock is invalid"):
+    with pytest.raises(DataValidationError, match="Active Split Lock is invalid"):
         get_active_split_frames(state)
     update_active_dataset(state, df, "Cleaning", "Changed dataset", row_index_preserved=True)
     assert state["uap_split_lock"] is None
@@ -314,7 +314,7 @@ def test_invalid_split_membership_is_rejected_instead_of_silently_filtered(probl
         lock["train_indices"][1] = lock["train_indices"][0]
     else:
         lock["test_indices"][0] = 999
-    with pytest.raises(ValueError, match="Active Split Lock is invalid"):
+    with pytest.raises(DataValidationError, match="Active Split Lock is invalid"):
         get_active_split_frames(state)
 
 

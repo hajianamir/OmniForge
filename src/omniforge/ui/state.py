@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from omniforge.core.exceptions import DataValidationError
 from omniforge.core.logging import get_logger
 from omniforge.core.types import TaskType
 from omniforge.data.format_audit import DataFormatAuditor
@@ -1314,25 +1315,41 @@ def get_active_split_frames(state: dict[str, Any], df: pd.DataFrame | None = Non
     if has_row_ids:
         row_id_sets = _locked_row_id_sets(lock)
         if not isinstance(row_id_col, str) or row_id_col not in active_df.columns or row_id_sets is None:
-            raise ValueError("Active Split Lock is invalid or corrupted (ambiguous train/test row_ids).")
+            raise DataValidationError(
+                "Active Split Lock is invalid or corrupted (ambiguous train/test row_ids).",
+                suggestions=["Clear and rebuild the Split Lock from the active dataset."],
+            )
         try:
             ids = active_df[row_id_col]
             if not ids.is_unique or ids.isna().any():
-                raise ValueError("Active Split Lock is invalid or corrupted (ambiguous train/test row_ids).")
+                raise DataValidationError(
+                    "Active Split Lock is invalid or corrupted (ambiguous train/test row_ids).",
+                    suggestions=["Clear and rebuild the Split Lock from the active dataset."],
+                )
             tr_set, te_set = row_id_sets
             tr_mask = ids.isin(tr_set)
             te_mask = ids.isin(te_set)
         except TypeError as exc:
-            raise ValueError("Active Split Lock is invalid or corrupted (ambiguous train/test row_ids).") from exc
+            raise DataValidationError(
+                "Active Split Lock is invalid or corrupted (ambiguous train/test row_ids).",
+                suggestions=["Clear and rebuild the Split Lock from the active dataset."],
+                cause=exc,
+            ) from exc
         if (int(tr_mask.sum()) != len(tr_set) or int(te_mask.sum()) != len(te_set)
                 or len(tr_set) < 5 or len(te_set) < 2):
-            raise ValueError("Active Split Lock is invalid or corrupted (missing or insufficient train/test row_ids).")
+            raise DataValidationError(
+                "Active Split Lock is invalid or corrupted (missing or insufficient train/test row_ids).",
+                suggestions=["Clear and rebuild the Split Lock from the active dataset."],
+            )
         return active_df.loc[tr_mask].copy(), active_df.loc[te_mask].copy(), lock
     # The splitter stores zero-based positions, regardless of DataFrame labels.
     tr_idx = _locked_positions(lock.get("train_indices"), len(active_df))
     te_idx = _locked_positions(lock.get("test_indices"), len(active_df))
     if tr_idx is None or te_idx is None or len(tr_idx) < 5 or len(te_idx) < 2 or set(tr_idx) & set(te_idx):
-        raise ValueError("Active Split Lock is invalid or corrupted (invalid or overlapping train/test indices).")
+        raise DataValidationError(
+            "Active Split Lock is invalid or corrupted (invalid or overlapping train/test indices).",
+            suggestions=["Clear and rebuild the Split Lock from the active dataset."],
+        )
     return active_df.iloc[tr_idx].copy(), active_df.iloc[te_idx].copy(), lock
 
 

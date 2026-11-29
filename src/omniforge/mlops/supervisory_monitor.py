@@ -11,7 +11,7 @@ import pandas as pd
 from sklearn.base import get_tags
 from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error, r2_score, root_mean_squared_error
 
-from omniforge.core.exceptions import EvaluationError
+from omniforge.core.exceptions import EvaluationError, FeatureEngineeringError
 from omniforge.core.logging import get_logger
 from omniforge.core.types import TaskType
 from omniforge.core.utils import to_json_safe
@@ -288,14 +288,23 @@ class SupervisoryPredictionMonitor:
         feature_cols = entry["feature_cols"] or fallback_features or []
         if isinstance(preprocessor, WorkbenchInputPreprocessor):
             if strict and not set(preprocessor.input_columns).issubset(incoming_df.columns):
-                raise ValueError("One or more fitted model inputs are absent.")
+                raise EvaluationError(
+                    "One or more fitted model inputs are absent.",
+                    suggestions=["Supply the raw inputs expected by the fitted model."],
+                )
             transformed = preprocessor.transform(incoming_df)
             if strict and feature_cols and list(transformed.columns) != feature_cols:
-                raise ValueError("Fitted preprocessing output does not match the model feature schema.")
+                raise EvaluationError(
+                    "Fitted preprocessing output does not match the model feature schema.",
+                    suggestions=["Supply the raw inputs expected by the fitted model."],
+                )
             return transformed
         if strict:
             if not feature_cols or not set(feature_cols).issubset(incoming_df.columns):
-                raise ValueError("The raw model input schema could not be verified.")
+                raise EvaluationError(
+                    "The raw model input schema could not be verified.",
+                    suggestions=["Supply the raw inputs expected by the fitted model."],
+                )
             return incoming_df.loc[:, feature_cols]
         return cls._align_features(incoming_df, feature_cols, ref_df=ref_df)
 
@@ -1205,7 +1214,7 @@ class SupervisoryPredictionMonitor:
                 try:
                     preds_scalar = self._predict_scalar_response(estimator, X_primary, response_class)
                     base_scalar = self._predict_scalar_response(baseline_estimator, X_base, response_class)
-                except (EvaluationError, TypeError, ValueError):
+                except (EvaluationError, FeatureEngineeringError, TypeError, ValueError):
                     pass
                 else:
                     if np.isfinite(preds_scalar).all() and np.isfinite(base_scalar).all():

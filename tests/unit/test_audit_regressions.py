@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from omniforge.core.contracts import AnalysisSpec, LeakageGuard, ResultBundle
+from omniforge.core.exceptions import DataValidationError, MLOpsError
 from omniforge.data.cleaning import CleaningConfig, DataCleaner
 from omniforge.data.quality import DataQualityProfiler
 from omniforge.data.splitting import CombinatorialPurgedKFold, LeakageSafeSplitter
@@ -359,7 +360,7 @@ def test_split_lock_row_id_and_fail_closed() -> None:
     assert te is not None and len(te) == 3
 
     bad_state = {"uap_split_lock": {"active": True, "train_indices": [0, 1], "test_indices": [2]}}
-    with pytest.raises(ValueError, match="Active Split Lock is invalid"):
+    with pytest.raises(DataValidationError, match="Active Split Lock is invalid"):
         get_active_split_frames(bad_state, df)
 
 
@@ -847,7 +848,7 @@ def test_p2_fuzzy_dedup_lsh_blocking() -> None:
 
 def test_p2_mlflow_remote_and_background_job_queue() -> None:
     """Verify remote MLflow/S3 configuration and asynchronous BackgroundJobQueue execution."""
-    from omniforge.mlops.job_queue import BackgroundJobQueue, configure_remote_mlflow_tracking
+    from examples.background_jobs import BackgroundJobQueue, configure_remote_mlflow_tracking
 
     cfg = configure_remote_mlflow_tracking("http://mlflow.internal:5000", artifact_location="s3://omniforge-artifacts/prod")
     assert cfg["configured"] is True
@@ -876,11 +877,11 @@ def test_p3_promotion_gate_and_changelog() -> None:
 
     import pytest
 
-    from omniforge.mlops.job_queue import validate_production_promotion_gate
+    from examples.background_jobs import validate_production_promotion_gate
 
-    with pytest.raises(ValueError, match="Model Card"):
+    with pytest.raises(MLOpsError, match="Model Card"):
         validate_production_promotion_gate(None, {"dataset": "ok"})
-    with pytest.raises(ValueError, match="Data Card"):
+    with pytest.raises(MLOpsError, match="Data Card"):
         validate_production_promotion_gate({"model": "ok"}, None)
     gate = validate_production_promotion_gate({"model": "ok"}, {"dataset": "ok"})
     assert gate["approved"] is True

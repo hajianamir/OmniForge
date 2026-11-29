@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Uploa
 
 from omniforge.api.auth import require_permission
 from omniforge.api.studios.schemas import GraphReq, NLPReq, RecommendReq, SurvivalReq, TwinControlReq
+from omniforge.core.exceptions import DataValidationError
 from omniforge.simulation import ClosedLoopMPCController, build_default_twin
 
 router: APIRouter = APIRouter(tags=["workbench-s09"])
@@ -361,9 +362,15 @@ def _pick_edge_columns(df: pd.DataFrame) -> tuple[str, str, str]:
         if g.number_of_nodes() >= 2:
             max_edges = g.number_of_nodes() * (g.number_of_nodes() - 1) // 2
             if g.number_of_edges() >= max_edges:
-                raise ValueError("complete_graph_no_nonedges")
+                raise DataValidationError(
+                    "complete_graph_no_nonedges",
+                    suggestions=["Choose two suitable columns or use the correlation graph."],
+                )
         return col_a, col_b, "low_cardinality_columns"
-    raise ValueError("no_low_cardinality_pair")
+    raise DataValidationError(
+        "no_low_cardinality_pair",
+        suggestions=["Choose two suitable columns or use the correlation graph."],
+    )
 
 
 def _correlation_graph(df: pd.DataFrame, min_edges: int = 6) -> tuple[nx.Graph, list[dict[str, Any]], str, str]:
@@ -430,7 +437,7 @@ def _build_graph(df: pd.DataFrame, source_col: str | None, target_col: str | Non
         g, meta = _build_graph(df, col_a, col_b)
         meta = {**meta, "strategy": strategy}
         return g, meta
-    except ValueError:
+    except (DataValidationError, ValueError):
         g, pairs, label, strategy = _correlation_graph(df)
         return g, {"strategy": strategy, "source_col": None, "target_col": None, "edges": pairs, "note": label}
 

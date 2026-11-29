@@ -39,7 +39,13 @@ def test_chart_applies_non_champion_encoding_and_requires_its_outcome() -> None:
     errors: list[str] = []
     assert _resolve_model_eval(state, data.drop(columns="outcome"), unavailable=errors) is None
     assert "outcome is absent" in errors[0]
-    assert _resolve_model_eval(state, data.drop(columns="category")) is None
+    errors.clear()
+    assert _resolve_model_eval(state, data.drop(columns="category"), unavailable=errors) is None
+    assert "schema could not be applied" in errors[0]
+    errors.clear()
+    state["uap_split_lock"] = {"active": True, "train_indices": [0], "test_indices": [0]}
+    assert _resolve_model_eval(state, data, unavailable=errors) is None
+    assert "split cannot be verified" in errors[0]
 
 
 def _regression_state() -> tuple[dict, pd.DataFrame]:

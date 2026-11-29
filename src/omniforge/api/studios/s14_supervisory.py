@@ -22,6 +22,7 @@ from omniforge.api.studios.schemas import (
     SupervisorySQLReq,
     wb_cache_and_respond,
 )
+from omniforge.core.exceptions import FeatureEngineeringError
 from omniforge.core.types import TaskType
 from omniforge.core.utils import sanitize_spreadsheet_frame, to_json_object
 from omniforge.features.inference import WorkbenchInputPreprocessor
@@ -141,7 +142,7 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
         input_preprocessor = WorkbenchInputPreprocessor(mode="numeric").fit(raw_train)
         X_tr = input_preprocessor.transform(raw_train)
         X_te = input_preprocessor.transform(test_df.loc[:, predictors])
-    except ValueError as exc:
+    except (FeatureEngineeringError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="The selected predictor columns could not be prepared.") from exc
 
     from sklearn.ensemble import (

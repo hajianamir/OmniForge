@@ -317,7 +317,7 @@ export const HANDBOOK_CHAPTERS_PART1: StudioChapter[] = [
         name: 'Ranked Parametric vs. Non-Parametric Baselines & Lift over Naive Floor',
         paradigm: 'Scientific Benchmarking',
         whatItDoes:
-          'Trains a zero-skill Naive Floor (Mean/Median for regression; Most-Frequent/Stratified for classification), exact parametric models (Ridge/Logistic), interpretable rule baselines (Decision Stump), and fast distribution-free Non-Parametric baselines (B-Spline GAM, Nadaraya-Watson, Weighted k-NN) on a strict holdout split, then ranks them explicitly with acceptance rationale.',
+          'Trains a zero-skill Naive Floor (Mean/Median for regression; Most-Frequent/Stratified for classification), parametric models (Ridge/L1 Logistic), interpretable rule baselines (Decision Stump), and fast distribution-free Non-Parametric baselines (B-Spline GAM, Nadaraya-Watson, Weighted k-NN) on a strict holdout split, then ranks them explicitly with acceptance rationale.',
         formula: {
           equation: 'Lift_vs_Naive = Score_model − Score_naive    |    Ridge: β̂ = (XᵀX + λI)⁻¹ Xᵀy    |    Logistic: P(y=1|x) = 1 / (1 + e^{−(β₀ + βᵀx)})',
           symbols: 'Positive Lift proves genuine predictive signal above trivial constant guessing; λ > 0 stabilizes collinear features.',

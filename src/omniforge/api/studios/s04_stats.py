@@ -9,6 +9,7 @@ import pandas as pd
 from fastapi import APIRouter, Header, HTTPException
 
 from omniforge.api.studios.schemas import HypothesisReq, wb_cache_and_respond
+from omniforge.core.exceptions import DataValidationError
 from omniforge.core.performance import smart_sample_df
 from omniforge.eda import AutomatedEDA, StatisticalAnalyzer
 from omniforge.eda.shapiro_scope import SHAPIRO_CAP, shapiro_sample_disclosure
@@ -419,7 +420,7 @@ def _evaluate_stat_test(
         raise HTTPException(status_code=400, detail="Select two distinct columns included in the current study.")
     try:
         result = _run_single_stat_test(df, test, col_a, col_b, alpha)
-    except ValueError as exc:
+    except (DataValidationError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="The selected data do not meet this test's requirements.") from exc
     p_value = result.get("p_value")
     if p_value is None or not np.isfinite(float(p_value)):

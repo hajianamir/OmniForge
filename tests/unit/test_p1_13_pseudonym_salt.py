@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 import omniforge.core.security as sec
-from omniforge.core.exceptions import SecurityError
+from omniforge.core.exceptions import DataValidationError, SecurityError
 from omniforge.core.security import PIIRedactor, resolve_pseudonym_salt
 
 SALT_A = "salt-tenant-a-" + "x" * 40
@@ -136,7 +136,7 @@ def test_mask_and_drop_strategies_still_work(clean_env) -> None:
 
 
 def test_unknown_strategy_rejected(clean_env) -> None:
-    with pytest.raises(ValueError, match="Unknown anonymization strategy"):
+    with pytest.raises(DataValidationError, match="Unknown anonymization strategy"):
         PIIRedactor().anonymize_dataframe(_pii_df(), columns=["email"], strategy="encrypt", salt="s" * 20)
 
 

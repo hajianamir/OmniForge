@@ -472,7 +472,7 @@ class ModelEquationExtractor:
 
         # 2. Linear / Logistic Baselines (RidgeLinearBaseline, LassoLinearBaseline, LogisticBaseline, _ParametricRefWrapper)
         if cls_name in {"RidgeLinearBaseline", "LassoLinearBaseline", "LogisticBaseline", "_ParametricRefWrapper"}:
-            return cls._extract_linear_model(
+            report = cls._extract_linear_model(
                 estimator=getattr(model, "_model", None),
                 class_labels=getattr(model, "classes_", None),
                 scaler=getattr(model, "_scaler", None),
@@ -485,6 +485,10 @@ class ModelEquationExtractor:
                 is_clf=is_clf,
                 max_terms=max_terms,
             )
+
+            if report is not None and cls_name == "LogisticBaseline":
+                report.explanation_notes.append("Training used L1 (lasso) regularization; the prediction link is unchanged.")
+            return report
 
         # 2b. Non-Parametric Analytical Models (Spline GAM, Nadaraya-Watson, RBF Kernel Ridge, Weighted k-NN, Isotonic)
         if cls_name in {

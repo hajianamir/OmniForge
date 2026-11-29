@@ -22,7 +22,7 @@ from typing import Any, TypedDict
 import pandas as pd
 
 from omniforge.core.constants import RBAC_ROLE_PERMISSIONS
-from omniforge.core.exceptions import AuthorizationError, ComplianceError, SecurityError
+from omniforge.core.exceptions import AuthorizationError, ComplianceError, DataValidationError, SecurityError
 from omniforge.core.logging import get_logger, get_trace_id
 from omniforge.core.types import AuditEvent, Principal
 
@@ -1017,10 +1017,16 @@ class JWTManager:
             else:
                 parts = token.split(".")
                 if len(parts) != 3:
-                    raise ValueError("Malformed JWT token.")
+                    raise SecurityError(
+                        "Malformed JWT token.",
+                        suggestions=["Obtain a valid authentication token."],
+                    )
                 header = json.loads(self._b64url_decode(parts[0]).decode("utf-8"))
                 if not isinstance(header, dict) or header.get("alg") != self._algorithm:
-                    raise ValueError("JWT header algorithm mismatch.")
+                    raise SecurityError(
+                        "JWT header algorithm mismatch.",
+                        suggestions=["Obtain a valid authentication token."],
+                    )
                 digest_fn = _STDLIB_JWT_HASHES[self._algorithm]
                 signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
                 expected_sig = self._b64url(
@@ -1029,22 +1035,40 @@ class JWTManager:
                     ).digest()
                 )
                 if not hmac.compare_digest(parts[2], expected_sig):
-                    raise ValueError("Invalid JWT signature.")
+                    raise SecurityError(
+                        "Invalid JWT signature.",
+                        suggestions=["Obtain a valid authentication token."],
+                    )
                 payload = json.loads(self._b64url_decode(parts[1]).decode("utf-8"))
                 if not isinstance(payload, dict):
-                    raise ValueError("Malformed JWT payload.")
+                    raise SecurityError(
+                        "Malformed JWT payload.",
+                        suggestions=["Obtain a valid authentication token."],
+                    )
                 exp_val = payload.get("exp")
                 if exp_val is None or isinstance(exp_val, bool) or not isinstance(exp_val, (int, float)):
-                    raise ValueError("JWT token is missing a valid 'exp' claim.")
+                    raise SecurityError(
+                        "JWT token is missing a valid 'exp' claim.",
+                        suggestions=["Obtain a valid authentication token."],
+                    )
                 if datetime.now(UTC).timestamp() >= float(exp_val):
-                    raise ValueError("JWT token has expired.")
+                    raise SecurityError(
+                        "JWT token has expired.",
+                        suggestions=["Obtain a valid authentication token."],
+                    )
 
             exp_claim = payload.get("exp")
             if exp_claim is None or isinstance(exp_claim, bool) or not isinstance(exp_claim, (int, float)):
-                raise ValueError("JWT token is missing a valid 'exp' claim.")
+                raise SecurityError(
+                    "JWT token is missing a valid 'exp' claim.",
+                    suggestions=["Obtain a valid authentication token."],
+                )
             sub_claim = payload.get("sub")
             if not isinstance(sub_claim, str) or not sub_claim.strip():
-                raise ValueError("JWT token is missing a non-empty 'sub' claim.")
+                raise SecurityError(
+                    "JWT token is missing a non-empty 'sub' claim.",
+                    suggestions=["Obtain a valid authentication token."],
+                )
 
             return Principal(
                 subject=sub_claim,
@@ -1337,7 +1361,10 @@ class PIIRedactor:
                     else v
                 )
             else:
-                raise ValueError(f"Unknown anonymization strategy: {strategy!r} (expected 'hash', 'mask', or 'drop')")
+                raise DataValidationError(
+                    "Unknown anonymization strategy (expected hash, mask, or drop).",
+                    suggestions=["Use hash, mask or drop."],
+                )
         return result
 
 

@@ -24,6 +24,58 @@ def cramers_v_pearson(counts: np.ndarray) -> float:
     return float(stats.contingency.association(counts, method="cramer", correction=False))
 
 
+
+def _pairwise_difference_quantiles(a: np.ndarray, b: np.ndarray, ranks: list[int]) -> list[float]:
+    """Select exact zero-based ranks of the float64 differences a[i] - b[j]."""
+    if len(a) * len(b) <= 200_000:
+        differences = np.partition((a[:, None] - b[None, :]).ravel(), ranks)
+        return [float(differences[k]) for k in ranks]
+
+    # Each row increases monotonically. Use the shorter array for rows, reversing
+    # ranks and signs when exchanging sample order. Invert the count against the
+    # ordered IEEE-754 key space (at most 64 iterations; no tolerance-based ranks).
+    if len(a) > len(b):
+        size = len(a) * len(b)
+        return [-v for v in _pairwise_difference_quantiles(b, a, [size - 1 - k for k in ranks])]
+    b = np.sort(b)[::-1]
+    sign = 1 << 63
+    mask = (1 << 64) - 1
+
+    def key(x: float) -> int:
+        bits = int(np.float64(x).view(np.uint64))
+        return bits ^ (mask if bits & sign else sign)
+
+    def at_key(k: int) -> float:
+        return float(np.uint64(k ^ (sign if k & sign else mask)).view(np.float64))
+
+    def count_le(value: float) -> int:
+        # Compare the actual rounded subtraction to handle ties and cancellation.
+        low = np.zeros(len(a), dtype=np.intp)
+        high = np.full(len(a), len(b), dtype=np.intp)
+        while np.any(low < high):
+            mid = (low + high) // 2
+            right = (low < high) & (a - b[np.minimum(mid, len(b) - 1)] <= value)
+            low = np.where(right, mid + 1, low)
+            high = np.where(right, high, mid)
+        return int(low.sum())
+
+    selected: dict[int, float] = {}
+    with np.errstate(over="ignore"):
+        lower = key(float(a.min() - b[0]))
+        upper = key(float(a.max() - b[-1]))
+        for rank in sorted(set(ranks)):
+            lo, hi = lower, upper
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if count_le(at_key(mid)) > rank:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            selected[rank] = at_key(lo)
+            lower = lo
+    return [selected[k] for k in ranks]
+
+
 class HypothesisTestResult(BaseModel):
     """Standardized output of a statistical hypothesis test with effect size, CI, and multiple-testing support."""
 
@@ -334,9 +386,20 @@ class StatisticalAnalyzer:
         alternative: Literal["two-sided", "less", "greater"] = "two-sided",
         alpha: float = 0.05,
     ) -> HypothesisTestResult:
-        """Compare two samples via Welch/Student t-test (with Cohen's d & CI) or Mann-Whitney U."""
+        """Compare two samples via Welch/Student t-test or Mann–Whitney U.
+
+        The Mann–Whitney branch reports a two-sided Moses interval for an
+        additive location shift even when the p-value is one-sided. Its rank
+        cutoffs use a normal approximation without tie correction.
+        """
         a = np.asarray(pd.to_numeric(pd.Series(group_a), errors="coerce").dropna(), dtype=float)
         b = np.asarray(pd.to_numeric(pd.Series(group_b), errors="coerce").dropna(), dtype=float)
+        if not 0.0 < alpha < 1.0:
+            raise DataValidationError(
+                "alpha must be in (0, 1).",
+                suggestions=["Choose a significance level such as 0.05."],
+            )
+        a, b = a[np.isfinite(a)], b[np.isfinite(b)]
         if len(a) < 2 or len(b) < 2:
             return HypothesisTestResult(
                 test_name="two_sample_test",
@@ -397,37 +460,17 @@ class StatisticalAnalyzer:
             effect_val = float(np.clip((2.0 * float(stat)) / max(n_a * n_b, 1) - 1.0, -1.0, 1.0))
             es_name = "rank_biserial_r"
 
-            # Distribution-free Hodges-Lehmann location shift & Moses CI on pairwise differences (a_i - b_j)
-            max_exact_pairs = 200_000
-            n_sa, n_sb = n_a, n_b
-            if n_a * n_b <= max_exact_pairs:
-                pw_diffs = np.sort((a[:, None] - b[None, :]).ravel())
-                hl_shift = float(np.median(pw_diffs))
-                n_pairs = len(pw_diffs)
-                z_crit = float(stats.norm.ppf(1.0 - alpha / 2.0))
-                se_u = float(np.sqrt(n_a * n_b * (n_a + n_b + 1.0) / 12.0))
-                # Moses (1965) / Conover (1999) rank indices for Hodges-Lehmann CI
-                k_lo = int(np.floor(0.5 * n_pairs - z_crit * se_u))
-                k_lo = max(0, min(k_lo, n_pairs - 1))
-                k_hi = max(k_lo, min(n_pairs - 1 - k_lo, n_pairs - 1))
-                ci_low = float(pw_diffs[k_lo])
-                ci_high = float(pw_diffs[k_hi])
-            else:
-                rng_hl = np.random.default_rng(42)
-                n_sub = 400
-                sub_a = rng_hl.choice(a, size=min(n_a, n_sub), replace=False)
-                sub_b = rng_hl.choice(b, size=min(n_b, n_sub), replace=False)
-                pw_diffs = np.sort((sub_a[:, None] - sub_b[None, :]).ravel())
-                hl_shift = float(np.median(pw_diffs))
-                z_crit = float(stats.norm.ppf(1.0 - alpha / 2.0))
-                # Scale empirical Hodges-Lehmann CI width using full-sample Mann-Whitney variance
-                n_sa, n_sb = len(sub_a), len(sub_b)
-                se_u_sub = float(np.sqrt(n_sa * n_sb * (n_sa + n_sb + 1.0) / 12.0))
-                frac_half = z_crit * se_u_sub / max(n_sa * n_sb, 1) * np.sqrt((n_sa + n_sb) / max(n_a + n_b, 1))
-                q_lo = max(0.0, 0.5 - frac_half)
-                q_hi = min(1.0, 0.5 + frac_half)
-                ci_low = float(np.quantile(pw_diffs, q_lo))
-                ci_high = float(np.quantile(pw_diffs, q_hi))
+            # Moses/Conover normal approximation for the rank cutoffs, using
+            # the full-data differences rather than rescaling a subsample CI.
+            n_pairs = n_a * n_b
+            z_crit = float(stats.norm.isf(alpha / 2.0))
+            se_u = float(np.sqrt(n_pairs * (n_a + n_b + 1.0) / 12.0))
+            k_lo = int(np.floor(max(0.0, 0.5 * n_pairs - z_crit * se_u)))
+            k_hi = n_pairs - 1 - k_lo
+            ci_low, mid_lo, mid_hi, ci_high = _pairwise_difference_quantiles(
+                a, b, [k_lo, (n_pairs - 1) // 2, n_pairs // 2, k_hi],
+            )
+            hl_shift = 0.5 * mid_lo + 0.5 * mid_hi
 
             extra_details = {
                 "mean_a": mean_a,
@@ -435,8 +478,9 @@ class StatisticalAnalyzer:
                 "median_a": float(np.median(a)),
                 "median_b": float(np.median(b)),
                 "hodges_lehmann_shift": round(hl_shift, 6),
+                "ci_method": "moses_full_sample_normal_rank",
                 "effect_size_scan": {
-                    "n_scanned_a": n_sa, "n_scanned_b": n_sb, "sampled_from_a": n_a, "sampled_from_b": n_b,
+                    "n_scanned_a": n_a, "n_scanned_b": n_b, "sampled_from_a": n_a, "sampled_from_b": n_b,
                 },
                 "n_a": n_a,
                 "n_b": n_b,
@@ -898,7 +942,10 @@ class StatisticalAnalyzer:
         arr = np.asarray(values, dtype=float)
         arr = arr[np.isfinite(arr)]
         if len(arr) < 3:
-            raise ValueError("Jarque-Bera test requires at least 3 finite observations.")
+            raise DataValidationError(
+                "Jarque-Bera test requires at least 3 finite observations.",
+                suggestions=["Check the input sample, table shape and test settings."],
+            )
         if float(np.std(arr)) <= 1e-12:
             return HypothesisTestResult(
                 test_name="jarque_bera",
@@ -953,7 +1000,10 @@ class StatisticalAnalyzer:
         arr = np.asarray(values, dtype=float)
         arr = arr[np.isfinite(arr)]
         if len(arr) < 5:
-            raise ValueError("Anderson-Darling test requires at least 5 finite observations.")
+            raise DataValidationError(
+                "Anderson-Darling test requires at least 5 finite observations.",
+                suggestions=["Check the input sample, table shape and test settings."],
+            )
         if float(np.std(arr)) <= 1e-12:
             return HypothesisTestResult(
                 test_name="anderson_darling",
@@ -985,9 +1035,15 @@ class StatisticalAnalyzer:
         """Exact McNemar test for paired nominal 2x2 contingency table."""
         tbl = np.asarray(table_2x2, dtype=int)
         if tbl.shape != (2, 2):
-            raise ValueError("McNemar test requires a 2x2 contingency table.")
+            raise DataValidationError(
+                "McNemar test requires a 2x2 contingency table.",
+                suggestions=["Check the input sample, table shape and test settings."],
+            )
         if np.any(tbl < 0):
-            raise ValueError("McNemar contingency table counts cannot be negative.")
+            raise DataValidationError(
+                "McNemar contingency table counts cannot be negative.",
+                suggestions=["Check the input sample, table shape and test settings."],
+            )
         b, c = int(tbl[0, 1]), int(tbl[1, 0])
         n_disc = b + c
         if n_disc == 0:
@@ -1016,7 +1072,10 @@ class StatisticalAnalyzer:
         """Fisher's exact test for 2x2 contingency tables (small-sample safe)."""
         tbl = np.asarray(table_2x2, dtype=int)
         if tbl.shape != (2, 2):
-            raise ValueError("Fisher's exact test requires a 2x2 contingency table.")
+            raise DataValidationError(
+                "Fisher's exact test requires a 2x2 contingency table.",
+                suggestions=["Check the input sample, table shape and test settings."],
+            )
         odds_ratio, p_val = stats.fisher_exact(tbl)
         reject = bool(p_val < alpha)
         return HypothesisTestResult(
@@ -1041,7 +1100,10 @@ class StatisticalAnalyzer:
         a = a[np.isfinite(a)]
         b = b[np.isfinite(b)]
         if len(a) < 2 or len(b) < 2:
-            raise ValueError("Cohen's d requires at least 2 finite observations per group.")
+            raise DataValidationError(
+                "Cohen's d requires at least 2 finite observations per group.",
+                suggestions=["Check the input sample, table shape and test settings."],
+            )
         var_a = float(np.var(a, ddof=1))
         var_b = float(np.var(b, ddof=1))
         pooled_sd = float(np.sqrt(((len(a) - 1) * var_a + (len(b) - 1) * var_b) / (len(a) + len(b) - 2)))
@@ -1063,9 +1125,15 @@ class StatisticalAnalyzer:
         """
         d = abs(float(effect_size))
         if d <= 0.0:
-            raise ValueError("effect_size must be non-zero.")
+            raise DataValidationError(
+                "effect_size must be non-zero.",
+                suggestions=["Check the input sample, table shape and test settings."],
+            )
         if not (0.0 < alpha < 1.0) or not (0.0 < power < 1.0):
-            raise ValueError("alpha and power must be in (0, 1).")
+            raise DataValidationError(
+                "alpha and power must be in (0, 1).",
+                suggestions=["Check the input sample, table shape and test settings."],
+            )
         z_alpha = float(stats.norm.ppf(1.0 - alpha / 2.0))
         z_beta = float(stats.norm.ppf(power))
         normal_n = max(2, int(np.ceil(2.0 * ((z_alpha + z_beta) / d) ** 2)))
@@ -1210,7 +1278,10 @@ def friedman_nemenyi_test(score_matrix: np.ndarray | pd.DataFrame, *, alpha: flo
     if mat.ndim != 2 or mat.shape[0] < 3 or mat.shape[1] < 3:
         return {"evaluable": False, "reason": "Requires at least three independent blocks and three models."}
     if not (0.0 < alpha < 1.0):
-        raise ValueError("alpha must be in (0, 1).")
+        raise DataValidationError(
+            "alpha must be in (0, 1).",
+            suggestions=["Check the input sample, table shape and test settings."],
+        )
     if not np.isfinite(mat).all():
         return {"evaluable": False, "reason": "All block scores must be finite."}
     if np.all(mat == mat[:, :1]):

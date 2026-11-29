@@ -9,7 +9,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import StandardScaler
 
-from omniforge.core.exceptions import DependencyMissingError, ModelTrainingError
+from omniforge.core.exceptions import DependencyMissingError, ModelNotFittedError, ModelTrainingError
 from omniforge.core.types import TaskType
 from omniforge.core.utils import is_package_available
 from omniforge.models._torch_state import TorchStateMixin
@@ -504,7 +504,10 @@ class GraphAutoencoderLinkModel:
     def score_pairs(self, pairs: list[tuple[int, int]]) -> np.ndarray:
         """Compute calibrated sigmoid link probabilities sigma(z_u^T z_v) for candidate node index pairs."""
         if self.embeddings_ is None:
-            raise ValueError("GraphAutoencoderLinkModel must call fit_embeddings() first.")
+            raise ModelNotFittedError(
+                "GraphAutoencoderLinkModel must call fit_embeddings() first.",
+                suggestions=["Call fit_embeddings() before predicting links."],
+            )
         Z = self.embeddings_
         scores = np.array([float(np.dot(Z[u], Z[v])) for u, v in pairs], dtype=float)
         return np.asarray(1.0 / (1.0 + np.exp(-np.clip(scores, -30.0, 30.0))), dtype=float)

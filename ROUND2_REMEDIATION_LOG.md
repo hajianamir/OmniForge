@@ -452,3 +452,32 @@ The supplied audit and verification scripts remain unchanged outside the checkou
   43 warnings** in 638.05 s; **30,525 of 36,626 statements (83.34%)**
   covered. The skips were the unstaged installer payload and absent optional
   PyTorch. No independent post-fix verdict is claimed.
+
+## Numerical audit of `main` at `1a2a0be`
+
+Implemented F-M01–F-M08 as scoped in the audit. The new [traceability section](ROUND2_TRACEABILITY_MATRIX.md#numerical-audit-of-main-at-1a2a0be--f-m01-through-f-m08)
+records the changed paths, baseline/candidate replay and residual limitations.
+The most consequential changes are selecting full-sample Moses interval ranks
+and replacing the range-dominated drift cutoff. PSM's uncertainty is disclosed,
+not recalibrated. RR-021 was downgraded to partially mitigated to reflect the
+SDK-only exposure of adaptive-window detection.
+
+- Archived-baseline check: **16 expected failures, 2 passes** with the 18 new
+  regression/behavior checks; **18 passed** on the candidate. The two preserved
+  behaviors were detection on the bounded fixture and native fairness model validation.
+- A separate paired replay over 20 seeded datasets found identical ATE, SE, CI and
+  p-value tuples for PSM, AIPW, IPW and X-learner (80 comparisons, refutations disabled).
+  LogisticBaseline coefficients and probabilities were unchanged in all 20 cases.
+- Ruff, mypy (200 source files), the locked dependency install, reproducible
+  frontend assets, and all six latency/memory budgets passed. The installed wheel
+  exposes all 18 domain defaults and `py.typed`, and does not include the relocated
+  example helpers.
+- Final packaged Workbench: **39 Chromium tests passed**, including live API
+  cases. A separate browser assertion confirmed the new L1 text in the Studio 03 handbook.
+- The full run caught a chart caller still catching only `ValueError`. The migrated
+  typed split/input exceptions now preserve the chart's non-evaluable response, with
+  both failure paths pinned in `test_phase1_evaluation_integrity.py`.
+- Final full CPython 3.12.16 suite: **809 passed, 3 skipped, 53 warnings**
+  in 235.71 s. Skips: live Redis URL absent, installer payload not staged,
+  and optional PyTorch absent. No coverage, Python 3.13, or Docker result is
+  claimed for this candidate.

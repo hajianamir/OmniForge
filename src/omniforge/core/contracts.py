@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from omniforge.core.exceptions import EvaluationError
+
 
 class AnalysisSpec(BaseModel):
     """Shared specification (s00_plan) governing splitter, tests, metrics, and reporting."""
@@ -222,7 +224,10 @@ class ResultBundle(BaseModel):
         arr = np.asarray(values, dtype=float)
         arr = arr[np.isfinite(arr)]
         if len(arr) == 0:
-            raise ValueError("bootstrap_ci requires at least one finite value.")
+            raise EvaluationError(
+                "bootstrap_ci requires at least one finite value.",
+                suggestions=["Provide at least one finite observation."],
+            )
         rng = np.random.default_rng(seed)
         means = np.empty(n_boot, dtype=float)
         n = len(arr)

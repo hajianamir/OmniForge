@@ -602,13 +602,25 @@ class LegacyCombinatorialPurgedKFold:
         embargo_pct: float = 0.0,
     ) -> None:
         if n_splits < 2:
-            raise ValueError("n_splits must be >= 2.")
+            raise DataValidationError(
+                "n_splits must be >= 2.",
+                suggestions=["Choose valid folds, purge and embargo settings for the sample size."],
+            )
         if n_test_splits < 1 or n_test_splits >= n_splits:
-            raise ValueError("n_test_splits must satisfy 1 <= n_test_splits < n_splits.")
+            raise DataValidationError(
+                "n_test_splits must satisfy 1 <= n_test_splits < n_splits.",
+                suggestions=["Choose valid folds, purge and embargo settings for the sample size."],
+            )
         if purge_gap < 0:
-            raise ValueError("purge_gap must be >= 0.")
+            raise DataValidationError(
+                "purge_gap must be >= 0.",
+                suggestions=["Choose valid folds, purge and embargo settings for the sample size."],
+            )
         if not 0.0 <= embargo_pct < 1.0:
-            raise ValueError("embargo_pct must be in [0.0, 1.0).")
+            raise DataValidationError(
+                "embargo_pct must be in [0.0, 1.0).",
+                suggestions=["Choose valid folds, purge and embargo settings for the sample size."],
+            )
         self.n_splits = n_splits
         self.n_test_splits = n_test_splits
         self.purge_gap = purge_gap
@@ -634,7 +646,10 @@ class LegacyCombinatorialPurgedKFold:
     ) -> list[tuple[np.ndarray, np.ndarray]]:
         """Compatibility adapter for the historical symmetric purge and list return type."""
         if len(X) < self.n_splits:
-            raise ValueError(f"Cannot have n_splits={self.n_splits} greater than n_samples={len(X)}.")
+            raise DataValidationError(
+                f"Cannot have n_splits={self.n_splits} greater than n_samples={len(X)}.",
+                suggestions=["Choose valid folds, purge and embargo settings for the sample size."],
+            )
         embargo = int(np.ceil(len(X) * self.embargo_pct))
         return list(iter_cpcv_splits(
             X, n_splits=self.n_splits, n_test_groups=self.n_test_splits, purge_gap=self.purge_gap,

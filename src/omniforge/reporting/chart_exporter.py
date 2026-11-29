@@ -14,6 +14,7 @@ from openpyxl.chart import BarChart, DoughnutChart, LineChart, RadarChart, Refer
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from omniforge.core.exceptions import ReportingError
 from omniforge.reporting.charts import plt
 from omniforge.reporting.exporters import sanitize_spreadsheet_value
 
@@ -759,4 +760,7 @@ def export_live_chart_artifact(
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             f"{stem}.xlsx",
         )
-    raise ValueError(f"Unsupported chart export format {fmt!r}. Choose from: svg, png, xlsx.")
+    raise ReportingError(
+        "Unsupported chart export format. Choose from: svg, png, xlsx.",
+        suggestions=["Use svg, png or xlsx."],
+    )

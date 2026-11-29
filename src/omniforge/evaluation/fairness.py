@@ -8,6 +8,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 from scipy import stats
 
 from omniforge.core.exceptions import EvaluationError
@@ -47,7 +48,9 @@ class FairnessReport(BaseModel):
     @model_validator(mode="after")
     def _validate_assessment_status(self) -> FairnessReport:
         if self.assessment_status is not None and self.passed != (self.assessment_status == "thresholds_met"):
-            raise ValueError("Fairness assessment status must agree with its pass flag.")
+            raise PydanticCustomError(
+                "inconsistent_fairness_assessment", "Fairness assessment status must agree with its pass flag."
+            )
         return self
 
     @field_validator(

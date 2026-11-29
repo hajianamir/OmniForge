@@ -30,6 +30,7 @@ from sklearn.metrics import (
     root_mean_squared_error,
 )
 
+from omniforge.core.exceptions import DataValidationError, EvaluationError, FeatureEngineeringError
 from omniforge.core.task_inference import infer_supervised_task as _infer_task_type
 from omniforge.core.types import TaskType
 from omniforge.core.utils import to_json_object
@@ -551,7 +552,7 @@ def _resolve_model_eval(
             return None
         try:
             _train_df, test_df, lock = get_active_split_frames(state, df)
-        except ValueError:
+        except (DataValidationError, ValueError):
             explain("The current split cannot be verified for chart scoring.")
             return None
         if test_df is not None and lock is not None:
@@ -575,7 +576,7 @@ def _resolve_model_eval(
             X_eval = SupervisoryPredictionMonitor._model_input(
                 raw_X, entry, None, list(features) if features is not None else None, strict=True,
             )
-        except (ValueError, TypeError):
+        except (EvaluationError, FeatureEngineeringError, TypeError, ValueError):
             explain("The fitted model input schema could not be applied to these evaluation rows.")
             return None
 
