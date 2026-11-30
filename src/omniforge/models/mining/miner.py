@@ -38,23 +38,35 @@ class AssociationRuleMiner:
         max_rules: int = 50,
     ) -> dict[str, Any]:
         """Mine frequent itemsets and association rules on tabular data."""
-        sample_df, _ = smart_sample_df(df, max_rows=10_000)
+        sample_df, sampled = smart_sample_df(df, max_rows=10_000)
         n = len(sample_df)
+        scope: dict[str, Any] = {
+            "source_rows": len(df),
+            "transaction_rows": n,
+            "row_selection": "uniform_without_replacement_seed_42" if sampled else "all_rows",
+            "source_columns": len(df.columns),
+            "visited_columns": [],
+            "categorical_level_limit": 4,
+            "item_limit": max_items,
+            "pair_seed_limit_for_triples": 120,
+            "interpretation": "exploratory",
+        }
         if n < 10:
-            return {"n_transactions": n, "frequent_itemsets": [], "rules": [], "summary": "Insufficient rows for rule mining."}
+            return {"analysis_scope": scope, "n_transactions": n, "frequent_itemsets": [], "rules": [], "summary": "Insufficient rows for rule mining."}
 
         # Build binary item matrix from top categoricals + discretized numerics
-        item_cols: dict[str, np.ndarray] = {}
+        item_cols: dict[tuple[str, str], np.ndarray] = {}
         for column_index, col in enumerate(list(sample_df.columns)[:16]):
             if len(item_cols) >= max_items:
                 break
+            scope["visited_columns"].append(col)
             ser = sample_df[col]
             if pd.api.types.is_numeric_dtype(ser):
                 clean = pd.to_numeric(ser, errors="coerce").replace([np.inf, -np.inf], np.nan)
                 if clean.nunique(dropna=True) <= 2:
                     vals = clean.dropna().unique()
                     for v in vals[:2]:
-                        item_cols[f"{col}={v}"] = (clean == v).to_numpy(dtype=bool)
+                        item_cols[col, str(v)] = clean.eq(v).to_numpy(dtype=bool, na_value=False)
                 elif clean.notna().sum() >= 10:
                     try:
                         q_raw = pd.qcut(clean, q=3, duplicates="drop")
@@ -63,15 +75,15 @@ class AssociationRuleMiner:
                             lvl_labels = ["Low", "High"] if n_bins == 2 else ["Low", "Mid", "High"][:n_bins]
                             q = q_raw.cat.rename_categories(lvl_labels)
                             for lvl in q.cat.categories:
-                                item_cols[f"{col}={lvl}"] = (q == lvl).to_numpy(dtype=bool)
+                                item_cols[col, str(lvl)] = (q == lvl).to_numpy(dtype=bool)
                         else:
                             # Heavily tied/zero-inflated numeric column: split around median/mode boundary
                             med_v = float(clean.median())
                             low_mask = (clean <= med_v).to_numpy(dtype=bool)
                             high_mask = (clean > med_v).to_numpy(dtype=bool)
                             if low_mask.any() and high_mask.any():
-                                item_cols[f"{col}=Low"] = low_mask
-                                item_cols[f"{col}=High"] = high_mask
+                                item_cols[col, "Low"] = low_mask
+                                item_cols[col, "High"] = high_mask
                     except Exception as exc:
                         # Dataset headers and exception messages may contain private content.
                         logger.warning(
@@ -81,21 +93,23 @@ class AssociationRuleMiner:
                             fallback="continue_mining",
                         )
             else:
-                top_cats = ser.dropna().astype(str).value_counts().head(4)
+                levels = ser.astype("string")
+                top_cats = levels.value_counts().head(4)
                 for cat_val, cnt in top_cats.items():
                     if cnt / n >= min_support:
-                        item_cols[f"{col}={str(cat_val)[:24]}"] = (ser.astype(str) == str(cat_val)).to_numpy(dtype=bool)
+                        item_cols[col, str(cat_val)] = levels.eq(cat_val).to_numpy(dtype=bool, na_value=False)
 
         if len(item_cols) < 2:
-            return {"n_transactions": n, "frequent_itemsets": [], "rules": [], "summary": "Not enough frequent items found."}
+            return {"analysis_scope": scope, "n_transactions": n, "frequent_itemsets": [], "rules": [], "summary": "Not enough frequent items found."}
 
-        names = list(item_cols.keys())[:max_items]
-        mat = np.column_stack([item_cols[k] for k in names]).astype(bool)
+        items = list(item_cols)[:max_items]
+        labels = [f"{column}={value}" for column, value in items]
+        mat = np.column_stack([item_cols[item] for item in items])
 
         # Level 1 frequent itemsets
         supp1 = mat.mean(axis=0)
         freq1: dict[tuple[int, ...], float] = {
-            (i,): float(supp1[i]) for i in range(len(names)) if float(supp1[i]) >= min_support
+            (i,): float(supp1[i]) for i in range(len(items)) if float(supp1[i]) >= min_support
         }
         idx1 = [k[0] for k in freq1]
 
@@ -103,7 +117,7 @@ class AssociationRuleMiner:
         freq2: dict[tuple[int, ...], float] = {}
         for i, j in combinations(idx1, 2):
             # Exclude mutually exclusive levels from the same base feature
-            if names[i].split("=")[0] == names[j].split("=")[0]:
+            if items[i][0] == items[j][0]:
                 continue
             s = float(np.mean(mat[:, i] & mat[:, j]))
             if s >= min_support:
@@ -117,7 +131,7 @@ class AssociationRuleMiner:
             for k in idx1:
                 if k <= j:
                     continue
-                if names[k].split("=")[0] in {names[i].split("=")[0], names[j].split("=")[0]}:
+                if items[k][0] in {items[i][0], items[j][0]}:
                     continue
                 trip = (i, j, k)
                 if trip in seen3:
@@ -145,9 +159,14 @@ class AssociationRuleMiner:
                 if conf < min_confidence or lift < min_lift:
                     continue
                 leverage = supp_ab - supp_a * supp_b
-                conviction = (1.0 - supp_b) / max(1.0 - conf, 1e-6) if conf < 0.9999 else 999.0
-                ant_str = " AND ".join(names[x] for x in ant)
-                cons_str = names[cons_idx]
+                if conf < 1.0:
+                    conviction = (1.0 - supp_b) / (1.0 - conf)
+                    conviction_status = "finite"
+                else:
+                    conviction = None
+                    conviction_status = "undefined" if supp_b == 1.0 else "infinite"
+                ant_str = " AND ".join(labels[x] for x in ant)
+                cons_str = labels[cons_idx]
                 cnt_ab = int(round(supp_ab * n))
                 cnt_a = max(cnt_ab, int(round(supp_a * n)))
                 cnt_b = max(cnt_ab, int(round(supp_b * n)))
@@ -164,9 +183,12 @@ class AssociationRuleMiner:
                         "confidence": round(conf, 4),
                         "lift": round(lift, 4),
                         "leverage": round(leverage, 4),
-                        "conviction": round(min(conviction, 999.0), 3),
+                        "conviction": conviction,
+                        "conviction_status": conviction_status,
                         "count": cnt_ab,
-                        "p_value": round(p_hyper, 8),
+                        "antecedent_items": [{"column": items[x][0], "value": items[x][1]} for x in ant],
+                        "consequent_item": {"column": items[cons_idx][0], "value": items[cons_idx][1]},
+                        "p_value": p_hyper,
                     }
                 )
 
@@ -177,12 +199,18 @@ class AssociationRuleMiner:
             for r_row, q_v in zip(rules, q_vals, strict=False):
                 r_row["correction_family"] = "frequent_itemset_rule_candidates"
                 r_row["correction_family_size"] = len(rules)
-                r_row["fdr_q_value"] = round(float(q_v), 8)
+                r_row["fdr_q_value"] = float(q_v)
                 r_row["significant"] = bool(q_v < 0.05)
 
         rules.sort(key=lambda r: (r["lift"], r["confidence"], r["support"]), reverse=True)
         itemsets_out = [
-            {"itemset": " + ".join(names[x] for x in k), "size": len(k), "support": round(v, 4), "count": int(round(v * n))}
+            {
+                "itemset": " + ".join(labels[x] for x in k),
+                "items": [{"column": items[x][0], "value": items[x][1]} for x in k],
+                "size": len(k),
+                "support": round(v, 4),
+                "count": int(round(v * n)),
+            }
             for k, v in sorted(all_freq.items(), key=lambda kv: (len(kv[0]), kv[1]), reverse=True)[:40]
         ]
 
@@ -190,8 +218,10 @@ class AssociationRuleMiner:
         return dict(
             to_json_safe(
                 {
+                    "analysis_scope": scope,
                     "n_transactions": n,
-                    "n_items_evaluated": len(names),
+                    "n_rule_candidates_before_display_limit": len(rules),
+                    "n_items_evaluated": len(items),
                     "n_frequent_itemsets": len(all_freq),
                     "frequent_itemsets": itemsets_out,
                     "rules": rules[:max_rules],
@@ -267,7 +297,7 @@ class AssociationRuleMiner:
                             "confidence": round(conf, 6),
                             "lift": round(lift, 6),
                             "count": int(cnt),
-                            "p_value": round(p_hyper, 8),
+                            "p_value": p_hyper,
                         }
                     )
         if rules:
@@ -277,7 +307,7 @@ class AssociationRuleMiner:
             for r_row, q_v in zip(rules, q_vals, strict=False):
                 r_row["correction_family"] = "transaction_rule_candidates"
                 r_row["correction_family_size"] = len(rules)
-                r_row["fdr_q_value"] = round(float(q_v), 8)
+                r_row["fdr_q_value"] = float(q_v)
                 r_row["significant"] = bool(q_v < 0.05)
         rules.sort(key=lambda r: (r["lift"], r["confidence"], r["support"]), reverse=True)
         return {

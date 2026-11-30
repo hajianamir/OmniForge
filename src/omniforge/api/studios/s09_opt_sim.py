@@ -31,6 +31,7 @@ _DEFAULT_NLP_TEXTS: list[str] = [
 _DEFAULT_LABELS: list[str] = ["Finance", "Security", "Operations", "Customer Support"]
 _DEFAULT_QUESTION = "What grew by 18%?"
 _MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+_MIN_CORRELATION_OBSERVATIONS = 3
 
 
 def _wb() -> Any:
@@ -375,19 +376,29 @@ def _pick_edge_columns(df: pd.DataFrame) -> tuple[str, str, str]:
 
 def _correlation_graph(df: pd.DataFrame, min_edges: int = 6) -> tuple[nx.Graph, list[dict[str, Any]], str, str]:
     """Fallback graph for all-numeric frames: nodes = numeric columns, edges = strongest |Pearson r| pairs."""
-    from omniforge.core.exceptions import ModelError
-
     num = df.select_dtypes(include=[np.number])
     num = num.replace([np.inf, -np.inf], np.nan)
     cols = [c for c in num.columns if num[c].dropna().nunique() > 1]
     if len(cols) < 2:
-        raise ModelError("Correlation-graph fallback requires at least two non-constant numeric columns.")
-    corr = num[cols].corr(numeric_only=True).abs()
+        raise HTTPException(
+            status_code=400, detail="Correlation graphs require at least two nonconstant numeric study columns.",
+        )
+    corr = num[cols].corr(min_periods=_MIN_CORRELATION_OBSERVATIONS).abs()
     pairs = sorted(
-        ((float(corr.loc[a, b]), a, b) for i, a in enumerate(cols) for b in cols[i + 1 :]),
+        (
+            (float(r_abs), a, b)
+            for i, a in enumerate(cols)
+            for b in cols[i + 1 :]
+            if np.isfinite(r_abs := corr.loc[a, b])
+        ),
         key=lambda item: item[0],
         reverse=True,
     )
+    if not pairs:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No numeric pair has a defined correlation with at least {_MIN_CORRELATION_OBSERVATIONS} jointly observed values.",
+        )
     g = nx.Graph()
     g.add_nodes_from(str(c) for c in cols)
     picked: list[dict[str, Any]] = []
@@ -408,7 +419,7 @@ def _build_graph(df: pd.DataFrame, source_col: str | None, target_col: str | Non
     if source_col is not None and target_col is not None:
         for c in (source_col, target_col):
             if c not in df.columns:
-                raise HTTPException(status_code=400, detail=f"Column '{c}' not found in active dataset.")
+                raise HTTPException(status_code=400, detail=f"Column '{c}' is outside the active study columns.")
         if source_col == target_col:
             raise HTTPException(status_code=400, detail="source_col and target_col must be different columns.")
         edges = df[[source_col, target_col]].dropna()
@@ -439,7 +450,10 @@ def _build_graph(df: pd.DataFrame, source_col: str | None, target_col: str | Non
         return g, meta
     except (DataValidationError, ValueError):
         g, pairs, label, strategy = _correlation_graph(df)
-        return g, {"strategy": strategy, "source_col": None, "target_col": None, "edges": pairs, "note": label}
+        return g, {
+            "strategy": strategy, "source_col": None, "target_col": None, "edges": pairs, "note": label,
+            "minimum_pair_observations": _MIN_CORRELATION_OBSERVATIONS,
+        }
 
 
 def _graph_visualization(g: nx.Graph, communities: list[set[Any]], *, max_nodes: int = 120) -> dict[str, Any]:
@@ -477,7 +491,7 @@ def s09_graph(req: GraphReq, x_session_id: str | None = Header(default="default"
     wb = _wb()
     sid = wb._sid(x_session_id)
     state = wb.get_session_state(sid)
-    df = wb._require_df(state)
+    df = wb.get_analysis_dataframe(state, wb._require_df(state))
 
     suite = _graph_suite()
     graph, graph_meta = _build_graph(df, req.source_col, req.target_col)
@@ -748,38 +762,35 @@ def s09_survival(req: SurvivalReq, x_session_id: str | None = Header(default="de
     wb = _wb()
     sid = wb._sid(x_session_id)
     state = wb.get_session_state(sid)
-    df = wb._require_df(state)
+    df = wb.get_analysis_dataframe(state, wb._require_df(state))
 
     duration_col = (req.duration_col or "").strip() or None
     event_col = (req.event_col or "").strip() or None
     numeric_cols = list(df.select_dtypes(include=[np.number]).columns)
-    if not numeric_cols:
-        raise HTTPException(status_code=400, detail="Survival analysis requires at least two numeric columns (duration + event).")
-    duration_col = duration_col or numeric_cols[0]
-    event_col = event_col or (numeric_cols[1] if len(numeric_cols) > 1 else numeric_cols[0])
-    for c in (duration_col, event_col):
-        if c not in df.columns:
-            raise HTTPException(status_code=400, detail=f"Column '{c}' not found in active dataset.")
-        if not pd.api.types.is_numeric_dtype(df[c]):
-            raise HTTPException(status_code=400, detail=f"Column '{c}' must be numeric for survival analysis.")
+    for column in (duration_col, event_col):
+        if column is not None and column not in df.columns:
+            raise HTTPException(status_code=400, detail=f"Column '{column}' is outside the active study columns.")
+        if column is not None and not pd.api.types.is_numeric_dtype(df[column]):
+            raise HTTPException(status_code=400, detail=f"Column '{column}' must be numeric for survival analysis.")
+    duration_col = duration_col or next((column for column in numeric_cols if column != event_col), None)
+    event_col = event_col or next((column for column in numeric_cols if column != duration_col), None)
+    if duration_col is None or event_col is None:
+        raise HTTPException(status_code=400, detail="Survival analysis requires separate numeric duration and event columns.")
     if duration_col == event_col:
         raise HTTPException(status_code=400, detail="duration_col and event_col must be different columns.")
 
-    work = df[[duration_col, event_col] + [c for c in numeric_cols if c not in (duration_col, event_col)]].copy()
-    work[duration_col] = pd.to_numeric(work[duration_col], errors="coerce")
-    work[event_col] = pd.to_numeric(work[event_col], errors="coerce")
-    work = work.dropna(subset=[duration_col, event_col])
-    n_before = int(len(work))
-    work = work[np.isfinite(work[duration_col]) & np.isfinite(work[event_col])]
-    work = work[work[duration_col] > 0]
-    n_dropped = n_before - int(len(work))
+    duration_series = df[duration_col]
+    event_series = df[event_col]
+    if not event_series.dropna().isin([0, 1]).all():
+        raise HTTPException(status_code=400, detail="The event column must use 0 (censored) or 1 (observed event).")
+    valid_rows = np.isfinite(duration_series) & duration_series.gt(0) & event_series.notna()
+    work = df.loc[valid_rows]
     if len(work) < 10:
-        raise HTTPException(status_code=400, detail=f"Survival analysis needs at least 10 rows with positive, finite durations after filtering (got {len(work)}).")
-    if int((work[event_col] > 0.5).sum()) < 1:
-        raise HTTPException(status_code=400, detail="Event column contains no positive events (values > 0.5).")
+        raise HTTPException(status_code=400, detail=f"Survival analysis needs at least 10 complete rows with positive, finite durations (got {len(work)}).")
 
     durations = work[duration_col].to_numpy(dtype=float)
-    events = (work[event_col].to_numpy(dtype=float) > 0.5).astype(int)
+    events = work[event_col].to_numpy(dtype=int)
+    n_events = int(events.sum())
 
     km = KaplanMeierEstimator(alpha=0.05)
     try:
@@ -789,19 +800,19 @@ def s09_survival(req: SurvivalReq, x_session_id: str | None = Header(default="de
     km_curve = km.survival_table_.to_dict("records")
     median_survival = km.median_survival_time_
 
-    feature_cols = [c for c in work.columns if c not in (duration_col, event_col)][:8]
-    cox_payload: dict[str, Any] | None
+    feature_cols = [c for c in numeric_cols if c not in (duration_col, event_col)][:8]
+    cox_payload: dict[str, Any] | None = None
     cox_note: str | None = None
-    if feature_cols:
+    if not n_events:
+        cox_note = "Cox PH requires observed events. All included rows are censored."
+    elif feature_cols:
         cox_df = work[[*feature_cols, duration_col, event_col]].copy()
-        for c in feature_cols:
-            cox_df[c] = pd.to_numeric(cox_df[c], errors="coerce")
-        med = cox_df[feature_cols].median(numeric_only=True).fillna(0.0)
-        cox_df[feature_cols] = cox_df[feature_cols].fillna(med).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-        cox_df = cox_df.rename(columns={duration_col: "duration", event_col: "event"})
+        covariates = cox_df[feature_cols].astype(float).replace([np.inf, -np.inf], np.nan)
+        cox_df[feature_cols] = covariates.fillna(covariates.median().fillna(0.0))
+        cox_df[event_col] = events
         try:
             cox = CoxPHModel(l2_penalty=1e-4, max_iter=100, tol=1e-7, ties="efron")
-            cox.fit(cox_df, duration_col="duration", event_col="event", feature_cols=feature_cols)
+            cox.fit(cox_df, duration_col=duration_col, event_col=event_col, feature_cols=feature_cols)
             cox_payload = {
                 "hazard_ratios": {str(k): round(float(v), 6) for k, v in cox.hazard_ratios_.items()},
                 "hazard_ratio_ci": {str(k): [round(float(v[0]), 6), round(float(v[1]), 6)] for k, v in cox.hazard_ratio_ci_.items()},
@@ -813,7 +824,6 @@ def s09_survival(req: SurvivalReq, x_session_id: str | None = Header(default="de
                 "feature_cols": list(cox.feature_names_),
             }
         except Exception as exc:
-            cox_payload = None
             cox_note = f"CoxPH fit could not be completed ({type(exc).__name__})."
     else:
         cox_note = "No additional numeric predictor columns available for Cox PH."
@@ -821,15 +831,18 @@ def s09_survival(req: SurvivalReq, x_session_id: str | None = Header(default="de
     result = {
         "duration_col": duration_col,
         "event_col": event_col,
+        "n_input_rows": int(len(df)),
         "n_samples": int(len(work)),
-        "n_events": int(events.sum()),
-        "n_dropped_rows": int(n_dropped),
+        "n_events": n_events,
+        "n_censored": int(len(work)) - n_events,
+        "n_dropped_rows": int(len(df) - len(work)),
         "median_survival": None if median_survival is None else round(float(median_survival), 6),
         "km_curve": km_curve,
         "cox": cox_payload,
         "note": cox_note,
     }
-    wb.record_lineage(state, "Studio 09 Survival", f"Kaplan-Meier + CoxPH on durations='{duration_col}' events='{event_col}'", f"n={len(work)} events={int(events.sum())}")
+    analysis = "Kaplan-Meier + Cox PH" if cox_payload is not None else "Kaplan-Meier"
+    wb.record_lineage(state, "Studio 09 Survival", f"{analysis} on durations='{duration_col}' events='{event_col}'", f"n={len(work)} events={n_events}")
     payload: dict[str, Any] = wb._cache_and_respond(state, sid, "s09_survival", result)
     return payload
 
