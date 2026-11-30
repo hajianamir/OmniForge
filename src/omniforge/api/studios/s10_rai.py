@@ -57,9 +57,15 @@ def s10_run_dag(
     targets = _wb().get_selected_targets(state, df)
     scope_lock = state.get("uap_split_lock")
     scope_exclusions = tuple(state.get("uap_excluded_columns") or ())
-    target = req.target if (req.target and req.target in df.columns) else (targets[0] if targets else None)
+    if req.target is not None and req.target not in df.columns:
+        raise HTTPException(status_code=422, detail="The requested target is outside the current analysis columns.")
+    target = req.target if req.target is not None else (targets[0] if targets else None)
+    if "automl" in req.stages and target is None:
+        raise HTTPException(status_code=422, detail="Select a target before running the AutoML stage.")
     if target is not None and ("features" in req.stages or "automl" in req.stages):
         df = df.drop(columns=[col for col in targets if col != target])
+    if "automl" in req.stages and df.shape[1] < 2:
+        raise HTTPException(status_code=422, detail="AutoML requires a predictor in addition to the target.")
 
     init_train, init_test = _initial_split_frames(state, active_df, df, target)
     if "automl" in req.stages and init_test.empty:
@@ -175,12 +181,13 @@ def s10_run_dag(
                 }
 
             builder.add_step(node_id, _step_features, depends_on=[prev] if prev else [])
-        elif stage == "automl" and target:
+        else:  # The request schema restricts the remaining stage to AutoML.
+            assert target is not None
 
             def _run_fast(ctx: Any, tgt: str = target) -> dict[str, Any]:
                 train_df: pd.DataFrame = ctx.get("train_df")
                 if tgt not in train_df.columns:
-                    return {"stage": "automl", "status": "skipped_missing_target"}
+                    raise HTTPException(status_code=422, detail="An upstream stage removed the AutoML target.")
                 X_d, y_d, t_d = _wb()._prepare_xy(train_df, tgt, raw_features=True)
                 w_df = X_d.copy()
                 w_df[tgt] = y_d.to_numpy()
@@ -203,8 +210,6 @@ def s10_run_dag(
                 }
 
             builder.add_step(node_id, _run_fast, depends_on=[prev] if prev else [])
-        else:
-            builder.add_step(node_id, lambda ctx, s=stage: {"stage": s, "status": "ok"}, depends_on=[prev] if prev else [])
         nodes.append({"id": node_id, "label": stage.upper(), "order": idx})
         if prev:
             edges.append({"source": prev, "target": node_id})

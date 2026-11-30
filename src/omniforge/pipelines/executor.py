@@ -162,12 +162,28 @@ class PipelineExecutor:
         ctx = PipelineContext(tenant_id=tenant_id, params=initial_params, artifacts=artifacts)
         t_total = time.perf_counter()
         overall_status = "success"
+        unavailable: set[str] = set()
         state_digest: str | None = None
 
         with CarbonTracker(f"pipeline:{dag.name}", enabled=self.track_carbon) as tracker:
             for sid in order:
                 step = dag.get_step(sid)
                 started_at = datetime.now(UTC).isoformat()
+                blocked_by = [dep for dep in step.depends_on if dep in unavailable]
+                if blocked_by:
+                    unavailable.add(sid)
+                    ctx.records.append(
+                        StepExecutionRecord(
+                            step_id=sid,
+                            step_type=step.step_type,
+                            status="skipped",
+                            started_at=started_at,
+                            finished_at=started_at,
+                            duration_seconds=0.0,
+                            metadata={"blocked_by": blocked_by},
+                        )
+                    )
+                    continue
                 t0 = time.perf_counter()
                 cache_path = (
                     self._cache_key_path(dag.name, step, ctx, state_digest)
@@ -221,6 +237,7 @@ class PipelineExecutor:
                     break
 
                 if last_exc is not None:
+                    unavailable.add(sid)
                     overall_status = "failed"
                     rec = StepExecutionRecord(
                         step_id=sid,

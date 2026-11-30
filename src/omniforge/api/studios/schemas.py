@@ -294,7 +294,9 @@ class SurvivalReq(BaseModel):
 
 
 class DAGRunReq(BaseModel):
-    stages: list[str] = Field(default_factory=lambda: ["quality", "clean", "eda", "features", "automl"])
+    stages: list[Literal["quality", "clean", "eda", "features", "automl"]] = Field(
+        default=["quality", "clean", "eda", "features", "automl"], min_length=1,
+    )
     target: str | None = None
 
 
