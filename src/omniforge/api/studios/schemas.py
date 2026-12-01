@@ -220,6 +220,7 @@ class SinglePredictReq(BaseModel):
 class ExplainReq(BaseModel):
     row_index: int = 0
     feature_for_pdp: str | None = None
+    class_label: str | int | float | bool | None = None
 
 
 class FairnessReq(BaseModel):

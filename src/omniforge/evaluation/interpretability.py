@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import Ridge
 
+from omniforge.core.exceptions import EvaluationError
 from omniforge.core.types import TaskType
-from omniforge.core.utils import to_json_safe
+from omniforge.core.utils import model_supports_class_probabilities, to_json_safe
+from omniforge.evaluation.metrics import (
+    is_classification_model,
+    validate_model_probabilities,
+    validate_numeric_predictions,
+)
 from omniforge.evaluation.robustness import ConformalPredictor, split_conformal_quantile
 from omniforge.models.base import BaseOmniForgeModel
 
@@ -17,25 +24,41 @@ from omniforge.models.base import BaseOmniForgeModel
 class InterpretabilityEngine:
     """Model-agnostic global and local explainability suite compatible with every OmniForge model."""
 
-    def __init__(self, random_seed: int = 42) -> None:
+    def __init__(self, random_seed: int = 42, *, class_label: Any = None) -> None:
         self.random_seed = random_seed
+        self.class_label = class_label
 
     def _predict_scalar(self, model: BaseOmniForgeModel, X: pd.DataFrame | np.ndarray) -> np.ndarray:
-        response, _ = self.prediction_response(model, X)
+        response, _ = self.prediction_response(model, X, class_label=self.class_label)
         return response
 
     @staticmethod
-    def prediction_response(model: Any, X: pd.DataFrame | np.ndarray) -> tuple[np.ndarray, str]:
+    def prediction_response(
+        model: Any, X: pd.DataFrame | np.ndarray, *, class_label: Any = None,
+    ) -> tuple[np.ndarray, str]:
         """Return the scalar model response used by explanations and its meaning."""
-        task = getattr(model, "task_type", None)
-        if task in (TaskType.BINARY_CLASSIFICATION, TaskType.MULTICLASS_CLASSIFICATION) or (
-            task is None and hasattr(model, "predict_proba")
-        ):
-            proba = np.asarray(model.predict_proba(X), dtype=float)
-            if proba.shape[1] == 2:
-                return proba[:, 1], "second_class_probability"
+        index = X.index if isinstance(X, pd.DataFrame) else None
+        if is_classification_model(model):
+            if not model_supports_class_probabilities(model):
+                raise EvaluationError("The fitted model does not supply class probabilities.")
+            proba, classes = validate_model_probabilities(
+                model.predict_proba(X), expected_rows=len(X), classes=getattr(model, "classes_", None),
+                expected_index=index,
+            )
+            if class_label is not None:
+                positions = np.flatnonzero(classes == class_label)
+                if len(positions) != 1:
+                    raise EvaluationError("The requested class is outside the fitted class support.")
+                return proba[:, positions[0]], "class_probability"
+            if len(classes) == 2:
+                # Use the same semantic label when a backend permutes its probability columns.
+                try:
+                    position = int(np.argmax(classes))
+                except TypeError as exc:
+                    raise EvaluationError("Choose an explicit fitted class for explanation.") from exc
+                return proba[:, position], "class_probability"
             return np.max(proba, axis=1), "maximum_class_probability"
-        return np.asarray(model.predict(X), dtype=float), "numeric_prediction"
+        return validate_numeric_predictions(model.predict(X), expected_rows=len(X), expected_index=index), "numeric_prediction"
 
     def permutation_importance(
         self,
@@ -44,10 +67,12 @@ class InterpretabilityEngine:
         y: pd.Series | np.ndarray,
         *,
         n_repeats: int = 5,
+        scorer: Callable[[pd.DataFrame, pd.Series | np.ndarray], float] | None = None,
     ) -> dict[str, dict[str, float]]:
         """Compute model-agnostic permutation feature importance with mean and std."""
         rng = np.random.default_rng(self.random_seed)
-        baseline_score = model.score(X, y)
+        score = scorer if scorer is not None else model.score
+        baseline_score = score(X, y)
         results: dict[str, dict[str, float]] = {}
 
         for col in X.columns:
@@ -55,7 +80,7 @@ class InterpretabilityEngine:
             for _ in range(max(1, n_repeats)):
                 X_perm = X.copy()
                 X_perm[col] = rng.permutation(X_perm[col].to_numpy())
-                drops.append(baseline_score - model.score(X_perm, y))
+                drops.append(baseline_score - score(X_perm, y))
             results[str(col)] = {
                 "importance_mean": round(float(np.mean(drops)), 6),
                 "importance_std": round(float(np.std(drops, ddof=1) if len(drops) > 1 else 0.0), 6),

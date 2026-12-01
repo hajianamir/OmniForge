@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from omniforge.core.exceptions import ReportingError
 from omniforge.core.types import CarbonReport, DatasetMetadata, ModelMetadata
-from omniforge.evaluation.fairness import FairnessReport
+from omniforge.evaluation.fairness import FairnessReport, fairness_assessment_label
 
 
 class ModelCard(BaseModel):
@@ -75,7 +75,9 @@ class ModelCard(BaseModel):
                     "",
                     "## Responsible AI — Fairness Audit",
                     f"- **Protected Attribute**: `{fa.protected_attribute}`",
-                    f"- **Gate Status**: `{'PASSED' if fa.passed else 'REVIEW REQUIRED'}`",
+                    f"- **Assessment**: `{fairness_assessment_label(fa.assessment_status)}`",
+                    f"- **Assessed Rows**: `{fa.assessed_row_count}`",
+                    f"- **Unsupported Labels / Predictions**: `{fa.invalid_label_count} / {fa.invalid_prediction_count}`",
                     f"- **Disparate Impact Ratio**: `{fa.disparate_impact_ratio}`",
                     f"- **Demographic Parity Diff**: `{fa.demographic_parity_diff}`",
                     f"- **Equalized Odds Diff**: `{fa.equalized_odds_diff}`",
@@ -254,7 +256,9 @@ class ModelCard(BaseModel):
                     ["Check", "Result"],
                     [
                         ["Protected attribute", fa.protected_attribute],
-                        ["Gate status", "PASSED" if fa.passed else "REVIEW REQUIRED"],
+                        ["Assessment", fairness_assessment_label(fa.assessment_status)],
+                        ["Assessed rows", fa.assessed_row_count],
+                        ["Unsupported labels / predictions", f"{fa.invalid_label_count} / {fa.invalid_prediction_count}"],
                         ["Disparate impact ratio", fa.disparate_impact_ratio],
                         ["Demographic parity diff", fa.demographic_parity_diff],
                         ["Equalized odds diff", fa.equalized_odds_diff],
@@ -341,8 +345,11 @@ class ModelCardGenerator:
     ) -> ModelCard:
         """Construct a complete :class:`ModelCard`."""
         limitations: list[str] = []
-        if fairness_report is not None and not fairness_report.passed:
-            limitations.append("Fairness audit flagged subgroup disparity requiring mitigation prior to production.")
+        if fairness_report is not None:
+            if fairness_report.assessment_status == "threshold_failed":
+                limitations.append("Observed subgroup disparities exceeded the configured fairness thresholds.")
+            elif fairness_report.assessment_status != "thresholds_met":
+                limitations.append("Fairness evidence requires review before a production decision.")
         if robustness_report and float(robustness_report.get("robustness_index_0_100", 100.0)) < 80.0:
             limitations.append("Model exhibited elevated sensitivity under perturbation/OOD stress testing.")
         if not limitations:

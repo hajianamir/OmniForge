@@ -16,6 +16,15 @@ from omniforge.core.exceptions import EvaluationError
 FairnessAssessmentStatus = Literal["insufficient_evidence", "threshold_failed", "thresholds_met"]
 
 
+def fairness_assessment_label(status: str | None) -> str:
+    """Describe the assessment without implying a deployment decision."""
+    return {
+        "insufficient_evidence": "Insufficient evidence",
+        "threshold_failed": "Thresholds not met",
+        "thresholds_met": "Thresholds met on holdout",
+    }.get(status or "", "Assessment details unavailable")
+
+
 class FairnessReport(BaseModel):
     """Comprehensive algorithmic fairness assessment across protected demographic groups."""
 
@@ -28,6 +37,9 @@ class FairnessReport(BaseModel):
     assessment_status: FairnessAssessmentStatus | None = None
     missing_sensitive_count: int = 0
     missing_outcome_count: int = 0
+    invalid_label_count: int = Field(default=0, ge=0)
+    invalid_prediction_count: int = Field(default=0, ge=0)
+    assessed_row_count: int | None = Field(default=None, ge=0)
     cluster_attribute: str | None = None
     missing_cluster_count: int = 0
     n_clusters: int | None = None
@@ -50,6 +62,10 @@ class FairnessReport(BaseModel):
         if self.assessment_status is not None and self.passed != (self.assessment_status == "thresholds_met"):
             raise PydanticCustomError(
                 "inconsistent_fairness_assessment", "Fairness assessment status must agree with its pass flag."
+            )
+        if self.passed and (self.invalid_label_count or self.invalid_prediction_count):
+            raise PydanticCustomError(
+                "invalid_fairness_outcomes", "A fairness assessment with out-of-support outcomes cannot pass."
             )
         return self
 
@@ -88,22 +104,30 @@ class FairnessAuditor:
         *,
         attribute_name: str = "sensitive_group",
         positive_label: Any = 1,
+        classes: np.ndarray | list[Any] | tuple[Any, ...] | None = None,
         cluster_ids: np.ndarray | pd.Series | None = None,
     ) -> FairnessReport:
         """Audit binary decisions with independent rows or explicitly independent clusters.
 
         Clustered selection-rate bounds condition on the observed group counts per
         cluster and allow arbitrary dependence within each cluster. Point estimates
-        and threshold decisions remain row-weighted.
+        and threshold decisions remain row-weighted. Supply fitted classes for
+        model-bound evidence. Standalone audits infer the two supported labels
+        from observed truth. Unsupported outcomes never become negative decisions.
         """
-        labels, predictions, sensitive = map(np.asarray, (y_true, y_pred, sensitive_features))
+        labels = np.asarray(y_true, dtype=object)
+        predictions = np.asarray(y_pred, dtype=object)
+        sensitive = np.asarray(sensitive_features)
+        indexed = [value.index for value in (y_true, y_pred, sensitive_features) if isinstance(value, pd.Series)]
 
         if any(a.ndim != 1 for a in (labels, predictions, sensitive)) or not (
             len(labels) == len(predictions) == len(sensitive)
-        ):
+        ) or (indexed and (not indexed[0].is_unique or any(not indexed[0].equals(idx) for idx in indexed[1:]))):
             raise EvaluationError("Fairness auditing requires aligned, one-dimensional labels, predictions and groups.")
         missing_sensitive = pd.isna(sensitive)
-        missing_outcome = pd.isna(labels) | pd.isna(predictions)
+        missing_label = pd.isna(labels)
+        missing_prediction = pd.isna(predictions)
+        missing_outcome = missing_label | missing_prediction
         observed = ~(missing_sensitive | missing_outcome)
         cluster_codes = None
         n_clusters = None
@@ -115,6 +139,24 @@ class FairnessAuditor:
             insufficient.append(f"{n_missing_sensitive} row(s) lack protected group values.")
         if n_missing_outcomes:
             insufficient.append(f"{n_missing_outcomes} row(s) lack a label or prediction.")
+        support = np.asarray(classes, dtype=object) if classes is not None else pd.unique(labels[~missing_label])
+        invalid_labels = invalid_predictions = 0
+        if (
+            support.shape != (2,) or pd.isna(support).any()
+            or not pd.Index(support).is_unique or positive_label not in pd.Index(support)
+        ):
+            insufficient.append("A binary fairness assessment requires two supported classes and a supported positive label.")
+            observed[:] = False
+        else:
+            invalid_label = ~missing_label & ~pd.Series(labels).isin(support).to_numpy()
+            invalid_prediction = ~missing_prediction & ~pd.Series(predictions).isin(support).to_numpy()
+            invalid_labels = int(invalid_label.sum())
+            invalid_predictions = int(invalid_prediction.sum())
+            if invalid_labels:
+                insufficient.append(f"{invalid_labels} held-out label(s) are outside the supported outcome classes.")
+            if invalid_predictions:
+                insufficient.append(f"{invalid_predictions} prediction(s) are outside the supported outcome classes.")
+            observed &= ~(invalid_label | invalid_prediction)
         if cluster_ids is not None:
             units = np.asarray(cluster_ids)
             if units.ndim != 1 or len(units) != len(labels) or (
@@ -150,6 +192,9 @@ class FairnessAuditor:
                 assessment_status="insufficient_evidence",
                 missing_sensitive_count=n_missing_sensitive,
                 missing_outcome_count=n_missing_outcomes,
+                invalid_label_count=invalid_labels,
+                invalid_prediction_count=invalid_predictions,
+                assessed_row_count=0,
                 cluster_attribute=cluster_attribute,
                 missing_cluster_count=n_missing_clusters,
                 n_clusters=n_clusters,
@@ -345,6 +390,9 @@ class FairnessAuditor:
             ),
             missing_sensitive_count=n_missing_sensitive,
             missing_outcome_count=n_missing_outcomes,
+            invalid_label_count=invalid_labels,
+            invalid_prediction_count=invalid_predictions,
+            assessed_row_count=len(yt),
             cluster_attribute=cluster_attribute,
             missing_cluster_count=n_missing_clusters,
             n_clusters=n_clusters,

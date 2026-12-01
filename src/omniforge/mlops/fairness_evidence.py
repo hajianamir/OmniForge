@@ -10,7 +10,7 @@ from typing import Any
 
 import joblib
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from omniforge.core.exceptions import MLOpsError
 from omniforge.core.performance import compute_df_fingerprint
@@ -62,6 +62,13 @@ class FairnessEvidence(BaseModel):
         cls, model: Any, X: pd.DataFrame, y: pd.Series, sensitive: pd.Series, report: FairnessReport,
         *, clusters: pd.Series | None = None,
     ) -> FairnessEvidence:
+        try:
+            report = FairnessReport.model_validate(report.model_dump())
+        except ValidationError as exc:
+            raise MLOpsError("Fairness assessment eligibility and outcome counts are inconsistent.") from exc
+        assessed_rows = report.assessed_row_count
+        if assessed_rows is not None and (assessed_rows > len(X) or report.passed and assessed_rows != len(X)):
+            raise MLOpsError("Fairness assessment row counts do not match its holdout.")
         if (report.n_clusters is not None) != (clusters is not None) or (
             clusters is not None and report.cluster_attribute is not None and report.cluster_attribute != str(clusters.name)
         ):
@@ -88,3 +95,6 @@ class RegisteredFairnessEvidence(BaseModel):
     cluster_attribute: str | None = None
     n_clusters: int | None = None
     selection_interval_method: str | None = None
+    assessed_row_count: int | None = Field(default=None, ge=0)
+    invalid_label_count: int = Field(default=0, ge=0)
+    invalid_prediction_count: int = Field(default=0, ge=0)

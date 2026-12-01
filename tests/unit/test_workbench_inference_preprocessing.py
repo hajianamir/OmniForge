@@ -373,8 +373,11 @@ def test_deep_benchmark_uses_locked_rows_and_training_schema_under_row_cap(
             self.model = LogisticRegression().fit(X, y)
 
         def predict(self, X: pd.DataFrame) -> np.ndarray:
-            observed["test"] = X.index
-            assert (X[["site_train_a", "site_train_b"]] == 0).all().all()
+            if X["sensor"].max() >= 112:
+                observed["test"] = X.index
+                assert (X[["site_train_a", "site_train_b"]] == 0).all().all()
+            else:
+                observed["validation"] = X.index
             return self.model.predict(X)
 
     monkeypatch.setattr(s06_automl, "MLPModel", RecordingMLP)
@@ -402,7 +405,13 @@ def test_deep_benchmark_uses_locked_rows_and_training_schema_under_row_cap(
         "input_columns": ["sensor", "site"], "encoded_columns": ["sensor", "site_train_a", "site_train_b"],
     }
     assert set(observed["train"]).issubset(range(109))
-    assert set(observed["test"]).issubset(range(112, 140))
+    assert max(observed["train"]) + 3 < min(observed["validation"])
+    assert max(observed["validation"]) < 109
+    if "test" in observed:
+        assert set(observed["test"]).issubset(range(112, 140))
+    assert payload["selection"]["n_fit"] == len(observed["train"])
+    assert payload["selection"]["n_validation"] == len(observed["validation"])
+    assert payload["selection"]["n_gap"] == 3
     assert any(row["model"] == "Fixture estimator" and row["score"] is not None for row in payload["results"])
     entry = state["uap_dl_models"]["mlp"]
     assert entry["input_preprocessor"].categories == {"site": ["train_a", "train_b"]}

@@ -21,10 +21,16 @@ from omniforge.api.studios.schemas import (
     wb_cache_and_respond,
 )
 from omniforge.automl.backends import AutoMLBackendHub, probe_automl_backends
-from omniforge.core.exceptions import FeatureEngineeringError
-from omniforge.core.utils import to_json_object
-from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig
+from omniforge.core.exceptions import DataValidationError, EvaluationError, FeatureEngineeringError
+from omniforge.core.utils import model_supports_class_probabilities, to_json_object
+from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig, SplitStrategyType
 from omniforge.evaluation.equations import ModelEquationExtractor
+from omniforge.evaluation.metrics import (
+    is_classification_model,
+    validate_model_probabilities,
+    validate_numeric_predictions,
+    validate_predicted_labels,
+)
 from omniforge.features.inference import WorkbenchInputPreprocessor
 from omniforge.models.baselines import BaselineBenchmarkSuite, BaselineEvidence, baseline_feature_evidence
 from omniforge.models.deep import (
@@ -93,7 +99,11 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
     train_df, test_df, lock = _wb().get_active_split_frames(state, active_df)
     if lock:
         controls = {lock.get(key) for key in ("row_id_col", "group_col", "time_col")}
-        columns = [column for column in columns if column == target or column not in controls]
+        if target in controls:
+            raise HTTPException(status_code=400, detail="The outcome cannot also control the Split Lock.")
+        columns = [column for column in columns if column not in controls]
+    if len(columns) < 2:
+        raise HTTPException(status_code=400, detail="No predictors remain after removing Split Lock control columns.")
     automl_source = train_df.loc[:, columns]
     if int(automl_source[target].notna().sum()) < 10:
         raise HTTPException(status_code=400, detail="The training partition needs at least 10 observed target values.")
@@ -101,11 +111,14 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
     backend_id = req.backend.strip().lower()
     native_backend = backend_id == "omniforge_native"
     strategy = lock.get("strategy", "auto") if lock else None
+    if strategy in {"group", "time_series"} and backend_id not in {"omniforge_native", "multi_layer_stacker"}:
+        raise HTTPException(
+            status_code=400,
+            detail="This backend cannot honor the active Split Lock. Select OmniForge Native or the Multi-Layer Stacker.",
+        )
 
     def split_options(target_name: str) -> dict[str, Any]:
         if not lock:
-            return {}
-        if backend_id not in {"omniforge_native", "multi_layer_stacker"} and strategy not in {"group", "time_series"}:
             return {}
         rows = train_df.loc[train_df[target_name].notna()]
         options: dict[str, Any] = {"split_strategy": strategy}
@@ -164,6 +177,11 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
 
         regression = task == _wb().TaskType.REGRESSION
         evaluation = res.extra.get("evaluation") or {}
+        if lock:
+            evaluation.update({
+                "split_lock_strategy": strategy,
+                "split_lock_gap": lock.get("gap", 0) if strategy == "time_series" else None,
+            })
         partition = evaluation.get("best_score_partition", "test")
         baseline_score = evaluation.get(f"{partition}_baseline_score")
         lift = res.lift_over_best_baseline
@@ -360,26 +378,43 @@ def s06_run_nonparametric_analytical(
     if lock:
         controls = {lock.get(key) for key in ("row_id_col", "group_col", "time_col")}
         columns = [column for column in columns if column == target or column not in controls]
-    X, y, task, input_preprocessor = _wb()._prepare_xy_fitted(train_df.loc[:, columns], target)
-    holdout = _prepare_holdout(test_df.loc[:, columns] if test_df is not None else None, target, input_preprocessor)
+    observed = train_df.loc[train_df[target].notna()]
+    X, y = observed.loc[:, [column for column in columns if column != target]], observed[target]
     if len(X) < 12 or X.shape[1] < 1:
         raise HTTPException(status_code=400, detail="Non-parametric analytical modeling requires at least 12 rows and 1 predictor.")
-
-    res = NonParametricAnalyticalSuite.run(
-        X,
-        y,
-        task_type=task,
-        target_name=target,
-        cv_folds=req.cv_folds,
-        models=req.models,
-        n_knots=req.n_knots,
-        spline_degree=req.spline_degree,
-        bandwidth=req.bandwidth,
-        n_neighbors=req.n_neighbors,
-        rbf_gamma=req.rbf_gamma,
-    )
+    holdout = test_df.loc[test_df[target].notna()] if test_df is not None else None
+    if holdout is not None and holdout.empty:
+        raise HTTPException(status_code=400, detail="The locked test partition has no observed outcome values.")
+    design: SplitStrategyType = lock["strategy"] if lock else "auto"
+    group_col = lock.get("group_col") if lock and design == "group" else None
+    time_col = lock.get("time_col") if lock and design == "time_series" else None
+    try:
+        res = NonParametricAnalyticalSuite.run(
+            X,
+            y,
+            task_type=_wb()._infer_task(y),
+            target_name=target,
+            cv_folds=req.cv_folds,
+            models=req.models,
+            n_knots=req.n_knots,
+            spline_degree=req.spline_degree,
+            bandwidth=req.bandwidth,
+            n_neighbors=req.n_neighbors,
+            rbf_gamma=req.rbf_gamma,
+            X_test=holdout.loc[:, X.columns] if holdout is not None else None,
+            y_test=holdout[target] if holdout is not None else None,
+            split_strategy=design,
+            groups=observed[group_col].to_numpy() if group_col is not None else None,
+            time_values=observed[time_col].to_numpy() if time_col is not None else None,
+            gap=int(lock.get("gap", 0)) if lock and design == "time_series" else 0,
+            prepare_workbench_inputs=True,
+        )
+    except (EvaluationError, FeatureEngineeringError) as exc:
+        raise HTTPException(status_code=400, detail=exc.message) from exc
     fitted_map = res.pop("_fitted_models", {})
-    feat_cols = list(X.columns)
+    input_preprocessor = res.pop("_input_preprocessor")
+    prepared_holdout = res.pop("_prepared_holdout")
+    feat_cols = input_preprocessor.output_columns
     for row in res.get("leaderboard", []):
         row["n_features"] = len(feat_cols)
 
@@ -398,6 +433,7 @@ def s06_run_nonparametric_analytical(
             "metrics": {
                 str(row_m.get("primary_metric", "score")): row_m.get("primary_score"),
                 "lift_vs_parametric": row_m.get("lift_vs_parametric"),
+                "holdout_score": row_m.get("holdout_primary_score"),
             },
         }
     np_store[target] = tgt_map
@@ -415,10 +451,14 @@ def s06_run_nonparametric_analytical(
         state["uap_active_model_metrics"] = {
             "score": champion_score,
             "parametric_reference": reference_score,
+            "holdout_score": lb_lookup[champ_name].get("holdout_primary_score"),
         }
         state["uap_active_feature_cols"] = feat_cols
         state["uap_active_input_preprocessor"] = input_preprocessor
-        state["uap_active_X_test"], state["uap_active_y_test"] = holdout if holdout is not None else (None, None)
+        if holdout is not None and prepared_holdout is not None and "holdout_primary_score" in lb_lookup[champ_name]:
+            state["uap_active_X_test"], state["uap_active_y_test"] = prepared_holdout, holdout[target]
+        else:
+            state["uap_active_X_test"], state["uap_active_y_test"] = None, None
         record_active_holdout(state)
 
     _wb().record_lineage(
@@ -443,11 +483,15 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
     df = _wb().get_analysis_dataframe(state, active_df)
     targets = _wb().get_selected_targets(state, active_df)
     target, columns = _modeling_scope(df, targets, req.target, req.ignored_columns)
+    scope_lock = state.get("uap_split_lock")
+    scope_exclusions = tuple(_wb().get_excluded_columns(state, active_df))
     train, test, lock = _wb().get_active_split_frames(state, active_df)
     if lock:
         keys = {lock.get(key) for key in ("time_col", "group_col", "row_id_col")}
         columns = [col for col in columns if col not in keys or col == target]
-    train = train.loc[:, columns].dropna(subset=[target])
+    if len(columns) < 2:
+        raise HTTPException(status_code=400, detail="No predictors remain after removing Split Lock control columns.")
+    train = train.dropna(subset=[target])
     split_strategy: str | None
     if test is None:
         if len(train) < 12:
@@ -497,20 +541,57 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
     if is_clf and (train[target].nunique() < 2 or not test[target].isin(train[target].unique()).all()):
         raise HTTPException(status_code=400, detail="Every holdout class must be represented in the deep benchmark training rows.")
 
-    X_tr, y_tr, _inferred_task, preprocessor = _wb()._prepare_xy_fitted(train, target)
+    # Keep split controls available only to the splitter. Features and their
+    # fitted vocabulary, imputation and scaling see the inner fit partition.
+    cfg = SplitConfig.model_validate({
+        "strategy": split_strategy or "random", "group_col": lock.get("group_col") if lock else None,
+        "time_col": lock.get("time_col") if lock else None, "gap": lock.get("gap", 0) if lock else 0,
+        "test_size": 0.2, "random_seed": 42,
+    })
     try:
+        selection = LeakageSafeSplitter(cfg).split(train, target_col=target)
+    except (ValueError, DataValidationError) as exc:
+        raise HTTPException(status_code=400, detail="The development rows cannot support the requested validation split.") from exc
+    if selection.audit_report is None or not selection.audit_report.passed:
+        raise HTTPException(status_code=400, detail="The development split failed its leakage audit.")
+    fit = train.iloc[selection.train_indices].loc[:, columns]
+    validation = train.iloc[selection.test_indices].loc[:, columns]
+    if len(fit) < 2 or len(validation) < 2:
+        raise HTTPException(status_code=400, detail="At least two rows are required in each development partition.")
+    if is_clf and (fit[target].nunique() < 2 or not validation[target].isin(fit[target].unique()).all()):
+        raise HTTPException(status_code=400, detail="Development validation requires every validation class in the fit partition.")
+    X_tr, y_tr, _inferred_task, preprocessor = _wb()._prepare_xy_fitted(fit, target)
+    try:
+        X_va = preprocessor.transform(validation.drop(columns=[target]))
         X_te = preprocessor.transform(test.drop(columns=[target]))
     except (FeatureEngineeringError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="The holdout predictors do not match the training schema.") from exc
-    y_te = test[target]
+        raise HTTPException(status_code=400, detail="The evaluation predictors do not match the fitted schema.") from exc
+    y_va, y_te = validation[target], test[target]
+
+    from sklearn.metrics import f1_score, r2_score
+
+    def score(y_true: pd.Series, predicted: np.ndarray) -> float:
+        metric = f1_score(y_true, predicted, average="weighted", zero_division=0) if is_clf else r2_score(y_true, predicted)
+        if not np.isfinite(metric):
+            raise EvaluationError("The benchmark metric is unavailable.")
+        return float(metric)
 
     benchmark = BaselineBenchmarkSuite.run_classification_detailed if is_clf else BaselineBenchmarkSuite.run_regression_detailed
     baseline_evidence: BaselineEvidence = {}
-    base_res, baseline_models = benchmark(X_tr, y_tr, X_te, y_te, evidence=baseline_evidence)
+    baseline_predictions: dict[str, np.ndarray] = {}
+    base_res, baseline_models = benchmark(
+        X_tr, y_tr, X_va, y_va, evidence=baseline_evidence, predictions=baseline_predictions, fixed_hyperparameters=True,
+    )
     rows: list[dict[str, Any]] = []
-    for bname, bm in base_res.items():
-        score = bm.get("f1_weighted" if is_clf else "r2")
-        rows.append({"model": f"Baseline: {bname}", "family": "Baseline", "framework": baseline_models[bname].framework, "implementation": type(baseline_models[bname]).__name__, **baseline_feature_evidence(baseline_models[bname]), "score": round(float(score), 5) if score is not None else None, "elapsed_sec": None, "loss_curve": []})
+    evaluated: dict[str, Any] = {}
+    for bname in base_res:
+        label = f"Baseline: {bname}"
+        evaluated[label] = baseline_models[bname]
+        rows.append({
+            "model": label, "family": "Baseline", "framework": baseline_models[bname].framework,
+            "implementation": type(baseline_models[bname]).__name__, **baseline_feature_evidence(baseline_models[bname]),
+            "score": score(y_va, baseline_predictions[bname]), "elapsed_sec": None, "loss_curve": [],
+        })
 
     arch_map = {
         "ft_transformer": lambda: FTTransformerModel(d_model=24, n_heads=4, n_layers=2, epochs=req.epochs, task_type=task, track_carbon=False),
@@ -523,8 +604,6 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
         "gnn_graphsage": lambda: GraphNeuralNetworkModel(architecture="graphsage", hidden_dim=24, epochs=req.epochs, task_type=task, track_carbon=False),
     }
 
-    from sklearn.metrics import f1_score, r2_score
-
     fitted_dl: dict[str, Any] = {}
     feature_importances: dict[str, list[dict[str, Any]]] = {}
     for arch in req.architectures:
@@ -535,11 +614,11 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
         try:
             m = builder()
             m.fit(X_tr, y_tr)
-            preds = m.predict(X_te)
-            sc = float(f1_score(y_te, preds, average="weighted", zero_division=0)) if is_clf else float(r2_score(y_te, preds))
+            sc = score(y_va, m.predict(X_va))
+            evaluated[m.name] = m
             elapsed = round(_wb().time.perf_counter() - t0, 3)
             loss_curve = [round(float(v), 5) for v in getattr(m, "loss_history_", [])[-40:]]
-            rows.append({"model": m.name, "family": "Deep Learning", "framework": getattr(m, "framework", "pytorch"), "score": round(sc, 5), "elapsed_sec": elapsed, "loss_curve": loss_curve})
+            rows.append({"model": m.name, "family": "Deep Learning", "framework": getattr(m, "framework", "pytorch"), "score": sc, "elapsed_sec": elapsed, "loss_curve": loss_curve})
             fitted_dl[arch] = {
                 "model": m,
                 "name": m.name,
@@ -547,6 +626,7 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
                 "input_preprocessor": preprocessor,
                 "metrics": {"f1_weighted" if is_clf else "r2": round(sc, 5), "elapsed_sec": elapsed},
                 "target": target,
+                "metric_partition": "development_validation",
             }
             _fi_raw = getattr(m, "feature_importances_", None)
             if _fi_raw is not None:
@@ -570,10 +650,28 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
     for row in rows:
         row.setdefault("n_features", X_tr.shape[1] if row["score"] is not None else None)
     rows.sort(key=lambda r: r["score"] if r["score"] is not None else -float("inf"), reverse=True)
+    winner = next((row for row in rows if row["score"] is not None), None)
+    reference = next((row for row in rows if row["family"] == "Baseline" and row["score"] is not None), None)
+    holdout_scores: dict[str, float | None] = {}
+    for finalist in (winner, reference):
+        if finalist is None or finalist["model"] in holdout_scores:
+            continue
+        try:
+            holdout_scores[finalist["model"]] = score(y_te, evaluated[finalist["model"]].predict(X_te))
+        except Exception as exc:
+            _wb().logger.warning("deep_benchmark_holdout_failed", candidate=finalist["model"], error_type=type(exc).__name__)
+            holdout_scores[finalist["model"]] = None
+    winner_test = holdout_scores.get(winner["model"]) if winner else None
+    reference_test = holdout_scores.get(reference["model"]) if reference else None
+    if (
+        state.get("uap_df") is not active_df or state.get("uap_split_lock") is not scope_lock
+        or _wb().get_selected_targets(state, active_df) != targets
+        or tuple(_wb().get_excluded_columns(state, active_df)) != scope_exclusions
+    ):
+        raise HTTPException(status_code=409, detail="The study or split changed during benchmarking. Run again on the current scope.")
     state["uap_dl_benchmark_df"] = pd.DataFrame([{k: v for k, v in r.items() if k != "loss_curve"} for r in rows])
     clear_supervisory_evaluation(state)
     state["uap_dl_models"] = fitted_dl
-    winner = next((row for row in rows if row["score"] is not None), None)
     outcome = f"Top={winner['model']} ({winner['score']:.4f})" if winner is not None else "No candidate or baseline produced a score."
     _wb().record_lineage(state, "Deep Learning", f"Benchmarked {len(fitted_dl)} architectures", outcome)
     return wb_cache_and_respond(
@@ -586,12 +684,20 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
             "results": rows,
             "evaluation": {
                 "source": split_source, "strategy": split_strategy,
-                "n_train": len(X_tr), "n_test": len(X_te),
+                "n_train": len(train), "n_test": len(X_te),
                 "available_train_rows": training_rows, "available_test_rows": heldout_rows,
                 "holdout_sampling": holdout_sampling,
                 "available_holdout_class_counts": available_holdout_counts,
                 "holdout_class_counts": class_counts(test),
                 "input_columns": preprocessor.input_columns, "encoded_columns": preprocessor.output_columns,
+            },
+            "selection": {
+                "leaderboard_partition": "development_validation", "strategy": selection.strategy_used,
+                "n_fit": len(X_tr), "n_validation": len(X_va), "n_gap": len(train) - len(fit) - len(validation),
+                "baseline_hyperparameters": "configured_defaults_without_inner_tuning", "selected_model": winner["model"] if winner else None,
+                "reference_model": reference["model"] if reference else None,
+                "holdout_score": winner_test, "reference_holdout_score": reference_test,
+                "holdout_lift": winner_test - reference_test if winner_test is not None and reference_test is not None else None,
             },
             "feature_importances": feature_importances,
             "baseline_evidence": baseline_evidence,
@@ -625,21 +731,42 @@ def s06_predict_single(req: SinglePredictReq, x_session_id: str | None = Header(
     if any(isinstance(value, (list, dict)) for value in req.record.values()):
         raise HTTPException(status_code=422, detail="Prediction values must be scalar.")
     row_df = _prediction_frame(state, pd.DataFrame([req.record]))
+    classification = is_classification_model(model)
+    classes = getattr(model, "classes_", None) if classification else None
     try:
-        pred = model.predict(row_df)[0]
-    except (TypeError, ValueError) as exc:
+        raw_prediction = model.predict(row_df)
+        predictions = (
+            validate_predicted_labels(raw_prediction, expected_rows=1, classes=classes, expected_index=row_df.index)
+            if classification
+            else validate_numeric_predictions(raw_prediction, expected_rows=1, expected_index=row_df.index)
+        )
+    except EvaluationError as exc:
+        raise HTTPException(status_code=422, detail=exc.message) from exc
+    except Exception as exc:
+        _wb().logger.warning("single_prediction_failed", error_type=type(exc).__name__)
         raise HTTPException(status_code=422, detail="Unable to score the provided features.") from exc
-    proba = None
-    if hasattr(model, "predict_proba"):
+    probabilities = probability_classes = probability_error = None
+    if classification and model_supports_class_probabilities(model):
         try:
-            proba = model.predict_proba(row_df)[0].tolist()
-        except Exception:
-            proba = None
+            matrix, order = validate_model_probabilities(
+                model.predict_proba(row_df), expected_rows=1, classes=classes, expected_index=row_df.index,
+            )
+            probabilities, probability_classes = matrix[0].tolist(), order.tolist()
+        except EvaluationError as exc:
+            probability_error = exc.message
+        except Exception as exc:
+            _wb().logger.warning("single_prediction_probabilities_failed", error_type=type(exc).__name__)
+            probability_error = "The fitted model could not produce class probabilities."
+    elif classification:
+        probability_error = "The fitted model does not supply class probabilities."
     return wb_cache_and_respond(
         state,
         sid,
         "s06_predict_single",
-        {"prediction": pred, "probabilities": proba, "model": state.get("uap_active_model_name")},
+        {
+            "prediction": predictions[0], "probabilities": probabilities, "probability_classes": probability_classes,
+            "probability_error": probability_error, "model": state.get("uap_active_model_name"),
+        },
         include_state=False,
     )
 

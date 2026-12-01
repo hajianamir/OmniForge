@@ -58,6 +58,8 @@ def s11_register(
         cluster = evidence.report.cluster_attribute
         if not (
             isinstance(X_test, pd.DataFrame) and isinstance(y_test, pd.Series)
+            and not X_test.empty and X_test.index.is_unique and X_test.index.equals(y_test.index)
+            and not y_test.isna().any() and model is state.get("uap_active_holdout_model")
             and isinstance(full_df, pd.DataFrame) and group in full_df.columns and full_df.index.is_unique
             and X_test.index.isin(full_df.index).all()
             and (cluster is None or cluster in full_df.columns)
@@ -67,6 +69,10 @@ def s11_register(
             ) == evidence.holdout_fingerprint
         ):
             raise HTTPException(status_code=409, detail="The held-out data changed. Run the fairness audit again.")
+    report = state.get("uap_fairness_result")
+    rejected_unbound_report = (
+        report if isinstance(report, dict) and report.get("passed") is False and evidence is None else None
+    )
     try:
         ver = reg.register_model(
             model=model,
@@ -80,6 +86,7 @@ def s11_register(
             intended_use=req.intended_use,
             approved_domains=req.approved_domains,
             risk_tier=req.risk_tier,
+            fairness_report=rejected_unbound_report,
             fairness_evidence=evidence,
             override_reason=req.override_reason,
             stage=stage,

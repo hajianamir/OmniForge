@@ -21,6 +21,8 @@ linear/logistic models and black-box ensembles:
 from __future__ import annotations
 
 import math
+from copy import copy
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -30,13 +32,14 @@ from sklearn.isotonic import IsotonicRegression
 from sklearn.kernel_ridge import KernelRidge
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import accuracy_score, f1_score, root_mean_squared_error
-from sklearn.model_selection import KFold, StratifiedKFold
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.preprocessing import SplineTransformer, StandardScaler
 
-from omniforge.core.exceptions import EvaluationError
+from omniforge.core.exceptions import DataValidationError, EvaluationError, FeatureEngineeringError
 from omniforge.core.logging import get_logger
 from omniforge.core.types import TaskType
+from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig, SplitStrategyType
+from omniforge.features.inference import WorkbenchInputPreprocessor, nonconstant_predictors
 from omniforge.models.base import BaseOmniForgeModel
 
 logger = get_logger(__name__)
@@ -86,6 +89,42 @@ def _clean_matrix(X: np.ndarray) -> np.ndarray:
     if arr.ndim == 1:
         arr = arr.reshape(-1, 1)
     return np.asarray(np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0), dtype=float)
+
+
+@dataclass(slots=True)
+class _ValidationData:
+    X_train: pd.DataFrame
+    y_train: np.ndarray
+    X_validation: pd.DataFrame
+    y_validation: np.ndarray
+
+
+def _tuning_arrays(
+    model: BaseOmniForgeModel, X: np.ndarray, y: np.ndarray, kwargs: dict[str, Any], *,
+    classification: bool, max_rows: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Use the suite's independently prepared validation scope or standalone defaults."""
+    if "tuning_data" not in kwargs:
+        train, valid = _leak_free_val_split(len(X), y, is_clf=classification, random_seed=model.random_seed)
+        return X[train], y[train], X[valid], y[valid]
+    scope = kwargs["tuning_data"]
+    if scope is None:
+        return None
+
+    trainer = copy(model)
+    X_train, names = trainer._prepare_X(scope.X_train, fitting=True)
+    trainer.feature_names_ = names
+    X_valid, _ = trainer._prepare_X(scope.X_validation, fitting=False)
+    y_train, y_valid = scope.y_train, scope.y_validation
+    if max_rows is not None:
+        rng = np.random.default_rng(model.random_seed)
+        if len(X_train) > max_rows:
+            sample = rng.choice(len(X_train), size=max_rows, replace=False)
+            X_train, y_train = X_train[sample], y_train[sample]
+        if len(X_valid) > max_rows:
+            sample = rng.choice(len(X_valid), size=max_rows, replace=False)
+            X_valid, y_valid = X_valid[sample], y_valid[sample]
+    return X_train, y_train, X_valid, y_valid
 
 
 class PenalizedSplineGAMModel(BaseOmniForgeModel):
@@ -138,13 +177,15 @@ class PenalizedSplineGAMModel(BaseOmniForgeModel):
         effective_knots = min(self.n_knots, max(3, n_samples // 10))
         effective_degree = min(self.degree, max(1, effective_knots - 1))
 
-        # Select smoothing penalty alpha via leak-free shuffled inner validation
+        # Select smoothing penalty alpha using the independent tuning partition
         # (StandardScaler and quantile B-spline knots fit strictly on inner training fold)
         best_a = self.alpha
+        tuning = None
         if not self._is_clf and n_samples >= 25:
-            y_arr = np.asarray(y, dtype=float)
-            tr_i, va_i = _leak_free_val_split(n_samples, y_arr, is_clf=False, random_seed=self.random_seed)
-            inner_knots = min(self.n_knots, max(3, len(tr_i) // 10))
+            tuning = _tuning_arrays(self, arr, np.asarray(y, dtype=float), kwargs, classification=False)
+        if tuning is not None:
+            X_train, y_train, X_valid, y_valid = tuning
+            inner_knots = min(self.n_knots, max(3, len(X_train) // 10))
             inner_deg = min(self.degree, max(1, inner_knots - 1))
             sc_in = StandardScaler()
             sp_in = SplineTransformer(
@@ -154,18 +195,18 @@ class PenalizedSplineGAMModel(BaseOmniForgeModel):
                 extrapolation="linear",
                 include_bias=False,
             )
-            B_tr = np.nan_to_num(sp_in.fit_transform(sc_in.fit_transform(arr[tr_i])), nan=0.0, posinf=0.0, neginf=0.0)
-            B_va = np.nan_to_num(sp_in.transform(sc_in.transform(arr[va_i])), nan=0.0, posinf=0.0, neginf=0.0)
+            B_tr = np.nan_to_num(sp_in.fit_transform(sc_in.fit_transform(X_train)), nan=0.0, posinf=0.0, neginf=0.0)
+            B_va = np.nan_to_num(sp_in.transform(sc_in.transform(X_valid)), nan=0.0, posinf=0.0, neginf=0.0)
             best_mse = float("inf")
             for cand_a in (0.2, 1.0, 5.0, 20.0):
                 m_try = Ridge(alpha=cand_a, random_state=self.random_seed)
-                m_try.fit(B_tr, y_arr[tr_i])
+                m_try.fit(B_tr, y_train)
                 pred_v = m_try.predict(B_va)
-                mse = float(np.mean((y_arr[va_i] - pred_v) ** 2))
+                mse = float(np.mean((y_valid - pred_v) ** 2))
                 if mse < best_mse:
                     best_mse = mse
                     best_a = cand_a
-            self.alpha = best_a
+        self.alpha = best_a
 
         X_scaled = self._scaler.fit_transform(arr)
         self._spline = SplineTransformer(
@@ -371,19 +412,18 @@ class NadarayaWatsonKernelModel(BaseOmniForgeModel):
         # Silverman-inspired multivariate rule of thumb on standardized features
         silverman = float(max(0.25, (len(arr_use) ** (-1.0 / (d + 4.0))) * math.sqrt(max(d, 1))))
 
-        if self._requested_bw is not None and self._requested_bw > 0:
-            best_bw = float(self._requested_bw)
-        elif len(arr_use) >= 20:
-            # Leak-free shuffled (stratified for clf) inner validation: StandardScaler fits strictly on inner train
-            tr_i, va_i = _leak_free_val_split(
-                len(arr_use), y_use, is_clf=self._is_clf, random_seed=self.random_seed
-            )
+        best_bw = self._requested_bw if self._requested_bw is not None else silverman
+        tuning = None
+        if self._requested_bw is None and len(arr_use) >= 20:
+            tuning = _tuning_arrays(self, arr_use, y_use, kwargs, classification=self._is_clf, max_rows=self.max_anchors)
+        if tuning is not None:
+            X_train, y_tr, X_valid, y_va = tuning
             sc_in = StandardScaler()
-            X_tr = sc_in.fit_transform(arr_use[tr_i])
-            X_va = sc_in.transform(arr_use[va_i])
-            y_tr, y_va = y_use[tr_i], y_use[va_i]
-            candidates = [silverman * mult for mult in (0.35, 0.6, 1.0, 1.6, 2.5)]
-            best_bw = silverman
+            X_tr = sc_in.fit_transform(X_train)
+            X_va = sc_in.transform(X_valid)
+            inner_dim = X_train.shape[1]
+            inner_bandwidth = max(0.25, (len(X_train) ** (-1.0 / (inner_dim + 4.0))) * math.sqrt(max(inner_dim, 1)))
+            candidates = [inner_bandwidth * mult for mult in (0.35, 0.6, 1.0, 1.6, 2.5)]
             best_score = -float("inf")
             for bw in candidates:
                 out = self._compute_kernel_preds(X_va, X_tr, y_tr, bw)
@@ -395,8 +435,6 @@ class NadarayaWatsonKernelModel(BaseOmniForgeModel):
                 if sc > best_score:
                     best_score = sc
                     best_bw = float(bw)
-        else:
-            best_bw = silverman
 
         # Fit final scaler on full training data and store standardized anchors
         X_s = self._scaler.fit_transform(arr)
@@ -480,18 +518,22 @@ class RBFKernelRidgeModel(BaseOmniForgeModel):
 
         base_gamma = self.gamma if (self.gamma is not None and self.gamma > 0) else (1.0 / max(float(d), 1.0))
         best_g, best_a = base_gamma, self.alpha
+        tuning = None
         if len(arr_fit) >= 25 and self.gamma is None:
-            tr_i, va_i = _leak_free_val_split(len(arr_fit), y_fit, is_clf=False, random_seed=self.random_seed)
+            tuning = _tuning_arrays(self, arr_fit, y_fit, kwargs, classification=False, max_rows=self.max_anchors)
+        if tuning is not None:
+            X_train, y_train, X_valid, y_valid = tuning
             sc_in = StandardScaler()
-            X_tr = sc_in.fit_transform(arr_fit[tr_i])
-            X_va = sc_in.transform(arr_fit[va_i])
+            X_tr = sc_in.fit_transform(X_train)
+            X_va = sc_in.transform(X_valid)
+            inner_gamma = 1.0 / max(float(X_train.shape[1]), 1.0)
             best_mse = float("inf")
             for g_mult in (0.25, 1.0, 3.0):
                 for a_val in (0.05, 0.5, 2.0):
-                    g_try = base_gamma * g_mult
+                    g_try = inner_gamma * g_mult
                     kr = KernelRidge(alpha=a_val, kernel="rbf", gamma=g_try)
-                    kr.fit(X_tr, y_fit[tr_i])
-                    mse = float(np.mean((y_fit[va_i] - kr.predict(X_va)) ** 2))
+                    kr.fit(X_tr, y_train)
+                    mse = float(np.mean((y_valid - kr.predict(X_va)) ** 2))
                     if mse < best_mse:
                         best_mse = mse
                         best_g = g_try
@@ -557,31 +599,31 @@ class DistanceWeightedKNNModel(BaseOmniForgeModel):
         y_arr = np.asarray(y)
         n = len(arr)
 
-        if self._requested_k is not None:
-            best_k = min(max(1, int(self._requested_k)), max(1, n - 1))
-        elif n >= 25:
-            tr_i, va_i = _leak_free_val_split(n, y_arr, is_clf=self._is_clf, random_seed=self.random_seed)
+        best_k = min(max(1, int(self._requested_k)) if self._requested_k is not None else 5, max(1, n - 1))
+        tuning = None
+        if self._requested_k is None and n >= 25:
+            tuning = _tuning_arrays(self, arr, y_arr, kwargs, classification=self._is_clf)
+        if tuning is not None:
+            X_train, y_train, X_valid, y_valid = tuning
             sc_in = StandardScaler()
-            X_tr = sc_in.fit_transform(arr[tr_i])
-            X_va = sc_in.transform(arr[va_i])
-            best_k = min(5, max(1, len(tr_i) - 1))
+            X_tr = sc_in.fit_transform(X_train)
+            X_va = sc_in.transform(X_valid)
+            best_k = min(5, max(1, len(X_train) - 1))
             best_score = -float("inf")
             for k in (3, 5, 9, 15):
-                if k >= len(tr_i):
+                if k >= len(X_train):
                     continue
                 if self._is_clf:
                     m = KNeighborsClassifier(n_neighbors=k, weights="distance")
-                    m.fit(X_tr, y_arr[tr_i])
-                    sc = float(f1_score(y_arr[va_i], m.predict(X_va), average="weighted", zero_division=0))
+                    m.fit(X_tr, y_train)
+                    sc = float(f1_score(y_valid, m.predict(X_va), average="weighted", zero_division=0))
                 else:
                     m = KNeighborsRegressor(n_neighbors=k, weights="distance")
-                    m.fit(X_tr, np.asarray(y_arr[tr_i], dtype=float))
-                    sc = _safe_r2(np.asarray(y_arr[va_i], dtype=float), m.predict(X_va))
+                    m.fit(X_tr, np.asarray(y_train, dtype=float))
+                    sc = _safe_r2(np.asarray(y_valid, dtype=float), m.predict(X_va))
                 if sc > best_score:
                     best_score = sc
                     best_k = k
-        else:
-            best_k = min(5, max(1, n - 1))
 
         X_s = self._scaler.fit_transform(arr)
         self.fitted_k_ = int(best_k)
@@ -668,6 +710,62 @@ class IsotonicMonotonicModel(BaseOmniForgeModel):
         return np.asarray(self._estimator.predict(arr[:, self.driver_index_]), dtype=float)
 
 
+def _fit_input_schema(
+    frame: pd.DataFrame, prepare_workbench_inputs: bool,
+) -> tuple[pd.DataFrame, WorkbenchInputPreprocessor | None]:
+    if not prepare_workbench_inputs:
+        return frame, None
+    columns = nonconstant_predictors(frame)
+    if not columns:
+        raise EvaluationError("No nonconstant predictors remain on a non-parametric training partition.")
+    preprocessor = WorkbenchInputPreprocessor(mode="numeric").fit(frame.loc[:, columns])
+    return preprocessor.transform(frame), preprocessor
+
+
+def _selection_score(y: np.ndarray, predictions: np.ndarray, classification: bool) -> tuple[float, float]:
+    if np.shape(predictions) != np.shape(y) or pd.isna(predictions).any():
+        raise EvaluationError("Non-parametric scoring requires one observed prediction per target.")
+    if classification:
+        return (
+            float(f1_score(y, predictions, average="weighted", zero_division=0)),
+            float(accuracy_score(y, predictions)),
+        )
+    actual = np.asarray(y, dtype=float)
+    prediction = np.asarray(predictions, dtype=float)
+    if not np.isfinite(actual).all() or not np.isfinite(prediction).all():
+        raise EvaluationError("Non-parametric scoring requires finite outcomes and predictions.")
+    return _safe_r2(actual, prediction), float(root_mean_squared_error(actual, prediction))
+
+
+def _inner_validation(
+    X: pd.DataFrame, controls: pd.DataFrame, y: np.ndarray, *, config: SplitConfig,
+    classification: bool, prepare_workbench_inputs: bool,
+) -> _ValidationData | None:
+    if len(X) < 20:
+        return None
+    if config.strategy in ("group", "time_series"):
+        try:
+            split = LeakageSafeSplitter(config).split(controls, target_col="outcome")
+        except DataValidationError:
+            return None
+        if split.audit_report is None or not split.audit_report.passed:
+            return None
+        train, valid = split.train_indices, split.test_indices
+    else:
+        train, valid = _leak_free_val_split(
+            len(y), y, is_clf=classification and config.strategy == "stratified", random_seed=config.random_seed,
+        )
+    if len(train) < 2 or len(valid) < 2 or (
+        classification and not np.array_equal(np.unique(y[train]), np.unique(y))
+    ):
+        return None
+    if prepare_workbench_inputs and not nonconstant_predictors(X.iloc[train]):
+        return None
+    X_train, preprocessor = _fit_input_schema(X.iloc[train], prepare_workbench_inputs)
+    X_valid = X.iloc[valid] if preprocessor is None else preprocessor.transform(X.iloc[valid])
+    return _ValidationData(X_train, y[train], X_valid, y[valid])
+
+
 class NonParametricAnalyticalSuite:
     """Benchmarks all Non-Parametric Analytical Models against a Parametric Linear/Logistic reference."""
 
@@ -688,11 +786,18 @@ class NonParametricAnalyticalSuite:
         rbf_gamma: float | None = None,
         X_test: pd.DataFrame | None = None,
         y_test: pd.Series | np.ndarray | None = None,
+        split_strategy: SplitStrategyType = "auto",
+        groups: np.ndarray | None = None,
+        time_values: np.ndarray | None = None,
+        gap: int = 0,
+        prepare_workbench_inputs: bool = False,
     ) -> dict[str, Any]:
         """Fit, cross-validate, and extract mathematical equations for all non-parametric analytical models.
 
-        When an external holdout ``X_test``/``y_test`` pair is provided, cross-validation and model
-        fitting run strictly on ``X``/``y`` and holdout generalization scores are reported separately.
+        Group and time controls describe development rows in predictor order.
+        When ``prepare_workbench_inputs`` is set, each fit learns its own input
+        schema and the final schema is returned with the fitted models.
+        An external holdout is evaluated after CV selection has been frozen.
 
         A failed reference leaves successfully scored candidates inspectable, but produces no
         reference score, lift, or champion. A measured zero reference is still comparable.
@@ -705,15 +810,60 @@ class NonParametricAnalyticalSuite:
         is_clf = task_type in (TaskType.BINARY_CLASSIFICATION, TaskType.MULTICLASS_CLASSIFICATION)
         y_arr = np.asarray(y)
         n = len(X)
+        if n < 5 or y_arr.shape != (n,) or pd.isna(y_arr).any():
+            raise EvaluationError("Non-parametric evaluation needs at least five rows with observed targets.")
+        if isinstance(y, pd.Series) and not X.index.equals(y.index):
+            raise EvaluationError("Non-parametric development predictors and targets must have aligned rows.")
+        if (X_test is None) != (y_test is None):
+            raise EvaluationError("Supply the predictor and outcome holdout together.")
+        if X_test is not None and (
+            not X_test.columns.equals(X.columns) or not len(X_test) or np.asarray(y_test).shape != (len(X_test),)
+            or (isinstance(y_test, pd.Series) and not X_test.index.equals(y_test.index))
+        ):
+            raise EvaluationError("The holdout needs aligned observed outcomes and the development input schema.")
         k_folds = max(2, min(int(cv_folds), 5, n // 4)) if n >= 12 else 2
+        controls = pd.DataFrame({"outcome": y_arr})
+        design = split_strategy
+        if design == "auto":
+            design = "time_series" if time_values is not None else (
+                "group" if groups is not None else ("stratified" if is_clf else "random")
+            )
+        if gap < 0 or (gap and design != "time_series"):
+            raise EvaluationError("A nonnegative embargo is supported for chronological validation.")
+        group_vector = None
+        if design == "group":
+            if groups is None or groups.shape != (n,):
+                raise EvaluationError("Grouped non-parametric validation requires one group per development row.")
+            controls["group"] = pd.Series(groups).astype("string").fillna("__MISSING_GROUP__")
+            group_vector = controls["group"].to_numpy()
+        if design == "time_series" and time_values is not None:
+            if np.shape(time_values) != (n,):
+                raise EvaluationError("Chronological non-parametric validation requires one time per development row.")
+            controls["time"] = time_values
+        config = SplitConfig(
+            strategy=design, cv_folds=k_folds, random_seed=random_seed, gap=gap,
+            group_col="group" if group_vector is not None else None,
+            time_col="time" if "time" in controls else None,
+        )
+        try:
+            splitter, split_groups = LeakageSafeSplitter(config).build_cv_splitter(
+                controls, y_arr, is_classification=is_clf, groups=group_vector,
+            )
+            splits = list(splitter.split(controls, y_arr, split_groups))
+        except (DataValidationError, ValueError) as exc:
+            raise EvaluationError("The requested non-parametric validation split cannot be constructed.") from exc
+        if len(splits) < 2 or any(
+            len(tr_i) < 2 or len(va_i) < 2
+            or (is_clf and (len(np.unique(y_arr[tr_i])) < 2 or not np.isin(y_arr[va_i], y_arr[tr_i]).all()))
+            for tr_i, va_i in splits
+        ):
+            raise EvaluationError("The non-parametric folds need sufficient rows and training coverage of validation labels.")
+        k_folds = len(splits)
         sel = {m.strip().lower() for m in models} if models else None
         bw_val: float | None = float(bandwidth) if bandwidth is not None and bandwidth > 0 else None
         gamma_val: float | None = float(rbf_gamma) if rbf_gamma is not None and rbf_gamma > 0 else None
 
         if is_clf:
-            min_cls = int(pd.Series(y_arr).value_counts().min()) if len(y_arr) > 0 else 0
-            k_folds = min(k_folds, max(2, min_cls)) if min_cls >= 2 else 2
-            splitter: Any = StratifiedKFold(n_splits=k_folds, shuffle=True, random_state=random_seed) if min_cls >= 2 else KFold(n_splits=k_folds, shuffle=True, random_state=random_seed)
             all_clf: list[tuple[str, str, str, Any]] = [
                 ("parametric", "Parametric_LogisticLinear", "Parametric Linear", lambda: _ParametricRefWrapper(is_clf=True, random_seed=random_seed)),
                 ("gam_spline", "NonParametric_SplineGAM_Clf", "Non-Parametric Analytical (B-Spline GAM)", lambda: PenalizedSplineGAMModel(task_type=task_type, n_knots=n_knots, degree=spline_degree, random_seed=random_seed)),
@@ -726,7 +876,6 @@ class NonParametricAnalyticalSuite:
             if len(candidates) == 1:
                 candidates = [(nm, pdg, fac) for _, nm, pdg, fac in all_clf]
         else:
-            splitter = KFold(n_splits=k_folds, shuffle=True, random_state=random_seed)
             all_reg: list[tuple[str, str, str, Any]] = [
                 ("parametric", "Parametric_RidgeLinear", "Parametric Linear", lambda: _ParametricRefWrapper(is_clf=False, random_seed=random_seed)),
                 ("gam_spline", "NonParametric_SplineGAM", "Non-Parametric Analytical (B-Spline GAM)", lambda: PenalizedSplineGAMModel(task_type=TaskType.REGRESSION, n_knots=n_knots, degree=spline_degree, random_seed=random_seed)),
@@ -746,32 +895,40 @@ class NonParametricAnalyticalSuite:
         equations: list[dict[str, Any]] = []
         param_score: float | None = None
 
-        splits = list(splitter.split(X, y_arr if is_clf else None))
+        fold_inputs: list[tuple[_ValidationData, _ValidationData | None]] = []
+        for tr_i, va_i in splits:
+            X_tr, preprocessor = _fit_input_schema(X.iloc[tr_i], prepare_workbench_inputs)
+            X_va = X.iloc[va_i] if preprocessor is None else preprocessor.transform(X.iloc[va_i])
+            inner = _inner_validation(
+                X.iloc[tr_i], controls.iloc[tr_i], y_arr[tr_i], config=config, classification=is_clf,
+                prepare_workbench_inputs=prepare_workbench_inputs,
+            )
+            fold_inputs.append((_ValidationData(X_tr, y_arr[tr_i], X_va, y_arr[va_i]), inner))
+        X_fit, final_preprocessor = _fit_input_schema(X, prepare_workbench_inputs)
+        final_tuning = _inner_validation(
+            X, controls, y_arr, config=config, classification=is_clf,
+            prepare_workbench_inputs=prepare_workbench_inputs,
+        )
+
+        def fit_candidate(model: Any, frame: pd.DataFrame, target: np.ndarray, inner: _ValidationData | None) -> None:
+            if isinstance(model, BaseOmniForgeModel):
+                model.fit(frame, target, tuning_data=inner)
+            else:
+                model.fit(frame, target)
 
         for name, paradigm, factory in candidates:
             fold_primary: list[float] = []
             fold_sec: list[float] = []
             try:
-                for tr_i, va_i in splits:
+                for scope, inner in fold_inputs:
                     m = factory()
-                    m.fit(X.iloc[tr_i], y_arr[tr_i])
-                    preds = m.predict(X.iloc[va_i])
-                    if is_clf:
-                        fold_primary.append(float(f1_score(y_arr[va_i], preds, average="weighted", zero_division=0)))
-                        fold_sec.append(float(accuracy_score(y_arr[va_i], preds)))
-                    else:
-                        yt = np.asarray(y_arr[va_i], dtype=float)
-                        yp = np.asarray(preds, dtype=float)
-                        if not np.isfinite(yt).all() or not np.isfinite(yp).all():
-                            raise EvaluationError(
-                                "Non-finite regression outcomes or predictions.",
-                                suggestions=["Use finite numeric outcomes and verify that all folds can be evaluated."],
-                            )
-                        fold_primary.append(_safe_r2(yt, yp))
-                        fold_sec.append(float(root_mean_squared_error(yt, yp)))
+                    fit_candidate(m, scope.X_train, scope.y_train, inner)
+                    primary, secondary = _selection_score(scope.y_validation, m.predict(scope.X_validation), is_clf)
+                    fold_primary.append(primary)
+                    fold_sec.append(secondary)
 
                 full_model = factory()
-                full_model.fit(X, y_arr)
+                fit_candidate(full_model, X_fit, y_arr, final_tuning)
 
                 mean_p = round(float(np.mean(fold_primary)), 5)
                 std_p = round(float(np.std(fold_primary, ddof=1) if len(fold_primary) > 1 else 0.0), 5)
@@ -792,22 +949,6 @@ class NonParametricAnalyticalSuite:
                     "secondary_metric": "Accuracy" if is_clf else "RMSE",
                     "secondary_score": mean_s,
                 }
-                if X_test is not None and y_test is not None and len(X_test) > 0:
-                    y_te = np.asarray(y_test)
-                    te_preds = full_model.predict(X_test)
-                    if is_clf:
-                        row["holdout_primary_score"] = round(
-                            float(f1_score(y_te, te_preds, average="weighted", zero_division=0)), 5
-                        )
-                        row["holdout_secondary_score"] = round(float(accuracy_score(y_te, te_preds)), 5)
-                    else:
-                        row["holdout_primary_score"] = round(
-                            _safe_r2(np.asarray(y_te, dtype=float), np.asarray(te_preds, dtype=float)), 5
-                        )
-                        row["holdout_secondary_score"] = round(
-                            float(root_mean_squared_error(np.asarray(y_te, dtype=float), np.asarray(te_preds, dtype=float))),
-                            5,
-                        )
                 if hasattr(full_model, "effective_df_"):
                     row["effective_df"] = float(full_model.effective_df_)
                 if hasattr(full_model, "bandwidth_"):
@@ -825,6 +966,24 @@ class NonParametricAnalyticalSuite:
         leaderboard.sort(key=lambda r: float(r["primary_score"]), reverse=True)
         nonparam_best = next((r for r in leaderboard if r["is_nonparametric"]), None)
         comparison_available = param_score is not None and nonparam_best is not None
+        X_holdout: pd.DataFrame | None = None
+        if X_test is not None:
+            try:
+                X_holdout = X_test if final_preprocessor is None else final_preprocessor.transform(X_test)
+            except (EvaluationError, FeatureEngineeringError, ValueError, TypeError) as exc:
+                logger.warning("nonparametric_holdout_schema_failed", error_type=type(exc).__name__)
+        if X_test is not None:
+            holdout_outcomes = np.asarray(y_test)
+            for row in leaderboard:
+                try:
+                    if X_holdout is None:
+                        raise EvaluationError("The fitted input schema could not prepare the holdout.")
+                    model = fitted_models[row["model_name"]]
+                    first, second = _selection_score(holdout_outcomes, model.predict(X_holdout), is_clf)
+                    row.update(holdout_primary_score=round(first, 5), holdout_secondary_score=round(second, 5))
+                except Exception as exc:
+                    row["holdout_status"] = "unavailable"
+                    logger.warning("nonparametric_holdout_score_unavailable", model=row["model_name"], error_type=type(exc).__name__)
         for rank_i, row in enumerate(leaderboard, start=1):
             lift = round(float(row["primary_score"]) - param_score, 5) if param_score is not None else None
             row["rank"] = rank_i
@@ -848,8 +1007,8 @@ class NonParametricAnalyticalSuite:
             if m_obj is not None:
                 eq = ModelEquationExtractor.extract(
                     m_obj,
-                    X_reference=X.iloc[: min(len(X), 400)],
-                    feature_names=list(X.columns),
+                    X_reference=X_fit.iloc[: min(len(X_fit), 400)],
+                    feature_names=list(X_fit.columns),
                     target_name=target_name,
                 )
                 eq_d = eq.model_dump()
@@ -917,6 +1076,18 @@ class NonParametricAnalyticalSuite:
             "linearity_verdict": linearity_verdict,
             "verdict": linearity_verdict,
             "leaderboard": leaderboard,
+            "evaluation": {
+                "selection_partition": "development_cv",
+                "split_strategy": design,
+                "gap": gap,
+                "n_holdout": 0 if X_test is None else len(X_test),
+                "folds": [{
+                    "n_train": len(scope.X_train), "n_validation": len(scope.X_validation),
+                    "n_tuning_train": len(inner.X_train) if inner is not None else 0,
+                    "n_tuning_validation": len(inner.X_validation) if inner is not None else 0,
+                } for scope, inner in fold_inputs],
+                "final_tuning_validation_rows": len(final_tuning.X_validation) if final_tuning is not None else 0,
+            },
             "equations": equations,
             "spline_components": getattr(
                 fitted_models.get("NonParametric_SplineGAM_Clf" if is_clf else "NonParametric_SplineGAM"),
@@ -924,6 +1095,8 @@ class NonParametricAnalyticalSuite:
                 [],
             ),
             "_fitted_models": fitted_models,
+            "_input_preprocessor": final_preprocessor,
+            "_prepared_holdout": X_holdout,
         }
 
 

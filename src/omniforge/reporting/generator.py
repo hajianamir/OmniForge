@@ -10,6 +10,7 @@ import pandas as pd
 
 from omniforge.core.exceptions import ReportingError
 from omniforge.core.logging import get_logger
+from omniforge.evaluation.fairness import fairness_assessment_label
 from omniforge.reporting.charts import ReportChartBuilder
 from omniforge.reporting.exporters import _TABLE_SECTION_MAP, ReportExporters
 from omniforge.reporting.formulas import FormulaRulesCatalog
@@ -378,7 +379,7 @@ class ReportGenerator:
             if model_summary.get("best_score") is not None:
                 kpis[str(model_summary.get("primary_metric", "Model Score"))] = model_summary.get("best_score")
         if fairness_report:
-            kpis["Fairness Gate"] = "PASSED" if fairness_report.get("passed", True) else "FLAGGED"
+            kpis["Fairness Assessment"] = fairness_assessment_label(fairness_report.get("assessment_status"))
         if carbon_report:
             emissions = carbon_report.get("emissions_g_co2eq")
             green = carbon_report.get("green_score")

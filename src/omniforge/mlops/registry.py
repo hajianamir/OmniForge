@@ -336,7 +336,10 @@ class ModelRegistry:
                     model_name=model_name,
                     version=next_ver,
                     fairness_passed=eff_fairness,
-                    evidence_bound=fairness_evidence is not None and fairness_evidence.report.assessment_status is not None,
+                    evidence_bound=(
+                        fairness_evidence is not None and fairness_evidence.report.assessment_status is not None
+                        and fairness_evidence.report.assessed_row_count == fairness_evidence.n_holdout_rows
+                    ),
                     require_fairness_gate=require_fairness_gate,
                     override_reason=override_reason,
                     tags=eff_tags,
@@ -380,6 +383,9 @@ class ModelRegistry:
                     cluster_attribute=fairness_evidence.report.cluster_attribute,
                     n_clusters=fairness_evidence.report.n_clusters,
                     selection_interval_method=fairness_evidence.report.selection_interval_method,
+                    assessed_row_count=fairness_evidence.report.assessed_row_count,
+                    invalid_label_count=fairness_evidence.report.invalid_label_count,
+                    invalid_prediction_count=fairness_evidence.report.invalid_prediction_count,
                 ) if fairness_evidence is not None else None,
                 encrypted_at_rest=encrypt,
                 registered_at=now,
@@ -489,6 +495,11 @@ class ModelRegistry:
             or evidence.artifact_checksum != record.checksum_sha256
             or evidence.passed != record.fairness_passed
             or (evidence.assessment_status is not None and evidence.passed != (evidence.assessment_status == "thresholds_met"))
+            or (evidence.passed and (evidence.invalid_label_count or evidence.invalid_prediction_count))
+            or (evidence.assessed_row_count is not None and (
+                evidence.assessed_row_count > evidence.n_holdout_rows
+                or (evidence.passed and evidence.assessed_row_count != evidence.n_holdout_rows)
+            ))
         ):
             raise MLOpsError("The registry fairness evidence does not match this model version.")
         try:
@@ -498,7 +509,7 @@ class ModelRegistry:
             raise MLOpsError("The model artifact required by its fairness evidence is unavailable.") from exc
         if checksum != evidence.artifact_checksum:
             raise MLOpsError("The model artifact does not match its fairness evidence.")
-        return evidence.assessment_status is not None
+        return evidence.assessment_status is not None and evidence.assessed_row_count == evidence.n_holdout_rows
 
     def rollback_production(
         self,

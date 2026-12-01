@@ -34,6 +34,7 @@ from sklearn.metrics import (
 
 from omniforge.core.exceptions import EvaluationError
 from omniforge.core.tail_risk import empirical_tail_risk
+from omniforge.core.types import TaskType
 from omniforge.core.utils import model_supports_class_probabilities
 
 _EULER_MASCHERONI = 0.5772156649015329
@@ -88,6 +89,110 @@ def validate_class_probabilities(
         positive = proba.ravel()
         proba = np.column_stack((1.0 - positive, positive))
     return proba, class_order, observed_indices
+
+
+def is_classification_model(model: Any) -> bool:
+    """Determine whether a fitted supervised model produces class labels."""
+    task = getattr(model, "task_type", None)
+    if task is not None:
+        return task in (TaskType.BINARY_CLASSIFICATION, TaskType.MULTICLASS_CLASSIFICATION)
+    return getattr(model, "classes_", None) is not None or model_supports_class_probabilities(model)
+
+
+def _validate_model_rows(values: Any, expected_rows: int, expected_index: pd.Index | None) -> None:
+    if isinstance(values, (pd.Series, pd.DataFrame)) and expected_index is not None and not values.index.equals(expected_index):
+        raise EvaluationError("Model output row identities do not match the requested row order.")
+    if len(values) != expected_rows:
+        raise EvaluationError("Model output must contain exactly one result per requested row.")
+
+
+def _observed_label_vector(values: Any) -> np.ndarray:
+    try:
+        labels = np.asarray(values)
+    except (TypeError, ValueError) as exc:
+        raise EvaluationError("Model labels must form a one-dimensional vector.") from exc
+    if labels.ndim != 1 or len(labels) == 0:
+        raise EvaluationError("Model labels must form a non-empty vector with no missing values.")
+    if labels.dtype.kind in "US":
+        text_type = str if labels.dtype.kind == "U" else bytes
+        if not all(isinstance(label, text_type) for label in np.asarray(values, dtype=object)):
+            raise EvaluationError("Text class labels cannot be mixed with other label types.")
+    if any(
+        not pd.api.types.is_scalar(label) or isinstance(label, (complex, np.complexfloating))
+        or (isinstance(label, (float, np.floating)) and not np.isfinite(label))
+        for label in labels
+    ):
+        raise EvaluationError("Model labels must be finite scalar values.")
+    if pd.isna(labels).any():
+        raise EvaluationError("Model labels cannot be missing.")
+    return labels
+
+
+def validate_model_classes(classes: Any) -> np.ndarray:
+    """Return the non-empty, unique label sequence fitted by the classifier."""
+    if classes is None:
+        raise EvaluationError("The fitted classifier does not expose its class labels.")
+    order = _observed_label_vector(classes)
+    try:
+        unique = pd.Index(order).is_unique
+    except TypeError as exc:
+        raise EvaluationError("Fitted class labels must be scalar values.") from exc
+    if not unique:
+        raise EvaluationError("Fitted class labels must be unique.")
+    return order
+
+
+def validate_predicted_labels(
+    values: Any, *, expected_rows: int, classes: Any, expected_index: pd.Index | None = None,
+) -> np.ndarray:
+    """Require one observed label from the fitted class support for each requested row."""
+    labels = _observed_label_vector(values)
+    _validate_model_rows(values, expected_rows, expected_index)
+    order = validate_model_classes(classes)
+    try:
+        label_indices = pd.Index(order).get_indexer(labels)
+    except (TypeError, ValueError) as exc:
+        raise EvaluationError("Predicted labels must be scalar fitted class labels.") from exc
+    if (label_indices < 0).any():
+        raise EvaluationError("The predictions contain a label outside the fitted class support.")
+    return labels
+
+
+def validate_model_probabilities(
+    prediction: Any, *, expected_rows: int, classes: Any, expected_index: pd.Index | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Require a normalized predict_proba matrix in the fitted class-column order."""
+    values, _, _ = _validate_probabilities(prediction)
+    _validate_model_rows(prediction, expected_rows, expected_index)
+    if isinstance(prediction, pd.DataFrame):
+        numeric = all(pd.api.types.is_numeric_dtype(dtype) for dtype in prediction.dtypes)
+    else:
+        numeric = np.asarray(prediction).dtype.kind in "biuf"
+    if not numeric:
+        raise EvaluationError("Model probabilities must be real numeric values.")
+    order = validate_model_classes(classes)
+    if values.ndim != 2 or values.shape[1] != len(order):
+        raise EvaluationError("Model probabilities must have one column per fitted class.")
+    if len(order) == 1 and not np.allclose(values[:, 0], 1.0, atol=1e-6, rtol=0):
+        raise EvaluationError("Each probability row must sum to one.")
+    if isinstance(prediction, pd.DataFrame) and not prediction.columns.equals(pd.Index(order)):
+        raise EvaluationError("Probability column labels do not match the fitted class order.")
+    return values, order
+
+
+def validate_numeric_predictions(
+    values: Any, *, expected_rows: int, expected_index: pd.Index | None = None,
+) -> np.ndarray:
+    """Require one finite real-valued regression prediction per requested row."""
+    raw = _observed_label_vector(values)
+    _validate_model_rows(values, expected_rows, expected_index)
+    try:
+        numeric = np.asarray(raw, dtype=float)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise EvaluationError("Regression predictions must be finite numbers.") from exc
+    if not np.isfinite(numeric).all():
+        raise EvaluationError("Regression predictions must be finite numbers.")
+    return numeric
 
 
 class MetricsEvaluator:

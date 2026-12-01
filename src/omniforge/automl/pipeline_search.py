@@ -148,7 +148,9 @@ class AutoMLPipelineSearch:
         self.cv_folds = max(2, int(cv_folds))
         self.group_col = group_col
         self.time_col = time_col
-        self.gap = max(0, int(gap))
+        self.gap = int(gap)
+        if self.gap < 0:
+            raise AutoMLError("A chronological gap must be nonnegative.")
         self.use_cv_pipeline = use_cv_pipeline
         self.select_k_features = select_k_features
         self.random_seed = random_seed
@@ -323,28 +325,46 @@ class AutoMLPipelineSearch:
         is_clf = task in (TaskType.BINARY_CLASSIFICATION, TaskType.MULTICLASS_CLASSIFICATION)
         primary_metric = "f1_weighted" if is_clf else "rmse"
 
-        # Assemble temporary split frame carrying optional group/time columns so LeakageSafeSplitter audits cleanly
+        # Split-control columns guide evaluation and never become model inputs.
         split_frame = X_work.copy()
-        target_tmp_col = "__uap_automl_target__"
-        split_frame[target_tmp_col] = y_arr
-        eff_group_col = self.group_col
-        eff_time_col = self.time_col
-        if groups is not None and not eff_group_col:
-            eff_group_col = "__uap_automl_group__"
-            split_frame[eff_group_col] = np.asarray(groups)
-        if eff_group_col and eff_group_col in split_frame.columns:
+        if (self.group_col and groups is not None) or (self.time_col and time_values is not None):
+            raise AutoMLError("Supply a split control as either a named column or an aligned vector.")
+        controls = [column for column in (self.group_col, self.time_col) if column is not None]
+        if any(column not in split_frame.columns for column in controls):
+            raise AutoMLError("A named split-control column is absent from the input data.")
+        requested_group = self.group_col is not None or groups is not None or self.split_strategy == "group"
+        requested_time = self.time_col is not None or time_values is not None or self.split_strategy == "time_series"
+        if (
+            requested_group and requested_time
+            or requested_group and self.split_strategy not in {"auto", "group"}
+            or requested_time and self.split_strategy not in {"auto", "time_series"}
+            or self.gap and not requested_time
+        ):
+            raise AutoMLError("Select one compatible grouped or chronological split protocol. Embargo gaps require chronology.")
+
+        def add_split_column(name: str, values: np.ndarray) -> str:
+            if values.shape != (len(split_frame),):
+                raise AutoMLError("Split metadata must supply one value per input row.")
+            while name in split_frame.columns:
+                name += "_"
+            split_frame[name] = values
+            return name
+
+        target_tmp_col = add_split_column("__uap_automl_target__", y_arr)
+        eff_group_col = add_split_column("__uap_automl_group__", np.asarray(groups)) if groups is not None else self.group_col
+        eff_time_col = add_split_column("__uap_automl_time__", np.asarray(time_values)) if time_values is not None else self.time_col
+        if eff_group_col is not None:
+            if split_frame[eff_group_col].isna().any():
+                raise AutoMLError("Grouped evaluation requires observed group membership for each development row.")
             split_frame[eff_group_col] = split_frame[eff_group_col].astype("string")
-        if time_values is not None and not eff_time_col:
-            eff_time_col = "__uap_automl_time__"
-            split_frame[eff_time_col] = np.asarray(time_values)
 
         split_cfg = SplitConfig(
             strategy=self.split_strategy,
             test_size=0.25 if holdout is not None else 0.20,
             val_size=0.0 if holdout is not None else 0.20,
             cv_folds=self.cv_folds,
-            group_col=eff_group_col if (eff_group_col and eff_group_col in split_frame.columns) else None,
-            time_col=eff_time_col if (eff_time_col and eff_time_col in split_frame.columns) else None,
+            group_col=eff_group_col,
+            time_col=eff_time_col,
             gap=self.gap,
             random_seed=self.random_seed,
         )
@@ -376,7 +396,8 @@ class AutoMLPipelineSearch:
             )
         split_cfg = split_cfg.model_copy(update={"strategy": cast(SplitStrategyType, split_res.strategy_used)})
 
-        input_columns = nonconstant_predictors(X_work.iloc[tr_idx])
+        raw_predictors = X_work.drop(columns=controls)
+        input_columns = nonconstant_predictors(raw_predictors.iloc[tr_idx])
         if not input_columns:
             raise AutoMLError("No nonconstant predictors remain on the training partition.")
         X_work = X_work.loc[:, input_columns]
@@ -387,26 +408,12 @@ class AutoMLPipelineSearch:
         y_tr = y_arr[tr_idx]
         y_va = y_arr[va_idx]
 
-        # Extract group vector strictly on the TRAINING partition (tr_idx) so CV & HPO never touch X_va
-        groups_tr: np.ndarray | None = None
-        if split_cfg.group_col and split_cfg.group_col in split_frame.columns:
-            groups_tr = split_frame.iloc[tr_idx][split_cfg.group_col].astype("string").fillna("__MISSING_GROUP__").to_numpy()
-
-        # Sort X_tr chronologically if time_series CV is active (keeping X_va strictly isolated as outer holdout)
-        cv_X = X_tr
+        # Reuse the split's chronological positions, preserving the original
+        # clock precision. Diagnostic CV and HPO start from the declared raw
+        # predictors so their training folds determine the fitted representation.
+        cv_X = raw_predictors.iloc[tr_idx].reset_index(drop=True)
         cv_y = y_tr
-        cv_groups = groups_tr
-        if split_res.strategy_used == "time_series" and split_cfg.time_col and split_cfg.time_col in split_frame.columns:
-            tr_time_col = split_frame.iloc[tr_idx][split_cfg.time_col]
-            order = pd.to_datetime(tr_time_col, errors="coerce", format="mixed")
-            sort_idx = np.argsort(
-                order.to_numpy() if order.notna().sum() >= len(order) * 0.8 else tr_time_col.to_numpy(),
-                kind="mergesort",
-            )
-            cv_X = X_tr.iloc[sort_idx].reset_index(drop=True)
-            cv_y = y_tr[sort_idx]
-            if groups_tr is not None:
-                cv_groups = groups_tr[sort_idx]
+        cv_groups = split_frame.iloc[tr_idx][eff_group_col].to_numpy() if eff_group_col is not None else None
 
         def _score_model(
             model: BaseOmniForgeModel, X_eval: pd.DataFrame = X_va, y_eval: np.ndarray = y_va
@@ -807,6 +814,9 @@ class AutoMLPipelineSearch:
                 "evaluation": {
                     "leaderboard_partition": "validation",
                     "best_score_partition": "test",
+                    "validation_split_strategy": split_res.strategy_used,
+                    "validation_gap": self.gap if split_res.strategy_used == "time_series" else None,
+                    "cv_preprocessing_scope": "fold_training" if cv_summary else None,
                     "test_partition_source": "supplied_holdout" if holdout is not None else "internal_split",
                     "validation_score": round(best_val_score, 6),
                     "test_baseline_score": best_bl_score,

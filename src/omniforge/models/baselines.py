@@ -350,6 +350,7 @@ class BaselineBenchmarkSuite:
         y_val: pd.Series | np.ndarray,
         random_seed: int = 42,
         *,
+        fixed_hyperparameters: bool = False,
         evidence: BaselineEvidence | None = None,
         predictions: dict[str, np.ndarray] | None = None,
     ) -> tuple[dict[str, dict[str, float]], dict[str, BaseOmniForgeModel]]:
@@ -370,7 +371,10 @@ class BaselineBenchmarkSuite:
             role = "naive" if isinstance(model, (DummyClassifierBaseline, DummyRegressorBaseline)) else "strong"
             stage = "fit"
             try:
-                model.fit(X_train, y_train)
+                if fixed_hyperparameters:
+                    model.fit(X_train, y_train, tuning_data=None)
+                else:
+                    model.fit(X_train, y_train)
                 stage = "score"
                 preds = model.predict(X_val)
                 results[model.name] = {
@@ -412,6 +416,7 @@ class BaselineBenchmarkSuite:
         y_val: pd.Series | np.ndarray,
         random_seed: int = 42,
         *,
+        fixed_hyperparameters: bool = False,
         evidence: BaselineEvidence | None = None,
         predictions: dict[str, np.ndarray] | None = None,
     ) -> tuple[dict[str, dict[str, float]], dict[str, BaseOmniForgeModel]]:
@@ -421,7 +426,7 @@ class BaselineBenchmarkSuite:
             DummyRegressorBaseline(strategy="median", random_seed=random_seed),
             DecisionStumpRegressorBaseline(max_depth=2, random_seed=random_seed),
             RidgeLinearBaseline(random_seed=random_seed),
-            LassoLinearBaseline(random_seed=random_seed),
+            LassoLinearBaseline(alpha=0.1 if fixed_hyperparameters else None, random_seed=random_seed),
             PenalizedSplineGAMModel(task_type=TaskType.REGRESSION, random_seed=random_seed),
             NadarayaWatsonKernelModel(task_type=TaskType.REGRESSION, random_seed=random_seed),
             DistanceWeightedKNNModel(task_type=TaskType.REGRESSION, random_seed=random_seed),
@@ -433,7 +438,10 @@ class BaselineBenchmarkSuite:
             role = "naive" if isinstance(model, (DummyClassifierBaseline, DummyRegressorBaseline)) else "strong"
             stage = "fit"
             try:
-                model.fit(X_train, y_train)
+                if fixed_hyperparameters:
+                    model.fit(X_train, y_train, tuning_data=None)
+                else:
+                    model.fit(X_train, y_train)
                 stage = "score"
                 preds = np.asarray(model.predict(X_val), dtype=float)
                 ss_res = float(np.sum((y_true - preds) ** 2))

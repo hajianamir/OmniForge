@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+from omniforge.evaluation.fairness import fairness_assessment_label
 from omniforge.reporting.sections import ALL_SECTION_IDS
 
 
@@ -368,19 +369,26 @@ class NarrativeGenerator:
             bits = []
             bullets = []
             if fairness_report:
-                passed = fairness_report.get("passed", True)
+                status = fairness_report.get("assessment_status")
+                assessment = fairness_assessment_label(status)
                 attr = fairness_report.get("protected_attribute", "sensitive_group")
-                di = fairness_report.get("disparate_impact_ratio", 1.0)
-                eod = fairness_report.get("equalized_odds_diff", 0.0)
-                bits.append(
-                    f"Fairness evaluation across protected attribute '{attr}' returned "
-                    f"{'PASSED' if passed else 'REVIEW REQUIRED'} (Disparate Impact = {di}, Equalized Odds Diff = {eod})."
-                )
-                bullets.append(f"Fairness Gate ({attr}): {'PASSED' if passed else 'FLAGGED'} | DI={di} | EOD={eod}")
-                if not passed:
-                    recommendations.append(
-                        "Apply Kamiran-Calders reweighing or group threshold calibration prior to production release."
+                bits.append(f"Fairness assessment for '{attr}' returned '{assessment}'.")
+                bullets.append(f"Fairness assessment ({attr}): {assessment}")
+                if fairness_report.get("assessed_row_count") is not None:
+                    bullets.append(
+                        f"Assessed rows: {fairness_report['assessed_row_count']} | "
+                        f"Unsupported labels: {fairness_report.get('invalid_label_count', 0)} | "
+                        f"Unsupported predictions: {fairness_report.get('invalid_prediction_count', 0)}"
                     )
+                if status in {"thresholds_met", "threshold_failed"}:
+                    bullets.append(
+                        f"Disparate impact ratio: {fairness_report.get('disparate_impact_ratio')} | "
+                        f"Equalized odds difference: {fairness_report.get('equalized_odds_diff')}"
+                    )
+                if status != "thresholds_met":
+                    recommendations.extend(fairness_report.get("recommendations") or [
+                        "Review fairness evidence before making a deployment decision.",
+                    ])
             if carbon_report:
                 emissions = carbon_report.get("emissions_g_co2eq")
                 energy = carbon_report.get("energy_kwh")
