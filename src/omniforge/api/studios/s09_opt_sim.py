@@ -912,7 +912,8 @@ def s09_twin_control(
 
     initial_state = twin.x.tolist()
     setpoint = np.asarray(req.setpoint, dtype=float) if req.setpoint is not None else None
-    report = controller.run_closed_loop(measurements, setpoint=setpoint)
+    measurement_times = req.dt * np.arange(1, req.n_steps + 1, dtype=float)
+    report = controller.run_closed_loop(measurements, setpoint=setpoint, measurement_times=measurement_times)
     if req.state_mode == "resume" and state.get("uap_digital_twin") is not previous:
         raise HTTPException(status_code=409, detail="The twin changed during this run. Retry with the latest state.")
     state["uap_digital_twin"] = twin
@@ -921,11 +922,18 @@ def s09_twin_control(
 
     result = {
         "twin_control": report.model_dump(),
-        "provenance": {"measurement_source": measurement_source, "state_mode": req.state_mode, "initial_state": initial_state},
+        "provenance": {
+            "measurement_source": measurement_source, "state_mode": req.state_mode, "initial_state": initial_state,
+            "measurement_time_basis": "elapsed_model_time_since_run_start", "sampling_period": req.dt,
+        },
         "twin_dimensions": {"n_x": req.n_x, "n_u": req.n_u},
         "horizon": req.horizon,
         "n_steps_applied": report.n_steps_applied,
         "all_constraints_satisfied": report.all_constraints_satisfied,
+        "constraint_scope": report.constraint_scope,
+        "planned_constraints_satisfied": report.planned_constraints_satisfied,
+        "applied_controls_within_bounds": report.applied_controls_within_bounds,
+        "posterior_states_within_bounds": report.posterior_states_within_bounds,
         "constraint_violations": report.constraint_violations,
         "total_cost": report.total_cost,
         "trajectory_chart": {
@@ -933,6 +941,10 @@ def s09_twin_control(
             "control_history": report.control_history,
             "setpoint": report.setpoint,
             "stage_costs": report.stage_costs,
+            "stage_cost_state": report.stage_cost_state,
+            "measurement_times": measurement_times.tolist(),
+            "prior_states": [step.prior_state for step in report.telemetry],
+            "predicted_states": [step.predicted_state for step in report.telemetry],
         },
     }
     wb = _wb()

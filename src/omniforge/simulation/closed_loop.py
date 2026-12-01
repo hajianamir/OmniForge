@@ -30,6 +30,7 @@ from omniforge.simulation.engines import DigitalTwinEngine
 
 logger = get_logger(__name__)
 MPCFeasibility = Literal["hard_feasible", "soft_state_feasible", "solver_failed"]
+_BOUND_TOLERANCE = 1e-6
 
 
 # --------------------------------------------------------------------------- result models
@@ -51,19 +52,51 @@ class MPCSolveResult:
     feasibility: MPCFeasibility = "solver_failed"
 
 
+class MPCBoundViolation(BaseModel):
+    """Unrounded distance outside one bound, indexed by zero-based component."""
+
+    component: int
+    side: Literal["lower", "upper"]
+    value: float
+    limit: float
+    magnitude: float
+
+
+class MPCStepTelemetry(BaseModel):
+    step: int
+    measurement_time: float
+    prior_state: list[float]
+    predicted_state: list[float]
+    posterior_state: list[float]
+    applied_control: list[float]
+    planned_feasibility: MPCFeasibility
+    predicted_state_violations: list[MPCBoundViolation]
+    posterior_state_violations: list[MPCBoundViolation]
+    applied_control_violations: list[MPCBoundViolation]
+
+
 class TwinControlReport(BaseModel):
     """Closed-loop twin-control session report across all applied steps."""
 
     horizon: int
     n_steps_applied: int
     setpoint: list[list[float]]  # per-step applied setpoints
-    state_trajectory: list[list[float]]  # per-step applied states
+    state_trajectory: list[list[float]]  # per-step posterior state estimates
     control_history: list[list[float]]  # per-step applied controls
     stage_costs: list[float]
     total_cost: float
     all_constraints_satisfied: bool
     constraint_violations: list[str] = Field(default_factory=list)
     step_feasibility: list[MPCFeasibility] = Field(default_factory=list)
+    telemetry: list[MPCStepTelemetry] = Field(default_factory=list)
+    measurement_time_basis: Literal["step_index", "supplied"] = "step_index"
+    bounds: dict[str, list[float | None]] = Field(default_factory=dict)
+    bound_tolerance: float = _BOUND_TOLERANCE
+    stage_cost_state: Literal["prior_state"] = "prior_state"
+    constraint_scope: Literal["planned_horizons_applied_controls_posterior_states"] | None = None
+    planned_constraints_satisfied: bool | None = None
+    applied_controls_within_bounds: bool | None = None
+    posterior_states_within_bounds: bool | None = None
     solved_at: str = Field(default_factory=lambda: __import__("datetime").datetime.now(__import__("datetime").UTC).isoformat())
 
 
@@ -443,11 +476,22 @@ class ClosedLoopMPCController:
         return J
 
     # -- closed-loop simulation ------------------------------------------------
+    @staticmethod
+    def _bound_violations(values: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> list[MPCBoundViolation]:
+        violations = []
+        for component, (value, lo, hi) in enumerate(zip(values, lower, upper, strict=True)):
+            if value < lo - _BOUND_TOLERANCE:
+                violations.append(MPCBoundViolation(component=component, side="lower", value=value, limit=lo, magnitude=lo - value))
+            elif value > hi + _BOUND_TOLERANCE:
+                violations.append(MPCBoundViolation(component=component, side="upper", value=value, limit=hi, magnitude=value - hi))
+        return violations
+
     def run_closed_loop(
         self,
         measurements: np.ndarray | list[np.ndarray],
         setpoint: np.ndarray | None = None,
         *,
+        measurement_times: np.ndarray | None = None,
         state: dict[str, Any] | None = None,
         state_key: str | None = None,
     ) -> TwinControlReport:
@@ -457,63 +501,92 @@ class ClosedLoopMPCController:
         assimilate the measurement via Kalman filter, record trajectory. Returns a
         :class:`TwinControlReport` for charting / audit.
 
+        Consecutive scheduled references populate each predictive horizon. The last
+        reference is carried forward if no further value is scheduled. Optional
+        measurement times are reported as supplied, while dynamics use the twin's
+        existing discrete transition matrices.
+
         When ``state`` and ``state_key`` are supplied, the twin state and controller
         warm-start are checkpointed into ``state[state_key]`` after every step so the
         closed-loop session can be restored across workbench session boundaries via
         :meth:`restore`.
         """
-        meas = [np.asarray(m, dtype=float).ravel() for m in measurements]
+        meas = [
+            self.twin._validated_vector(m, self.twin.H.shape[0], "Measurement").copy()
+            for m in measurements
+        ]
         n_steps = len(meas)
         if n_steps == 0:
             raise SimulationError("At least one measurement is required for closed-loop control.")
 
-        # Build setpoint array: one row per step, padded to horizon with last value.
-        if setpoint is None:
-            setpoint_arr = np.zeros((n_steps, self.n_x), dtype=float)
+        if measurement_times is None:
+            times = np.arange(1, n_steps + 1, dtype=float)
         else:
-            sp = np.asarray(setpoint, dtype=float)
-            if sp.ndim == 1:
-                sp = sp.reshape(1, -1)
-            if sp.shape[0] >= n_steps:
-                setpoint_arr = sp[:n_steps]
-            else:
-                # Tile/ repeat the available setpoints to cover all steps.
-                reps = int(np.ceil(n_steps / sp.shape[0]))
-                setpoint_arr = np.tile(sp, (reps, 1))[:n_steps]
+            times = self.twin._validated_vector(measurement_times, n_steps, "Measurement times")
+            if (np.diff(times) <= 0).any():
+                raise SimulationError("Measurement times must be strictly increasing.")
+
+        # Use all available scheduled references, including those beyond the final measurement.
+        if setpoint is None:
+            schedule = np.zeros((1, self.n_x), dtype=float)
+        else:
+            try:
+                schedule = np.asarray(setpoint, dtype=float)
+            except (TypeError, ValueError) as exc:
+                raise SimulationError("Supply a finite setpoint vector or a nonempty schedule.") from exc
+            if schedule.ndim == 1:
+                schedule = schedule.reshape(1, -1)
+            if schedule.ndim != 2 or not len(schedule) or schedule.shape[1] != self.n_x or not np.isfinite(schedule).all():
+                raise SimulationError(f"Supply a nonempty setpoint schedule with {self.n_x} finite values per row.")
+        references = schedule[np.minimum(np.arange(n_steps + self.horizon - 1), len(schedule) - 1)]
 
         state_traj: list[list[float]] = []
         control_hist: list[list[float]] = []
         stage_costs: list[float] = []
         step_feasibility: list[MPCFeasibility] = []
+        telemetry: list[MPCStepTelemetry] = []
         all_violations: list[str] = []
-        all_satisfied = True
+        planned_ok = True
 
         warm_start = None
         total_cost = 0.0
 
         for t in range(n_steps):
             z_t = self.twin.x.copy()
-            # r_path for this step: broadcast current step's setpoint across horizon.
-            r_path_t = np.tile(setpoint_arr[t], (self.horizon, 1))
+            r_path_t = references[t:t + self.horizon]
 
             solve_res = self.solve(z_t, r_path_t, warm_start=warm_start)
             step_feasibility.append(solve_res.feasibility)
-            if not solve_res.success:
-                all_satisfied = False
-            all_violations.extend(solve_res.constraint_violations)
+            planned_ok &= solve_res.success and not solve_res.constraint_violations
+            all_violations.extend(f"Step {t + 1} planned horizon: {item}" for item in solve_res.constraint_violations)
 
             u_applied = solve_res.optimal_control
             control_hist.append(u_applied.tolist())
 
             # Stage cost at current state vs setpoint.
-            tracking = z_t - setpoint_arr[t]
+            tracking = z_t - references[t]
             stage_cost = float(tracking @ self.Q @ tracking + u_applied @ self.R @ u_applied)
             stage_costs.append(stage_cost)
             total_cost += stage_cost
 
             # Apply control to twin (open-loop prediction), then assimilate measurement.
-            self.twin.assimilate(meas[t], control=u_applied)
-            state_traj.append(self.twin.x.tolist())
+            predicted = self.twin.A @ z_t + self.twin.B @ u_applied
+            posterior = self.twin.assimilate(meas[t], control=u_applied)
+            state_traj.append(posterior.tolist())
+            posterior_violations = self._bound_violations(posterior, self.x_min, self.x_max)
+            control_violations = self._bound_violations(u_applied, self.u_min, self.u_max)
+            telemetry.append(MPCStepTelemetry(
+                step=t + 1, measurement_time=times[t], prior_state=z_t.tolist(), predicted_state=predicted.tolist(),
+                posterior_state=posterior.tolist(), applied_control=u_applied.tolist(),
+                planned_feasibility=solve_res.feasibility,
+                predicted_state_violations=self._bound_violations(predicted, self.x_min, self.x_max),
+                posterior_state_violations=posterior_violations, applied_control_violations=control_violations,
+            ))
+            for quantity, violations in (("posterior state", posterior_violations), ("applied control", control_violations)):
+                all_violations.extend(
+                    f"Step {t + 1} {quantity}[{item.component}]={item.value:.6f} exceeds {item.side} bound "
+                    f"{item.limit:.6f} by {item.magnitude:.6f}" for item in violations
+                )
 
             # Build warm-start for next step: shift control sequence and state trajectory,
             # padding the terminal control/state so warm_start matches H * (n_u + n_x).
@@ -527,17 +600,31 @@ class ClosedLoopMPCController:
             if state is not None and state_key is not None:
                 state[state_key] = self.persist(warm_start=warm_start)
 
+        controls_ok = all(not step.applied_control_violations for step in telemetry)
+        posterior_ok = all(not step.posterior_state_violations for step in telemetry)
+        bounds = {
+            name: [float(value) if np.isfinite(value) else None for value in values]
+            for name, values in (("state_lower", self.x_min), ("state_upper", self.x_max),
+                                 ("control_lower", self.u_min), ("control_upper", self.u_max))
+        }
         return TwinControlReport(
             horizon=self.horizon,
             n_steps_applied=n_steps,
-            setpoint=setpoint_arr.tolist(),
+            setpoint=references[:n_steps].tolist(),
             state_trajectory=state_traj,
             control_history=control_hist,
             stage_costs=stage_costs,
             total_cost=round(total_cost, 6),
-            all_constraints_satisfied=all_satisfied and len(all_violations) == 0,
+            all_constraints_satisfied=planned_ok and controls_ok and posterior_ok,
             constraint_violations=all_violations,
             step_feasibility=step_feasibility,
+            telemetry=telemetry,
+            measurement_time_basis="step_index" if measurement_times is None else "supplied",
+            bounds=bounds,
+            constraint_scope="planned_horizons_applied_controls_posterior_states",
+            planned_constraints_satisfied=planned_ok,
+            applied_controls_within_bounds=controls_ok,
+            posterior_states_within_bounds=posterior_ok,
         )
 
     # -- session persistence ----------------------------------------------------

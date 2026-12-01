@@ -339,10 +339,21 @@ class DigitalTwinEngine:
         self.x = np.asarray(x0, dtype=float).ravel()
         self.P = np.eye(len(self.x), dtype=float)
 
+    @staticmethod
+    def _validated_vector(value: np.ndarray, size: int, label: str) -> np.ndarray:
+        try:
+            vector = np.asarray(value, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise SimulationError(f"{label} must be a vector of {size} finite values.") from exc
+        if vector.shape != (size,) or not np.isfinite(vector).all():
+            raise SimulationError(f"{label} must be a vector of {size} finite values.")
+        return vector
+
     def assimilate(self, measurement: np.ndarray, control: np.ndarray | None = None) -> np.ndarray:
         """Run one Kalman predict-update step assimilating live telemetry into the twin state."""
-        u = np.zeros(self.B.shape[1], dtype=float) if control is None else np.asarray(control, dtype=float).ravel()
-        z = np.asarray(measurement, dtype=float).ravel()
+        n_controls = self.B.shape[1]
+        u = np.zeros(n_controls, dtype=float) if control is None else self._validated_vector(control, n_controls, "Control")
+        z = self._validated_vector(measurement, self.H.shape[0], "Measurement")
 
         # Predict
         x_pred = self.A @ self.x + self.B @ u
@@ -352,11 +363,12 @@ class DigitalTwinEngine:
         y = z - self.H @ x_pred
         S = self.H @ P_pred @ self.H.T + self.R
         K = P_pred @ self.H.T @ np.linalg.pinv(S)
-        self.x = x_pred + K @ y
+        posterior = x_pred + K @ y
         # Joseph stabilized covariance update (Bucy & Joseph 1968): guarantees symmetry & PSD
         ikh = np.eye(len(self.x), dtype=float) - K @ self.H
-        self.P = ikh @ P_pred @ ikh.T + K @ self.R @ K.T
-        self.P = 0.5 * (self.P + self.P.T)
+        posterior_covariance = ikh @ P_pred @ ikh.T + K @ self.R @ K.T
+        self.P = 0.5 * (posterior_covariance + posterior_covariance.T)
+        self.x = posterior
         return self.x.copy()
 
     def simulate_scenario(
