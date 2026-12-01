@@ -426,9 +426,10 @@ export const ForecastFanSVG: React.FC<{
   );
 };
 
-export const HeatmapGrid: React.FC<{ columns: string[]; values: (number | null)[][]; title?: string }> = ({
+export const HeatmapGrid: React.FC<{ columns: string[]; values: (number | null)[][]; pairedCounts?: number[][]; title?: string }> = ({
   columns,
   values,
+  pairedCounts,
   title = 'Correlation Matrix Heatmap',
 }) => {
   if (!columns.length) return null;
@@ -453,8 +454,10 @@ export const HeatmapGrid: React.FC<{ columns: string[]; values: (number | null)[
                 <td style={{ fontWeight: 700 }}>{rowC.slice(0, 16)}</td>
                 {columns.map((colC, c) => {
                   const v = values[r]?.[c];
+                  const n = pairedCounts?.[r]?.[c];
+                  const description = [isFiniteNumber(v) ? null : 'Correlation unavailable', n != null ? `${n} complete pairs` : null].filter(Boolean).join(' · ');
                   return (
-                    <td key={colC} className="mono" title={isFiniteNumber(v) ? undefined : 'Correlation unavailable'} style={{ background: isFiniteNumber(v) ? colorFor(v) : undefined, textAlign: 'center', fontWeight: 600 }}>
+                    <td key={colC} className="mono" title={description || undefined} style={{ background: isFiniteNumber(v) ? colorFor(v) : undefined, textAlign: 'center', fontWeight: 600 }}>
                       {isFiniteNumber(v) ? v.toFixed(2) : '—'}
                     </td>
                   );

@@ -14,6 +14,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -30,7 +31,7 @@ from omniforge.core.performance import (
 )
 from omniforge.core.task_inference import infer_supervised_task
 from omniforge.core.types import ModelStage, Principal, TaskType
-from omniforge.core.utils import sanitize_spreadsheet_frame, to_json_object, to_json_safe
+from omniforge.core.utils import compute_dataframe_checksum, sanitize_spreadsheet_frame, to_json_object, to_json_safe
 from omniforge.data.cleaning import CleaningConfig, DataCleaner
 from omniforge.data.connectors import (
     access_inspect_database,
@@ -68,7 +69,6 @@ from omniforge.ui.state import (
     get_active_split_frames,
     get_all_deleted_records_df,
     get_analysis_dataframe,
-    get_audit_anomaly_dataframe,
     get_audit_only_columns,
     get_dataset_processing_status,
     get_excluded_columns,
@@ -387,6 +387,7 @@ def _state_summary(state: dict[str, Any], session_id: str) -> dict[str, Any]:
             "n_train": lock.get("n_train"),
             "n_test": lock.get("n_test"),
             "cv_folds": lock.get("cv_folds"),
+            "gap": lock.get("gap", 0),
             "test_size": lock.get("test_size"),
             "exact_duplicate_leak_count": (lock.get("audit_report") or {}).get("exact_duplicate_leak_count"),
             "passed": bool((lock.get("audit_report") or {}).get("passed", False))
@@ -1028,6 +1029,23 @@ def _respond_with_quality(
     return _cache_and_respond(state, sid, "s01_quality", {"quality": q_report.model_dump(), "format_audit": fmt})
 
 
+_RAW_SCREENING_COLUMNS_ATTR = "omniforge.raw_screening_columns"
+
+
+def _raw_screening_columns(
+    state: dict[str, Any], frame: pd.DataFrame, raw_frame: pd.DataFrame,
+) -> dict[str, str]:
+    stored = frame.attrs.get(_RAW_SCREENING_COLUMNS_ATTR)
+    if not isinstance(stored, dict):
+        report = state.get("uap_clean_report") or {}
+        stored = report.get("raw_screening_columns")
+        if not isinstance(stored, dict):
+            stored = {active: raw for raw, active in (report.get("renamed_columns") or {}).items()}
+    names = (str(column) for column in frame.columns)
+    sources = {name: stored.get(name, name) for name in names}
+    return {name: source for name, source in sources.items() if source in raw_frame.columns}
+
+
 @router.post("/s01/clean", dependencies=[Depends(require_permission("data:write"))])
 def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
@@ -1195,6 +1213,15 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     rep_dict["mode_used"] = mode
     rep_dict["dropped_constant_columns"] = dropped_const_cols
     rep_dict["renamed_columns"] = renamed_non_trivial
+    raw_frame = state.get("uap_raw_df")
+    if isinstance(raw_frame, pd.DataFrame):
+        sources = {
+            rename_map.get(name, name): source
+            for name, source in _raw_screening_columns(state, df, raw_frame).items()
+            if rename_map.get(name, name) in cleaned.columns
+        }
+        cleaned.attrs[_RAW_SCREENING_COLUMNS_ATTR] = sources
+        rep_dict["raw_screening_columns"] = sources
     audit_only = [rename_map.get(c, c) for c in [*get_audit_only_columns(state, df), *rep_dict["columns_added"]]]
     set_audit_only_columns(cleaned, audit_only)
     mark_unresolved_number_columns(cleaned, [rename_map.get(c, c) for c in unresolved_number_columns(df)])
@@ -1482,6 +1509,64 @@ def _prepare_numeric_feature_frame(
     return work, encoded_cols
 
 
+_SCREENING_PREVIEW_ATTR = "omniforge.screening_preview"
+
+
+def _screening_context(state: dict[str, Any], frame: pd.DataFrame) -> tuple[list[str], list[str], Any]:
+    return get_selected_targets(state, frame), get_excluded_columns(state, frame), state.get("uap_split_lock")
+
+
+def _require_screening_rows(frame: pd.DataFrame) -> None:
+    if not frame.index.is_unique:
+        raise HTTPException(status_code=400, detail="Screening requires unique row identities in the active dataset.")
+
+
+def _bind_screening_preview(
+    state: dict[str, Any],
+    frame: pd.DataFrame,
+    context: tuple[list[str], list[str], Any],
+    preview: pd.DataFrame,
+) -> str:
+    if state.get("uap_df") is not frame or _screening_context(state, frame) != context:
+        raise HTTPException(status_code=409, detail="The study changed while screening. Run a new preview.")
+    preview_id = uuid4().hex
+    preview.attrs[_SCREENING_PREVIEW_ATTR] = {
+        "id": preview_id,
+        "dataset": compute_dataframe_checksum(frame),
+        "study": hashlib.sha256(repr(context).encode("utf-8")).hexdigest(),
+    }
+    return preview_id
+
+
+def _require_screening_preview(
+    state: dict[str, Any], frame: pd.DataFrame, key: str, preview_id: str | None,
+) -> pd.DataFrame:
+    _require_screening_rows(frame)
+    preview = state.get(key)
+    if not isinstance(preview, pd.DataFrame):
+        raise HTTPException(status_code=409 if preview_id else 400, detail="Run a new screening preview before committing.")
+    binding = preview.attrs.get(_SCREENING_PREVIEW_ATTR)
+    study = hashlib.sha256(repr(_screening_context(state, frame)).encode("utf-8")).hexdigest()
+    if (not isinstance(binding, dict) or not preview.index.is_unique or not preview.index.isin(frame.index).all()
+            or (preview_id is not None and preview_id != binding.get("id"))
+            or binding.get("study") != study or binding.get("dataset") != compute_dataframe_checksum(frame)):
+        raise HTTPException(status_code=409, detail="This screening preview is stale. Run a new preview before committing.")
+    return preview
+
+
+def _cluster_choices(labels: pd.Series, active_rows: int) -> list[dict[str, Any]]:
+    return [
+        {
+            "cluster_id": int(cid),
+            "label": "Noise / Outlier Cluster (-1)" if int(cid) == -1 else f"Cluster {int(cid)}",
+            "count": int(count),
+            "pct": round(int(count) / max(active_rows, 1) * 100.0, 2),
+            "is_noise": int(cid) == -1,
+        }
+        for cid, count in labels.value_counts().sort_index().items()
+    ]
+
+
 def _study_predictor_columns(
     df: pd.DataFrame, excluded: set[str], requested: list[str] | None,
 ) -> list[str]:
@@ -1496,11 +1581,13 @@ def _study_predictor_columns(
 def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
-    raw_analysis_df = get_analysis_dataframe(state, _require_df(state))
-    targets = set(get_selected_targets(state, raw_analysis_df))
+    active_df = _require_df(state)
+    _require_screening_rows(active_df)
+    context = _screening_context(state, active_df)
+    df = get_analysis_dataframe(state, active_df)
+    targets = set(get_selected_targets(state, df))
     helper_cols = {"cluster_id", "is_anomaly", "anomaly_score"} | targets
-    df = raw_analysis_df
-    train_df, test_df, lock = get_active_split_frames(state, _require_df(state))
+    train_df, test_df, lock = get_active_split_frames(state, active_df)
     train_df = train_df.loc[:, df.columns]
     if test_df is not None:
         test_df = test_df.loc[:, df.columns]
@@ -1540,10 +1627,8 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
                     k_max=req.k_max,
                 )
                 cur_res = tr_res
-                cur_preview = raw_analysis_df.copy()
-                cur_preview["cluster_id"] = -1
-                cur_preview.loc[train_df.index, "cluster_id"] = cur_res.labels
-                cur_preview.loc[test_df.index, "cluster_id"] = te_labels
+                labels = np.concatenate([cur_res.labels, te_labels])
+                cur_preview = pd.DataFrame({"cluster_id": labels}, index=train_df.index.append(test_df.index))
             else:
                 cur_res = engine.fit_predict_with_profile(
                     df,
@@ -1552,8 +1637,7 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
                     k_min=req.k_min,
                     k_max=req.k_max,
                 )
-                cur_preview = raw_analysis_df.copy()
-                cur_preview["cluster_id"] = cur_res.labels
+                cur_preview = pd.DataFrame({"cluster_id": cur_res.labels}, index=df.index)
 
             sil = float(cur_res.metrics.get("silhouette", -1.0)) if isinstance(cur_res.metrics, dict) else -1.0
             ch = float(cur_res.metrics.get("calinski_harabasz", 0.0)) if isinstance(cur_res.metrics, dict) else 0.0
@@ -1593,23 +1677,7 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
         row["rank"] = rank_i
         row["selected"] = "WINNER" if rank_i == 1 else ""
 
-    state["uap_clustering_result"] = res
-    state["uap_clustering_df"] = preview_df
-    state["uap_s02_cluster_committed"] = False
-
-    # Build exact clickable cluster choices with row counts & percentages from full preview_df
-    vc = preview_df["cluster_id"].value_counts().sort_index()
-    total_n = max(len(preview_df), 1)
-    cluster_choices = [
-        {
-            "cluster_id": int(cid),
-            "label": "Noise / Outlier Cluster (-1)" if int(cid) == -1 else f"Cluster {int(cid)}",
-            "count": int(cnt),
-            "pct": round(int(cnt) / total_n * 100.0, 2),
-            "is_noise": int(cid) == -1,
-        }
-        for cid, cnt in vc.items()
-    ]
+    cluster_choices = _cluster_choices(preview_df["cluster_id"], len(active_df))
 
     scatter = None
     scatter_error = None
@@ -1620,16 +1688,19 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
     else:
         scatter_error = "The clustering result did not include a two-dimensional PCA projection."
 
-    return _cache_and_respond(
-        state,
-        sid,
-        "s02_clustering",
-        {
+    with state.setdefault("_screening_lock", threading.RLock()):
+        preview_id = _bind_screening_preview(state, active_df, context, preview_df)
+        state["uap_clustering_result"] = res
+        state["uap_clustering_df"] = preview_df
+        state["uap_s02_cluster_committed"] = False
+        return _cache_and_respond(state, sid, "s02_clustering", {
+            "preview_id": preview_id,
             "provenance": "PREVIEW_ONLY",
             "mode": mode,
             "algorithm": res.algorithm,
             "n_clusters": res.n_clusters_found,
             "noise_count": res.noise_count,
+            "scored_noise_rows": int(preview_df["cluster_id"].eq(-1).sum()),
             "metrics": res.metrics,
             "auto_k_curve": res.k_selection_curve,
             "cluster_profiles": res.cluster_profiles,
@@ -1638,25 +1709,29 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
             "scatter": scatter,
             "scatter_error": scatter_error,
             "features_used": num_cols,
-        },
-    )
+            "active_rows": len(active_df),
+            "scored_rows": len(preview_df),
+            "scored_train_rows": len(train_df),
+            "scored_test_rows": len(test_df) if test_df is not None else 0,
+            "unscored_rows": len(active_df) - len(preview_df),
+        })
 
 
 @router.post("/s02/clustering/commit", dependencies=[Depends(require_permission("data:write"))])
 def s02_commit_clustering(req: ClusterCommitReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
+    with state.setdefault("_screening_lock", threading.RLock()):
+        return _commit_clustering(state, sid, req)
+
+
+def _commit_clustering(state: dict[str, Any], sid: str, req: ClusterCommitReq) -> dict[str, Any]:
     df = _require_df(state)
-    preview_df = state.get("uap_clustering_df")
-    if not isinstance(preview_df, pd.DataFrame) or "cluster_id" not in preview_df.columns:
-        raise HTTPException(status_code=400, detail="Run clustering preview first before committing.")
+    preview_df = _require_screening_preview(state, df, "uap_clustering_df", req.preview_id)
 
     rows_before = int(len(df))
     work = df.copy()
-    aligned_labels = preview_df["cluster_id"].reindex(work.index)
-    if aligned_labels.isna().all() and len(preview_df) == len(work):
-        aligned_labels = pd.Series(preview_df["cluster_id"].to_numpy(), index=work.index)
-    cluster_series = aligned_labels.fillna(-999999).astype(int)
+    cluster_series = preview_df["cluster_id"].astype("Int64").reindex(work.index)
 
     removed = 0
     if req.mode == "remove_clusters":
@@ -1665,7 +1740,9 @@ def s02_commit_clustering(req: ClusterCommitReq, x_session_id: str | None = Head
                 status_code=400,
                 detail="Select at least one cluster ID to remove before clicking 'Remove Selected Clusters'.",
             )
-        target_ids = [int(x) for x in req.remove_cluster_ids]
+        target_ids = list(dict.fromkeys(req.remove_cluster_ids))
+        if not set(target_ids).issubset(preview_df["cluster_id"].unique()):
+            raise HTTPException(status_code=400, detail="Select cluster IDs assigned in this preview. Unscored rows cannot be removed.")
         drop_mask = cluster_series.isin(target_ids)
         removed_df = work.loc[drop_mask].copy()
         removed = int(len(removed_df))
@@ -1702,8 +1779,8 @@ def s02_commit_clustering(req: ClusterCommitReq, x_session_id: str | None = Head
             work["cluster_id"] = cluster_series.loc[~drop_mask]
         action = f"Removed {removed:,} rows in cluster(s) {target_ids} ({rows_before:,} → {len(work):,})"
     else:
-        work["cluster_id"] = cluster_series.replace(-999999, -1)
-        action = f"Attached cluster_id column to active dataset ({len(work):,} rows)"
+        work["cluster_id"] = cluster_series
+        action = f"Attached cluster IDs to {len(preview_df):,} scored rows"
 
     # Persist Studio 02 committed summary BEFORE stage-aware update_active_dataset so green light NEVER turns off!
     prev_res = state.get("uap_clustering_result")
@@ -1729,22 +1806,7 @@ def s02_commit_clustering(req: ClusterCommitReq, x_session_id: str | None = Head
         preserve_stage="s02_cluster",
         row_index_preserved=True,  # work is filtered from df without resetting its index.
     )
-    # Keep preview_df synchronized with remaining rows so repeated operations stay accurate
-    synced_preview = preview_df.loc[preview_df.index.intersection(work.index)].copy()
-    state["uap_clustering_df"] = synced_preview
-
-    vc_rem = synced_preview["cluster_id"].value_counts().sort_index() if not synced_preview.empty else pd.Series(dtype=int)
-    rem_total = max(len(synced_preview), 1)
-    remaining_choices = [
-        {
-            "cluster_id": int(cid),
-            "label": "Noise / Outlier Cluster (-1)" if int(cid) == -1 else f"Cluster {int(cid)}",
-            "count": int(cnt),
-            "pct": round(int(cnt) / rem_total * 100.0, 2),
-            "is_noise": int(cid) == -1,
-        }
-        for cid, cnt in vc_rem.items()
-    ]
+    remaining_choices = _cluster_choices(cluster_series.reindex(work.index), len(work))
     cached_c = (state.get("uap_studio_results") or {}).get("s02_clustering")
     if isinstance(cached_c, dict):
         updated_cached = dict(cached_c)
@@ -1774,29 +1836,51 @@ def s02_commit_clustering(req: ClusterCommitReq, x_session_id: str | None = Head
 def s02_run_anomaly(req: AnomalyReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
-    raw_audit_df = get_audit_anomaly_dataframe(state, _require_df(state))
-    helper_cols = {"cluster_id", "is_anomaly", "anomaly_score"} | set(get_selected_targets(state, raw_audit_df))
-    train_df, _test_df, lock = get_active_split_frames(state, _require_df(state))
+    active_df = _require_df(state)
+    _require_screening_rows(active_df)
+    context = _screening_context(state, active_df)
+    raw = state.get("uap_raw_df")
+    raw_df = raw if isinstance(raw, pd.DataFrame) and not raw.empty else active_df
+    study_df = get_analysis_dataframe(state, active_df)
+    helper_cols = {"cluster_id", "is_anomaly", "anomaly_score"} | set(get_selected_targets(state, study_df))
+    train_df, test_df, lock = get_active_split_frames(state, active_df)
+    row_id = lock.get("row_id_col") if lock else None
     if lock:
         helper_cols.update(c for c in (lock.get("row_id_col"), lock.get("group_col"), lock.get("time_col")) if isinstance(c, str))
-        row_id = lock.get("row_id_col")
-        if isinstance(row_id, str) and row_id in raw_audit_df and raw_audit_df[row_id].is_unique:
-            train_df = raw_audit_df.loc[raw_audit_df[row_id].isin(train_df[row_id])]
-        elif raw_audit_df.index.is_unique and train_df.index.is_unique and train_df.index.isin(raw_audit_df.index).all():
-            train_df = raw_audit_df.loc[train_df.index]
-        else:
-            raise HTTPException(status_code=400, detail="The raw audit data cannot be aligned with the locked training rows.")
+    if isinstance(row_id, str) and row_id not in raw_df:
+        raise HTTPException(status_code=400, detail="The locked row identity is unavailable in the raw audit dataset.")
+    raw_ids = pd.Index(raw_df[row_id]) if isinstance(row_id, str) else raw_df.index
+    active_ids = pd.Index(active_df[row_id]) if isinstance(row_id, str) else active_df.index
+    if (not raw_ids.is_unique or not active_ids.is_unique or not active_ids.isin(raw_ids).all()):
+        raise HTTPException(status_code=400, detail="Raw audit rows cannot be aligned uniquely with the current study.")
+
+    train_ids = pd.Index(train_df[row_id]) if isinstance(row_id, str) else train_df.index
+    if test_df is None:
+        scored_ids = active_ids
     else:
-        train_df = raw_audit_df
-    if train_df.empty:
-        raise HTTPException(status_code=400, detail="Anomaly detection requires a non-empty training partition.")
-    candidate_cols = _study_predictor_columns(train_df, helper_cols, req.features)
+        test_ids = pd.Index(test_df[row_id]) if isinstance(row_id, str) else test_df.index
+        scored_ids = train_ids.append(test_ids)
+    gap_ids = active_ids[~active_ids.isin(scored_ids)]
+    source_columns = _raw_screening_columns(state, active_df, raw_df)
+    predictors = [
+        name for name in (req.features or list(study_df.columns))
+        if name in study_df and name in source_columns and name not in helper_cols
+    ]
+    if req.features and set(req.features) - set(predictors):
+        raise HTTPException(status_code=400, detail="Choose eligible active predictors available in the raw audit dataset.")
+    predictors = list(dict.fromkeys(predictors))
+    audit_frame = raw_df[[source_columns[name] for name in predictors]].set_axis(predictors, axis=1)
+    audit_frame.index = raw_ids
+    fit_frame = audit_frame.loc[train_ids]
+    candidate_cols = _study_predictor_columns(fit_frame, helper_cols, predictors)
     if not candidate_cols:
         raise HTTPException(status_code=400, detail="Anomaly detection requires at least one observed predictor.")
+    raw_scored_mask = ~raw_ids.isin(gap_ids)
+    raw_scored_ids = raw_ids[raw_scored_mask]
     try:
-        preprocessor = WorkbenchInputPreprocessor(mode="numeric").fit(train_df.loc[:, candidate_cols])
-        X_fit = preprocessor.transform(train_df.loc[:, candidate_cols])
-        X_num = preprocessor.transform(raw_audit_df.loc[:, candidate_cols])
+        preprocessor = WorkbenchInputPreprocessor(mode="numeric").fit(fit_frame.loc[:, candidate_cols])
+        X_fit = preprocessor.transform(fit_frame.loc[:, candidate_cols])
+        X_num = preprocessor.transform(audit_frame.loc[raw_scored_ids, candidate_cols])
     except (FeatureEngineeringError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="The anomaly predictor schema could not be fitted.") from exc
     num_cols = list(X_num.columns)
@@ -1820,7 +1904,7 @@ def s02_run_anomaly(req: AnomalyReq, x_session_id: str | None = Header(default="
             det.fit(X_fit)
             flags = det.predict(X_num)
             scores = det.score_samples(X_num)
-            is_anom = (flags == -1) if np.any(flags == -1) else (flags == 1)
+            is_anom = flags == 1
             detector_comparison.append(
                 {
                     "detector": m_name,
@@ -1840,33 +1924,40 @@ def s02_run_anomaly(req: AnomalyReq, x_session_id: str | None = Header(default="
 
     if selected_flags is None or selected_scores is None:
         raise HTTPException(status_code=400, detail="None of the requested anomaly detectors could evaluate this data.")
-    preview = raw_audit_df.copy()
-    preview["is_anomaly"] = selected_flags
-    preview["anomaly_score"] = selected_scores
-    state["uap_anomaly_df"] = preview
-    state["uap_anomaly_meta"] = {
-        "method": chosen_method,
-        "mode": mode,
-        "contamination": req.contamination,
-        "n_anomalies": int(selected_flags.sum()),
-        "detector_comparison": detector_comparison,
-    }
-    state["uap_s02_anomaly_committed"] = False
+    scores_by_id = pd.DataFrame({"is_anomaly": selected_flags, "anomaly_score": selected_scores}, index=raw_scored_ids)
+    scored_active = active_ids.isin(scored_ids)
+    preview = scores_by_id.loc[active_ids[scored_active]].set_axis(active_df.index[scored_active])
+    active_eligible_anomalies = int(preview["is_anomaly"].sum())
 
     x_col = num_cols[0]
     y_col = num_cols[1] if len(num_cols) > 1 else num_cols[0]
     scatter = compact_scatter_payload(
         X_num[x_col].to_numpy(),
         X_num[y_col].to_numpy() if y_col != x_col else selected_scores,
-        groups=preview["is_anomaly"].to_numpy(),
+        groups=selected_flags,
         max_points=5000,
     )
-    top_anoms = preview.loc[preview["is_anomaly"] == 1].sort_values("anomaly_score", ascending=False).head(50)
-    return _cache_and_respond(
-        state,
-        sid,
-        "s02_anomaly",
-        {
+    raw_eligible = raw_scored_ids.isin(active_ids)
+    display_cols = [name for name in study_df.columns if name in source_columns]
+    raw_scored = raw_df.loc[:, [source_columns[name] for name in display_cols]].iloc[raw_scored_mask]
+    raw_scored.columns = display_cols
+    top_anoms = raw_scored.assign(
+        is_anomaly=selected_flags, anomaly_score=selected_scores, active_removal_eligible=raw_eligible,
+    ).loc[selected_flags == 1].nlargest(50, "anomaly_score")
+    with state.setdefault("_screening_lock", threading.RLock()):
+        preview_id = _bind_screening_preview(state, active_df, context, preview)
+        state["uap_anomaly_df"] = preview
+        state["uap_anomaly_meta"] = {
+            "method": chosen_method,
+            "mode": mode,
+            "contamination": req.contamination,
+            "n_anomalies": int(selected_flags.sum()),
+            "active_eligible_anomalies": active_eligible_anomalies,
+            "detector_comparison": detector_comparison,
+        }
+        state["uap_s02_anomaly_committed"] = False
+        return _cache_and_respond(state, sid, "s02_anomaly", {
+            "preview_id": preview_id,
             "provenance": "PREVIEW_ONLY",
             "mode": mode,
             "method": chosen_method,
@@ -1877,30 +1968,35 @@ def s02_run_anomaly(req: AnomalyReq, x_session_id: str | None = Header(default="
             "y_axis": y_col if y_col != x_col else "anomaly_score",
             "scatter": scatter,
             "top_anomalies": top_anoms.to_dict(orient="records"),
-        },
-    )
+            "features_used": candidate_cols,
+            "active_rows": len(active_df),
+            "raw_rows": len(raw_df),
+            "scored_raw_rows": len(raw_scored_ids),
+            "scored_active_rows": len(preview),
+            "unscored_active_rows": len(active_df) - len(preview),
+            "active_eligible_anomalies": active_eligible_anomalies,
+            "removed_raw_anomalies": int(selected_flags.sum()) - active_eligible_anomalies,
+        })
 
 
 @router.post("/s02/anomaly/commit", dependencies=[Depends(require_permission("data:write"))])
 def s02_commit_anomaly(req: AnomalyCommitReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
+    with state.setdefault("_screening_lock", threading.RLock()):
+        return _commit_anomaly(state, sid, req)
+
+
+def _commit_anomaly(state: dict[str, Any], sid: str, req: AnomalyCommitReq) -> dict[str, Any]:
     df = _require_df(state)
-    anom_df = state.get("uap_anomaly_df")
-    if not isinstance(anom_df, pd.DataFrame) or "is_anomaly" not in anom_df.columns:
-        raise HTTPException(status_code=400, detail="Run anomaly detection preview first.")
+    anom_df = _require_screening_preview(state, df, "uap_anomaly_df", req.preview_id)
     rows_before = int(len(df))
     work = df.copy()
-    aligned_anom = anom_df["is_anomaly"].reindex(work.index)
-    aligned_score = anom_df["anomaly_score"].reindex(work.index)
-    if aligned_anom.isna().all() and len(anom_df) == len(work):
-        aligned_anom = pd.Series(anom_df["is_anomaly"].to_numpy(), index=work.index)
-        aligned_score = pd.Series(anom_df["anomaly_score"].to_numpy(), index=work.index)
-    is_anom_ser = aligned_anom.fillna(0).astype(int)
-    score_ser = aligned_score.fillna(0.0).astype(float)
+    is_anom_ser = anom_df["is_anomaly"].astype("Int64").reindex(work.index)
+    score_ser = anom_df["anomaly_score"].reindex(work.index)
     removed = 0
     if req.mode == "remove_anomalies":
-        drop_mask = is_anom_ser == 1
+        drop_mask = is_anom_ser.eq(1).fillna(False)
         if rows_before > 0 and drop_mask.all():
             raise HTTPException(status_code=400, detail="Anomaly removal would leave an empty dataset.")
         removed_df = work.loc[drop_mask].copy()
@@ -1929,7 +2025,7 @@ def s02_commit_anomaly(req: AnomalyCommitReq, x_session_id: str | None = Header(
     else:
         work["is_anomaly"] = is_anom_ser
         work["anomaly_score"] = score_ser
-        action = "Attached is_anomaly & anomaly_score to active dataset"
+        action = f"Attached anomaly flags and scores to {len(anom_df):,} scored rows"
 
     state["uap_s02_anomaly_committed"] = True
     state["uap_s02_last_anomaly_deleted"] = removed
@@ -1950,7 +2046,9 @@ def s02_commit_anomaly(req: AnomalyCommitReq, x_session_id: str | None = Header(
         preserve_stage="s02_anomaly",
         row_index_preserved=True,  # work is filtered from df without resetting its index.
     )
-    state["uap_anomaly_df"] = anom_df.loc[anom_df.index.intersection(work.index)].copy()
+    historical_scores = anom_df.loc[anom_df.index.isin(work.index)].copy()
+    historical_scores.attrs.pop(_SCREENING_PREVIEW_ATTR, None)
+    state["uap_anomaly_df"] = historical_scores
     cached_a = (state.get("uap_studio_results") or {}).get("s02_anomaly")
     if isinstance(cached_a, dict):
         updated_a = dict(cached_a)

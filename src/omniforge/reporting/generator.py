@@ -171,6 +171,11 @@ class ReportGenerator:
             enabled_list = list(selected_sections)
         else:
             enabled_list = list(ALL_SECTION_IDS)
+        appendix = include_tables and include_dataset_appendix and df is not None and not df.empty
+        if "dataset_appendix" in enabled_list:
+            enabled_list = [section for section in enabled_list if section != "dataset_appendix"]
+        if appendix:
+            enabled_list.append("dataset_appendix")
         enabled = set(enabled_list)
 
         # Normalize dataset summary automatically if df provided
@@ -281,9 +286,9 @@ class ReportGenerator:
                     assembled_tables[tname] = trows
 
             # 6. Optional Dataset Summary Statistics Appendix
-            if include_dataset_appendix and df is not None and not df.empty:
+            if appendix and df is not None:
                 assembled_tables["Dataset_Summary_Statistics"] = _compute_dataset_summary_stats(df)
-                assembled_tables["Active_Dataset_Sample"] = df.head(20).to_dict(orient="records")
+                assembled_tables["Active_Dataset_Sample"] = df.head(min(20, max_table_rows)).to_dict(orient="records")
 
         # Render charts automatically if enabled
         chart_dicts: list[dict[str, Any]] = []
@@ -340,6 +345,14 @@ class ReportGenerator:
             future_predictions_summary=future_predictions_summary,
             decision_summary=decision_summary,
         )
+        if appendix:
+            nar["sections"].append({
+                "section_id": "dataset_appendix",
+                "heading": "Dataset Summary Appendix",
+                "category": "Data & Statistics",
+                "body": "Descriptive statistics and an example row sample from the report dataset.",
+                "bullets": [],
+            })
 
         # Build normalized KPIs dictionary
         kpis: dict[str, Any] = {}

@@ -6,6 +6,7 @@ import { DelimitedNumberImport } from '../components/DelimitedNumberImport';
 import { StudioHelpButton, type HandbookSectionId } from '../components/HelpGuideModal';
 import { LiveChartGenerator } from '../components/LiveChartGenerator';
 import { MathEquationCard, type EquationEntry } from '../components/MathEquation';
+import { RelationshipResults } from '../components/RelationshipResults';
 import { ModeBar, type ExecutionMode } from '../components/ModeBar';
 import type {
   AdvancedMiningResponse,
@@ -17,6 +18,7 @@ import type {
   ExcelSheetsResponse,
   IngestResponse,
   QualityResponse,
+  RelationshipResponse,
   SampleCatalogItem,
   SampleCatalogResponse,
   SQLInspectResponse,
@@ -67,15 +69,7 @@ export const ProvenancePill: React.FC<{ ws: WorkspaceState }> = ({ ws }) => {
 // Studio 01 — Multi-Source Data Ingestion, Auto Defect Audit & Full Cleaning
 // ============================================================================
 export const Studio00Ingestion: React.FC<StudioProps> = (props) => {
-  const [relData, setRelData] = useState<{
-    n_rows: number;
-    n_cols: number;
-    target?: string | null;
-    targets?: string[];
-    target_relationships?: Array<{ feature: string; target: string; pearson: number; spearman: number; dcor: number; relationship_type: string }>;
-    pairs: Array<{ feature_a: string; feature_b: string; pearson: number; spearman: number; dcor: number; relationship_type: string }>;
-    correlation_matrix?: { columns?: string[]; values?: (number | null)[][] };
-  } | null>(null);
+  const [relData, setRelData] = useState<RelationshipResponse | null>(null);
   const [relBusy, setRelBusy] = useState(false);
   const [relErr, setRelErr] = useState<string | null>(null);
   const relationshipRequest = useRef(0);
@@ -122,127 +116,7 @@ export const Studio00Ingestion: React.FC<StudioProps> = (props) => {
             </button>
           </div>
           {relErr && <div className="alert alert-error">{relErr}</div>}
-          {relData && ((relData.target_relationships?.length ?? 0) > 0 || relData.pairs.length > 0) && (
-            <div className="grid-2" style={{ marginBottom: 14 }}>
-              {(relData.target_relationships?.length ?? 0) > 0 && (
-                <BarChartSVG
-                  title={`Target Correlation Profile (${(relData.targets && relData.targets.length > 0 ? relData.targets.join(', ') : relData.target) || 'Target'})`}
-                  items={(relData.target_relationships || []).slice(0, 14).map((tr) => ({
-                    label: tr.feature,
-                    value: Number(tr.pearson) || 0,
-                    color: tr.pearson >= 0 ? '#38bdf8' : '#f87171',
-                  }))}
-                  height={195}
-                />
-              )}
-              {relData.pairs.length > 0 && (
-                <BarChartSVG
-                  title="Top Pairwise Nonlinear / Linear Dependency (max |r|, dCor)"
-                  items={relData.pairs.slice(0, 12).map((p) => ({
-                    label: `${p.feature_a}×${p.feature_b}`,
-                    value: Math.max(Math.abs(Number(p.pearson) || 0), Number(p.dcor) || 0),
-                    color: '#34d399',
-                  }))}
-                  height={195}
-                />
-              )}
-            </div>
-          )}
-          {relData?.correlation_matrix && (relData.correlation_matrix.columns?.length ?? 0) > 1 && (
-            <div style={{ marginBottom: 14 }}>
-              <HeatmapGrid
-                title="Studio 00 Variable Association Matrix"
-                columns={relData.correlation_matrix.columns || []}
-                values={relData.correlation_matrix.values || []}
-              />
-            </div>
-          )}
-          {relData && (relData.target_relationships?.length ?? 0) === 0 && relData.pairs.length === 0 && (
-            <div style={{ color: 'var(--text-muted)', fontSize: 12.5 }}>
-              Need at least 2 active columns and 5 non-empty paired rows to compute variable relationship charts.
-            </div>
-          )}
-          {relData && relData.target_relationships && relData.target_relationships.length > 0 && (
-            <div style={{ marginBottom: 14, overflowX: 'auto' }}>
-              <div style={{ fontWeight: 700, fontSize: 12.5, marginBottom: 6, color: '#38bdf8' }}>
-                Variable Relationships with Target{(relData.targets?.length ?? 0) > 1 ? 's' : ''} ({(relData.targets && relData.targets.length > 0 ? relData.targets.join(', ') : relData.target)}) — {relData.target_relationships.length} pairs
-              </div>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Feature</th>
-                    <th>Target</th>
-                    <th>Pearson r</th>
-                    <th>Spearman ρ</th>
-                    <th>dCor</th>
-                    <th>Relationship Type</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {relData.target_relationships.map((tr, idx) => (
-                    <tr key={idx}>
-                      <td><strong>{tr.feature}</strong></td>
-                      <td>{tr.target}</td>
-                      <td>{tr.pearson.toFixed(4)}</td>
-                      <td>{tr.spearman.toFixed(4)}</td>
-                      <td>{tr.dcor.toFixed(4)}</td>
-                      <td><span className="badge">{tr.relationship_type}</span></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {relData && relData.pairs.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {relData.pairs.slice(0, 8).map((p, idx) => (
-                  <div key={idx} style={{ fontSize: 12 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 2 }}>
-                      <span><strong>{p.feature_a}</strong> ↔ <strong>{p.feature_b}</strong></span>
-                      <span className="badge">{p.relationship_type}</span>
-                    </div>
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                      <span style={{ width: 70, color: '#94a3b8' }}>|r|={Math.abs(p.pearson).toFixed(2)}</span>
-                      <div style={{ flex: 1, height: 8, background: 'rgba(148,163,184,0.2)', borderRadius: 4, overflow: 'hidden' }}>
-                        <div style={{ width: `${Math.min(100, Math.abs(p.pearson) * 100)}%`, height: '100%', background: '#38bdf8' }} />
-                      </div>
-                      <span style={{ width: 75, color: '#94a3b8' }}>dCor={p.dcor.toFixed(2)}</span>
-                      <div style={{ flex: 1, height: 8, background: 'rgba(148,163,184,0.2)', borderRadius: 4, overflow: 'hidden' }}>
-                        <div style={{ width: `${Math.min(100, p.dcor * 100)}%`, height: '100%', background: '#34d399' }} />
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-              <div style={{ overflowX: 'auto' }}>
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Feature A</th>
-                      <th>Feature B</th>
-                      <th>Pearson r</th>
-                      <th>Spearman ρ</th>
-                      <th>Distance Corr (dCor)</th>
-                      <th>Relationship Type</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {relData.pairs.map((p, idx) => (
-                      <tr key={idx}>
-                        <td>{p.feature_a}</td>
-                        <td>{p.feature_b}</td>
-                        <td>{p.pearson}</td>
-                        <td>{p.spearman}</td>
-                        <td>{p.dcor}</td>
-                        <td>{p.relationship_type}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
+          {relData && <RelationshipResults result={relData} />}
         </div>
       )}
     </div>
@@ -945,6 +819,7 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
   const [scaler, setScaler] = useState('standard');
   const clRes = studioCache.s02_clustering ?? null;
   const [selectedDropClusters, setSelectedDropClusters] = useState<number[]>([]);
+  const clusterHistorical = Boolean(clRes?.committed_action || clRes?.provenance === 'COMMITTED' || clRes?.historical || ws.historical_result_keys?.includes('s02_clustering'));
   const [attachAfterDrop, setAttachAfterDrop] = useState(false);
 
   // Anomaly state
@@ -952,6 +827,8 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
   const [anomMethod, setAnomMethod] = useState('isolation_forest');
   const [contam, setContam] = useState(0.05);
   const anRes = studioCache.s02_anomaly ?? null;
+  const eligibleAnomalies = anRes?.active_eligible_anomalies ?? anRes?.n_anomalies;
+  const anomalyHistorical = Boolean(anRes?.committed_action || anRes?.committed_mode || anRes?.provenance === 'COMMITTED' || anRes?.historical || ws.historical_result_keys?.includes('s02_anomaly'));
 
   // Data Mining Lab state
   const [mineMode, setMineMode] = useState<ExecutionMode>('complete');
@@ -1004,6 +881,7 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
         mode,
         remove_cluster_ids: mode === 'remove_clusters' ? selectedDropClusters : [],
         attach_cluster_id: attachAfterDrop,
+        preview_id: clRes?.preview_id,
       });
       onSync(res.state);
       if (res.result) {
@@ -1041,7 +919,7 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
   const commitAnomaly = async (mode: 'attach' | 'remove_anomalies') => {
     setBusy(true); setErr(null); setMsg(null);
     try {
-      const res = await apiPost<AnomalyCommitResponse>('/api/workbench/s02/anomaly/commit', { mode });
+      const res = await apiPost<AnomalyCommitResponse>('/api/workbench/s02/anomaly/commit', { mode, preview_id: anRes?.preview_id });
       onSync(res.state);
       if (res.result) {
         setStudioResult('s02_anomaly', { ...res.result, state: res.state });
@@ -1169,11 +1047,15 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
             <div className="card">
               <div className="card-title">
                 <span>Clustering Preview — Winner: {clRes.algorithm} ({clRes.n_clusters} clusters, {clRes.noise_count} noise pts)</span>
-                <span className="badge badge-accent">Silhouette = {Number(clRes.metrics?.silhouette ?? 0).toFixed(4)}</span>
+                <span className="badge badge-accent">Silhouette = {clRes.metrics?.silhouette?.toFixed(4) ?? 'unavailable'}</span>
               </div>
-              {clRes.committed_action && (
+              {clRes.active_rows != null && (
+                <p>Scored {clRes.scored_rows} of {clRes.active_rows} active rows ({clRes.scored_train_rows} training, {clRes.scored_test_rows} test). Unscored rows: {clRes.unscored_rows}. Unscored rows retain a blank cluster ID.</p>
+              )}
+              {!clusterHistorical && !clRes.preview_id && <p role="status">Run clustering again to apply changes from a verified preview.</p>}
+              {clusterHistorical && (
                 <div className="alert alert-warn" role="status">
-                  This chart, its counts and metrics show the original pre-commit preview. Cluster choices below reflect remaining rows.
+                  {clRes.committed_action || clRes.provenance === 'COMMITTED' ? 'This chart, its counts and metrics show the original pre-commit preview.' : 'This cluster preview belongs to a previous study.'} Run clustering again before applying changes.
                 </div>
               )}
 
@@ -1204,9 +1086,11 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
                         type="button"
                         data-cluster-id={c.cluster_id}
                         className={`cluster-choice-card ${checked ? 'selected' : ''}`}
+                        disabled={busy || !clRes.preview_id || clusterHistorical}
+                        aria-pressed={checked}
                         onClick={() => toggleDropCluster(c.cluster_id)}
                       >
-                        <input type="checkbox" readOnly checked={checked} />
+                        <span aria-hidden="true">{checked ? '☑' : '☐'}</span>
                         <div>
                           <div style={{ fontWeight: 700, fontSize: 12.5 }}>{c.label}</div>
                           <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{Number(c.count).toLocaleString()} rows ({c.pct}%)</div>
@@ -1218,16 +1102,16 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
                 <div className="row" style={{ gap: 10 }}>
                   <button
                     className="btn btn-danger"
-                    disabled={busy || selectedDropClusters.length === 0}
+                    disabled={busy || !clRes.preview_id || clusterHistorical || selectedDropClusters.length === 0}
                     onClick={() => commitClustering('remove_clusters')}
                   >
                     Remove Selected Clusters ({selectedDropRows.toLocaleString()} rows)
                   </button>
-                  <button className="btn btn-success" disabled={busy} onClick={() => commitClustering('attach')}>
+                  <button className="btn btn-success" disabled={busy || !clRes.preview_id || clusterHistorical} onClick={() => commitClustering('attach')}>
                     Attach cluster_id Column to Dataset
                   </button>
                   <label className="row" style={{ gap: 5, fontSize: 12 }}>
-                    <input type="checkbox" checked={attachAfterDrop} onChange={(e) => setAttachAfterDrop(e.target.checked)} />
+                    <input type="checkbox" disabled={busy || !clRes.preview_id || clusterHistorical} checked={attachAfterDrop} onChange={(e) => setAttachAfterDrop(e.target.checked)} />
                     Keep cluster_id on remaining rows after deletion
                   </label>
                 </div>
@@ -1277,13 +1161,17 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
               <div className="card-title">
                 <span>Detected Anomalies: {anRes.n_anomalies} ({anRes.anomaly_rate_pct}%) · Method: {anRes.method}</span>
                 <div className="row">
-                  <button className="btn btn-success btn-sm" disabled={busy || anRes.committed_mode === 'remove_anomalies'} onClick={() => commitAnomaly('attach')}>Attach is_anomaly &amp; Score</button>
-                  <button className="btn btn-danger btn-sm" disabled={busy || anRes.committed_mode === 'remove_anomalies'} onClick={() => commitAnomaly('remove_anomalies')}>Remove {anRes.n_anomalies} Anomalies</button>
+                  <button className="btn btn-success btn-sm" disabled={busy || !anRes.preview_id || anomalyHistorical} onClick={() => commitAnomaly('attach')}>Attach is_anomaly &amp; Score</button>
+                  <button className="btn btn-danger btn-sm" disabled={busy || !anRes.preview_id || anomalyHistorical || !eligibleAnomalies} onClick={() => commitAnomaly('remove_anomalies')}>Remove {eligibleAnomalies ?? 0} Anomalies</button>
                 </div>
               </div>
-              {anRes.committed_action && (
+              {anRes.active_eligible_anomalies != null && (
+                <p>{anRes.active_eligible_anomalies} flagged active rows eligible for removal. Raw anomalies: {anRes.n_anomalies} of {anRes.scored_raw_rows ?? anRes.raw_rows} scored source rows ({anRes.raw_rows} source rows total). Previously removed flagged rows: {anRes.removed_raw_anomalies}. Scored active rows: {anRes.scored_active_rows} of {anRes.active_rows}. Unscored active rows: {anRes.unscored_active_rows}.</p>
+              )}
+              {!anomalyHistorical && !anRes.preview_id && <p role="status">Run screening again to apply changes from a verified preview.</p>}
+              {anomalyHistorical && (
                 <div className="alert alert-warn" role="status">
-                  This chart and its anomaly counts show the original pre-commit preview. Run screening again for the current dataset.
+                  {anRes.committed_action || anRes.provenance === 'COMMITTED' ? 'This chart and its anomaly counts show the original pre-commit preview.' : 'This anomaly preview belongs to a previous study.'} Run screening again for the current dataset.
                 </div>
               )}
               {(anRes.detector_comparison?.length ?? 0) > 1 && (

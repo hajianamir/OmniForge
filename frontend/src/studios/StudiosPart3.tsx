@@ -47,6 +47,8 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
 
   // Graph
   const [linkMethod, setLinkMethod] = useState('ensemble_rrf');
+  const [graphSource, setGraphSource] = useState('');
+  const [graphTarget, setGraphTarget] = useState('');
   const [edgeOp, setEdgeOp] = useState('hadamard');
   const graphRes = studioCache.s09_graph ?? null;
 
@@ -57,10 +59,16 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
   const [recItemColumn, setRecItemColumn] = useState('');
   const [recRatingColumn, setRecRatingColumn] = useState('');
   const [recUserId, setRecUserId] = useState('');
-  const studyColumns = ws.columns.filter((col) => !ws.excluded_columns.includes(col));
+  const studyColumns = ws.columns.filter((col) => !ws.excluded_columns.includes(col) && !ws.audit_only_columns?.includes(col));
+  const numericStudyColumns = ws.numeric_columns.filter((col) => studyColumns.includes(col));
+  const source = studyColumns.includes(graphSource) ? graphSource : '';
+  const target = studyColumns.includes(graphTarget) ? graphTarget : '';
   const survRes = studioCache.s09_survival ?? null;
-  const [durCol, setDurCol] = useState(ws.numeric_columns[0] || '');
-  const [evtCol, setEvtCol] = useState(ws.numeric_columns[1] || ws.numeric_columns[0] || '');
+  const [durationChoice, setDurCol] = useState('');
+  const [eventChoice, setEvtCol] = useState('');
+  const durCol = numericStudyColumns.includes(durationChoice) ? durationChoice : numericStudyColumns[0] ?? '';
+  const eventOptions = numericStudyColumns.filter((col) => col !== durCol);
+  const evtCol = eventOptions.includes(eventChoice) ? eventChoice : eventOptions[0] ?? '';
 
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -99,6 +107,8 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
     setBusy(true); setErr(null);
     try {
       setStudioResult('s09_graph', await apiPost<GraphResponse>('/api/workbench/s09/graph', {
+        source_col: source || null,
+        target_col: target || null,
         link_method: linkMethod,
         edge_operator: edgeOp,
         run_supervised: true,
@@ -227,6 +237,18 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
       {tab === 'graph' && (
         <div className="card">
           <div className="row" style={{ marginBottom: 14 }}>
+            <label className="field">Source column
+              <select value={source} onChange={(e) => setGraphSource(e.target.value)}>
+                <option value="">Auto-detect</option>
+                {studyColumns.map((col) => <option key={col} disabled={col === target}>{col}</option>)}
+              </select>
+            </label>
+            <label className="field">Destination column
+              <select value={target} onChange={(e) => setGraphTarget(e.target.value)}>
+                <option value="">Auto-detect</option>
+                {studyColumns.map((col) => <option key={col} disabled={col === source}>{col}</option>)}
+              </select>
+            </label>
             <label className="field">Topological Link Scorer
               <select value={linkMethod} onChange={(e) => setLinkMethod(e.target.value)}>
                 <option value="ensemble_rrf">RRF Multi-Method Ensemble</option>
@@ -247,17 +269,18 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
                 <option value="average">Average ((u + v)/2)</option>
               </select>
             </label>
-            <button className="btn btn-primary" disabled={busy} onClick={runGraph}>
+            <button className="btn btn-primary" disabled={busy || !ws.has_dataset || studyColumns.length < 2 || Boolean(source) !== Boolean(target) || Boolean(source && source === target)} onClick={runGraph}>
               {busy ? <span className="spinner" /> : null} Run Full Link Prediction Suite
             </button>
           </div>
 
+          {Boolean(source) !== Boolean(target) && <p role="status">Choose both edge columns or set both to auto-detect.</p>}
           {graphRes && (
             <>
               <div className="kpi-grid">
                 <div className="kpi-card"><div className="kpi-label">Nodes / Edges</div><div className="kpi-value">{graphRes.structure?.n_nodes} / {graphRes.structure?.n_edges}</div></div>
-                <div className="kpi-card"><div className="kpi-label">Supervised Link ROC-AUC</div><div className="kpi-value">{Number(graphRes.supervised_link_prediction?.metrics?.roc_auc ?? 0).toFixed(4)}</div></div>
-                <div className="kpi-card"><div className="kpi-label">Neural VGAE ROC-AUC</div><div className="kpi-value">{Number(graphRes.neural_gae_link_prediction?.metrics?.roc_auc ?? 0).toFixed(4)}</div></div>
+                <div className="kpi-card"><div className="kpi-label">Supervised Link ROC-AUC</div><div className="kpi-value">{graphRes.supervised_link_prediction?.metrics?.roc_auc?.toFixed(4) ?? 'Unavailable'}</div></div>
+                <div className="kpi-card"><div className="kpi-label">Neural VGAE ROC-AUC</div><div className="kpi-value">{graphRes.neural_gae_link_prediction?.metrics?.roc_auc?.toFixed(4) ?? 'Unavailable'}</div></div>
                 <div className="kpi-card"><div className="kpi-label">Max K-Core / Bridges</div><div className="kpi-value">{graphRes.structure?.max_k_core} / {graphRes.structure?.n_bridges}</div></div>
               </div>
               <NetworkGraphSVG
@@ -344,19 +367,21 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
         <div className="card">
           <div className="row" style={{ marginBottom: 12 }}>
             <label className="field">Duration Column
-              <select value={durCol} onChange={(e) => setDurCol(e.target.value)}>{(ws.numeric_columns.length ? ws.numeric_columns : ws.columns).map((c) => <option key={c} value={c}>{c}</option>)}</select>
+              <select value={durCol} onChange={(e) => setDurCol(e.target.value)}>{numericStudyColumns.map((c) => <option key={c} value={c}>{c}</option>)}</select>
             </label>
             <label className="field">Event Column
-              <select value={evtCol} onChange={(e) => setEvtCol(e.target.value)}>{(ws.numeric_columns.length ? ws.numeric_columns : ws.columns).map((c) => <option key={c} value={c}>{c}</option>)}</select>
+              <select value={evtCol} onChange={(e) => setEvtCol(e.target.value)}>{eventOptions.map((c) => <option key={c} value={c}>{c}</option>)}</select>
             </label>
-            <button className="btn btn-primary" disabled={busy || !ws.has_dataset} onClick={async () => {
+            <button className="btn btn-primary" disabled={busy || !durCol || !evtCol} onClick={async () => {
               setBusy(true); setErr(null);
-              const cols = ws.numeric_columns.length ? ws.numeric_columns : ws.columns;
-              try { setStudioResult('s09_survival', await apiPost<SurvivalResponse>('/api/workbench/s09/survival', { duration_col: durCol || cols[0], event_col: evtCol || cols[1] || cols[0] })); } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
+              try { setStudioResult('s09_survival', await apiPost<SurvivalResponse>('/api/workbench/s09/survival', { duration_col: durCol, event_col: evtCol })); } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
             }}>Fit Kaplan-Meier &amp; CoxPH</button>
           </div>
+          {numericStudyColumns.length < 2 && <p>Survival analysis requires two numeric study columns.</p>}
           {survRes && (
             <>
+              {survRes.n_input_rows != null && <p>Included {survRes.n_samples} of {survRes.n_input_rows} rows · {survRes.n_events} events · {survRes.n_censored} censored.</p>}
+              {survRes.note && <p>{survRes.note}</p>}
               <div className="grid-2" style={{ marginBottom: 12 }}>
                 {(survRes.km_curve?.length ?? 0) > 0 && (
                   <LineSeriesSVG
@@ -584,7 +609,8 @@ export const Studio12Reporting: React.FC<StudioProps> = ({ ws, onSync, studioCac
   const [author, setAuthor] = useState('OmniForge Enterprise Analytics');
   const [catalog, setCatalog] = useState<ReportSection[]>([]);
   const [presets, setPresets] = useState<Record<string, string[]>>({});
-  const [selectedSections, setSelectedSections] = useState<string[]>([]);
+  const [sectionSelection, setSelectedSections] = useState<string[] | null>(null);
+  const selectedSections = sectionSelection ?? [];
   const [includeCharts, setIncludeCharts] = useState(true);
   const [includeTables, setIncludeTables] = useState(true);
   const [includeAppendix, setIncludeAppendix] = useState(true);
@@ -599,13 +625,16 @@ export const Studio12Reporting: React.FC<StudioProps> = ({ ws, onSync, studioCac
         const secs = res.sections || [];
         setCatalog(secs);
         setPresets(res.presets || {});
-        setSelectedSections((prev) => (prev.length ? prev : secs.filter((s) => s.default_on !== false).map((s) => s.key ?? '')));
+        setSelectedSections((prev) => prev ?? secs.filter((s) => s.default_on !== false).map((s) => s.key ?? ''));
       })
       .catch(() => {});
   }, [ws.n_rows, ws.active_model_name, ws.supervisory_status]);
 
   const toggleSection = (key: string) => {
-    setSelectedSections((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
+    setSelectedSections((prev) => {
+      const sections = prev ?? [];
+      return sections.includes(key) ? sections.filter((k) => k !== key) : [...sections, key];
+    });
   };
 
   const applyPreset = (keys: string[]) => {
@@ -618,7 +647,7 @@ export const Studio12Reporting: React.FC<StudioProps> = ({ ws, onSync, studioCac
       const res = await apiPost<CompiledReportResponse>('/api/workbench/s12/compile', {
         title,
         author,
-        selected_sections: selectedSections.length ? selectedSections : null,
+        selected_sections: sectionSelection,
         include_charts: includeCharts,
         include_tables: includeTables,
         include_dataset_appendix: includeAppendix,

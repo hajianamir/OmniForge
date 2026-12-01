@@ -20,7 +20,7 @@ const supervisory = {
   history: [{ source: 'test batch' }],
 };
 const initialResults = () => ({
-  s02_clustering: { algorithm: 'kmeans', n_clusters: 2, noise_count: 0, metrics: { silhouette: 0.5 }, cluster_choices: [], scatter },
+  s02_clustering: { preview_id: '00000000000000000000000000000001', algorithm: 'kmeans', n_clusters: 2, noise_count: 0, metrics: { silhouette: 0.5 }, cluster_choices: [], scatter },
   s02_mining: { manifold: { method: 'SVD', total_explained_pct: 68.5, x_label: 'SVD Component 1', y_label: 'SVD Component 2', scatter } },
   s04_eda: eda(1),
   s05_select: { mode: 'auto', selected_features: ['alpha'], rankings: [{ feature: 'alpha', score: 0.8, selected: true }] },
@@ -36,7 +36,7 @@ function workspace(results: Results) {
     session_id: 'browser-test', platform: { name: 'OmniForge', version: '4.0.0' },
     has_dataset: true, dataset_name: 'example.csv', dataset_source: 'test', n_rows: 100, n_cols: 3,
     raw_rows: 100, raw_cols: 3, columns: ['alpha', 'beta', 'target'], numeric_columns: ['alpha', 'beta', 'target'], categorical_columns: [],
-    targets: ['target'], primary_target: 'target', excluded_columns: [] as string[], analysis_cols_count: 3,
+    targets: ['target'], primary_target: 'target', excluded_columns: [] as string[], audit_only_columns: [] as string[], analysis_cols_count: 3,
     can_undo: false, processing_status: {}, cached_result_keys: Object.keys(results), split_lock: null,
     total_deleted_rows: 0, format_audit_issues: 0, active_model_name: 'test-model', active_model_metrics: {},
     active_feature_cols: ['alpha', 'beta'], available_models_count: 1, supervisory_status: 'NORMAL',
@@ -272,7 +272,7 @@ test('committed cluster preview is labelled historical immediately and after rel
 
 test('committed anomaly chart keeps original counts and historical label after reload', async ({ page }) => {
   const backend = new MockWorkbench({
-    s02_anomaly: { method: 'mad', n_anomalies: 2, anomaly_rate_pct: 2, scatter },
+    s02_anomaly: { preview_id: '00000000000000000000000000000002', method: 'mad', n_anomalies: 2, anomaly_rate_pct: 2, scatter },
   });
   await backend.install(page);
   await page.goto('/');
@@ -298,7 +298,7 @@ for (const mode of ['legacy-invalidated', 'explicit-null'] as const) {
     test(`${kind} commit does not resurrect a server-invalidated preview (${mode})`, async ({ page }) => {
       const result = kind === 'clustering'
         ? { s02_clustering: initialResults().s02_clustering }
-        : { s02_anomaly: { method: 'mad', n_anomalies: 2, anomaly_rate_pct: 2, scatter } };
+        : { s02_anomaly: { preview_id: '00000000000000000000000000000002', method: 'mad', n_anomalies: 2, anomaly_rate_pct: 2, scatter } };
       const backend = new MockWorkbench(result);
       backend.commitResponseMode = mode;
       await backend.install(page);
@@ -369,6 +369,7 @@ test('a delayed cache response cannot resurrect charts invalidated by a scope ch
 test('relationship charts refresh on workspace replacement and ignore stale responses', async ({ page }) => {
   const backend = new MockWorkbench({});
   const relationships = (pearson: number) => ({
+    scope: { columns_considered: ['alpha','target'], columns_omitted: [], pairs_considered: 1, pairs_returned: 0, target_pairs_considered: 1, target_pairs_returned: 1, min_pair_rows: 5, distance_correlation_cap: 400, distance_correlation_selection: 'seeded uniform' },
     target: 'target', targets: ['target'], pairs: [],
     target_relationships: [{ feature: 'alpha', target: 'target', pearson, spearman: 0.3, dcor: 0.4, relationship_type: 'linear' }],
   });
@@ -798,4 +799,85 @@ test('a DAG response cannot clear the Studio 06 leaderboard or disable launch', 
   await expect(leaderboard).toBeVisible();
   await expect(launch).toBeEnabled();
   await expect(page.getByLabel('Time Budget (sec)')).toHaveValue('67');
+});
+
+test('mixed associations show their own measures, unavailable reasons and paired populations', async ({ page }) => {
+  const backend = new MockWorkbench({});
+  backend.relationshipResult = {
+    scope: { columns_considered: ['phase','energy','serial'], columns_omitted: ['extra'], pairs_considered: 3, pairs_returned: 2,
+      target_pairs_considered: 0, target_pairs_returned: 0, min_pair_rows: 5, distance_correlation_cap: 400, distance_correlation_selection: 'seeded uniform' },
+    unresolved_number_columns: ['serial'], target_relationships: [], pairs: [
+      { feature_a: 'phase', feature_b: 'energy', association_metric: 'eta_squared', association_value: 0.75, eta_squared: 0.75,
+        pearson: null, dcor: null, relationship_type: 'Numeric variation across groups', n_complete: 17, n_used: 17, dcor_n: 0 },
+      { feature_a: 'energy', feature_b: 'serial', association_metric: null, association_value: null, pearson: null, dcor: null,
+        relationship_type: 'Unavailable', n_complete: 2, n_used: 0, dcor_n: 0, reason: 'Insufficient complete pairs.' },
+    ],
+  };
+  await backend.install(page);
+  await page.goto('/');
+  const table = page.getByRole('table', { name: 'Pairwise variable relationships' });
+  await expect(table.getByRole('row').nth(1).getByText('0.7500')).toHaveCount(2);
+  await expect(table.getByText('Insufficient complete pairs.')).toBeVisible();
+  await expect(table.getByText('0.0000')).toHaveCount(0);
+  await expect(page.getByText('Unresolved numeric formats: serial')).toBeVisible();
+  backend.relationshipResult = { pairs: [{ feature_a: 'a', feature_b: 'b', pearson: 0.99 }], target_relationships: [] };
+  await page.getByRole('button', { name: 'Analyze Data Relationships (Chart & Table)' }).click();
+  await expect(page.getByText('Historical relationship results', { exact: false })).toBeVisible();
+  await expect(table).toHaveCount(0);
+});
+
+test('cluster gaps stay outside noise choices and anomaly removal submits the shown preview', async ({ page }) => {
+  const backend = new MockWorkbench({
+    s02_clustering: { preview_id: '00000000000000000000000000000003', algorithm:'dbscan', n_clusters: 1, noise_count: 1, metrics:{silhouette:null},
+      active_rows: 9, scored_rows: 7, scored_train_rows: 5, scored_test_rows: 2, unscored_rows: 2,
+      cluster_choices:[{cluster_id:-1, label:'Noise', count:1, pct:14.29},{cluster_id:0,label:'Cluster 0',count:6,pct:85.71}] },
+    s02_anomaly: { preview_id:'00000000000000000000000000000004', n_anomalies: 7, anomaly_rate_pct: 35, raw_rows: 22, scored_raw_rows: 20, active_rows: 13,
+      scored_active_rows: 10, unscored_active_rows: 3, removed_raw_anomalies: 5, active_eligible_anomalies: 2 },
+  });
+  await backend.install(page);
+  await page.goto('/');
+  await openStudio(page,'02');
+  await expect(page.getByText('Silhouette = unavailable')).toBeVisible();
+  await expect(page.getByText('Unscored rows: 2.',{exact:false})).toBeVisible();
+  await expect(page.locator('[data-cluster-id]')).toHaveCount(2);
+  await page.getByRole('button', { name:/2\. Anomaly Detection Screening/ }).click();
+  await expect(page.getByText('Raw anomalies: 7 of 20 scored source rows', {exact:false})).toBeVisible();
+  const request = page.waitForRequest((req) => req.url().endsWith('/s02/anomaly/commit'));
+  await page.getByRole('button',{name:'Remove 2 Anomalies'}).click();
+  expect((await request).postDataJSON()).toEqual({mode:'remove_anomalies',preview_id:'00000000000000000000000000000004'});
+});
+
+test('unverified cluster and anomaly previews cannot mutate active rows', async ({ page }) => {
+  const backend = new MockWorkbench({ s02_clustering:{algorithm:'kmeans'}, s02_anomaly:{n_anomalies:1} });
+  await backend.install(page);
+  await page.goto('/');
+  await openStudio(page,'02');
+  await expect(page.getByRole('button',{name:'Attach cluster_id Column to Dataset'})).toBeDisabled();
+  await page.getByRole('button',{name:/2\. Anomaly Detection Screening/}).click();
+  await expect(page.getByRole('button',{name:'Remove 1 Anomalies'})).toBeDisabled();
+});
+
+test('graph and survival selectors use active study roles after exclusions', async ({ page }) => {
+  const backend = new MockWorkbench({});
+  backend.state = {...backend.state, columns:['hidden','audit','duration','event','label'], numeric_columns:['hidden','audit','duration','event'],
+    excluded_columns:['hidden'], audit_only_columns:['audit'] };
+  await backend.install(page);
+  await page.goto('/');
+  await openStudio(page,'09');
+  await page.getByRole('button',{name:'Graph Link Prediction & ML'}).click();
+  const source = page.getByRole('combobox', {name:/^Source column/i});
+  await expect(source.locator('option')).toHaveText(['Auto-detect','duration','event','label']);
+  await source.selectOption('label');
+  const graph = page.getByRole('button',{name:'Run Full Link Prediction Suite'});
+  await expect(graph).toBeDisabled();
+  await page.getByLabel('Destination column').selectOption('event');
+  const graphRequest = page.waitForRequest((req) => req.url().endsWith('/s09/graph'));
+  await graph.click();
+  expect((await graphRequest).postDataJSON()).toMatchObject({source_col:'label',target_col:'event'});
+  await page.getByRole('button',{name:'Survival Analysis', exact:true}).click();
+  await expect(page.getByLabel('Duration Column').locator('option')).toHaveText(['duration','event']);
+  await expect(page.getByLabel('Event Column').locator('option')).toHaveText(['event']);
+  const survival = page.waitForRequest((req) => req.url().endsWith('/s09/survival'));
+  await page.getByRole('button',{name:'Fit Kaplan-Meier & CoxPH'}).click();
+  expect((await survival).postDataJSON()).toMatchObject({duration_col:'duration',event_col:'event'});
 });

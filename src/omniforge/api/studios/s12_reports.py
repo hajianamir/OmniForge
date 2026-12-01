@@ -16,7 +16,7 @@ from omniforge.api.auth import require_permission
 from omniforge.api.studios.schemas import ReportCompileReq, wb_cache_and_respond
 from omniforge.core.performance import downsample_table_for_plot
 from omniforge.core.utils import to_json_object
-from omniforge.reporting import REPORT_PRESETS, REPORT_SECTIONS_CATALOG, ReportGenerator
+from omniforge.reporting import REPORT_PRESETS, REPORT_SECTIONS_CATALOG, ReportGenerator, compute_raw_vs_processed_diff
 
 router = APIRouter(tags=["workbench-s12"])
 
@@ -85,16 +85,21 @@ def s12_report_catalog(x_session_id: str | None = Header(default="default")) -> 
 
 
 def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dict[str, Any]:
-    df = _wb()._require_df(state)
+    wb = _wb()
+    active_df = wb._require_df(state)
+    df = wb.get_analysis_dataframe(state, active_df)
+    omitted = set(active_df.columns) - set(df.columns)
     raw_df = state.get("uap_raw_df")
-    quality = state.get("uap_quality")
+    # Workspace quality describes the full active dataset. A scoped report
+    # profiles its own columns without replacing the workspace quality result.
+    quality = state.get("uap_quality") if df is active_df else None
     if quality is None:
-        quality = _wb().DataQualityProfiler().profile(df)
-        state["uap_quality"] = quality
+        quality = wb.DataQualityProfiler().profile(df)
     q_dict: dict[str, Any] = to_json_object(
         quality.model_dump() if hasattr(quality, "model_dump") else quality
     )
-    targets = _wb().get_selected_targets(state, df)
+    targets = wb.get_selected_targets(state, df)
+    study_targets = tuple(targets)
     modeling = state.get("uap_automl")
     model_name = state.get("uap_active_model_name")
     metrics = state.get("uap_active_model_metrics") or {}
@@ -121,6 +126,20 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
         for entry in state.get("uap_lineage") or [] if isinstance(entry, dict)
     ]
     gen = ReportGenerator()
+    selected_set = set(req.selected_sections if req.selected_sections is not None else [s.section_id for s in REPORT_SECTIONS_CATALOG])
+    report_df = downsample_table_for_plot(df, max_rows=15_000)
+    raw_chart_df = None
+    raw_vs_processed = None
+    if isinstance(raw_df, pd.DataFrame):
+        sources = wb._raw_screening_columns(state, active_df, raw_df)
+        excluded_sources = {source for name, source in sources.items() if name in omitted}
+        chart_sources = {name: source for name, source in sources.items() if name not in omitted and source not in excluded_sources}
+        if chart_sources:
+            raw_chart_df = raw_df.loc[:, list(chart_sources.values())].set_axis(list(chart_sources), axis="columns")
+        if "data_exclusions" in selected_set:
+            # Compare complete row populations for the forensic audit, excluding
+            # the original source columns of study exclusions even after renaming.
+            raw_vs_processed = compute_raw_vs_processed_diff(raw_df.drop(columns=list(excluded_sources)), df)
     payload = gen.build_report(
         title=req.title,
         author=req.author,
@@ -133,6 +152,8 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
             "dataset_name": state.get("uap_dataset_name") or "Active Dataset",
             "n_rows": len(df),
             "n_columns": df.shape[1],
+            "missing_cells": int(df.isna().sum().sum()),
+            "processing_mode": "Active study scope",
             "target_columns": ", ".join(targets),
         },
         quality_report=q_dict,
@@ -140,8 +161,9 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
         fairness_report=state.get("uap_fairness_result"),
         analyses_performed=lineage,
         exclusions=state.get("uap_exclusions"),
-        df=downsample_table_for_plot(df, max_rows=15_000),
-        raw_df=downsample_table_for_plot(raw_df, max_rows=15_000) if isinstance(raw_df, pd.DataFrame) else None,
+        df=report_df,
+        raw_df=downsample_table_for_plot(raw_chart_df, max_rows=15_000) if raw_chart_df is not None else None,
+        raw_vs_processed=raw_vs_processed,
         target_columns=targets,
         cleaning_report=state.get("uap_clean_report"),
         diagnostics_report=state.get("uap_diag_report"),
@@ -160,7 +182,6 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
     )
 
     # Enrich payload with Task 33 sections/tables when selected (Intake Audit, Data Mining, Hypothesis Battery, Supervisory Alarms)
-    selected_set = set(req.selected_sections or [s.section_id for s in REPORT_SECTIONS_CATALOG])
     tables = payload.setdefault("tables", {})
     sections = payload.setdefault("sections", [])
 
@@ -288,6 +309,20 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
                 }
             )
 
+    if (
+        state.get("uap_df") is not active_df
+        or tuple(state.get("uap_targets") or ()) != study_targets
+        or omitted != (set(wb.get_excluded_columns(state, active_df)) | set(wb.get_audit_only_columns(state, active_df)))
+    ):
+        raise HTTPException(status_code=409, detail="The study scope changed while compiling. Compile the report again.")
+    if not omitted and state.get("uap_quality") is None:
+        state["uap_quality"] = quality
+    payload["study_scope"] = {
+        "study_rows": len(df),
+        "study_columns": df.shape[1],
+        "omitted_columns": len(omitted),
+        "derived_table_and_chart_rows": len(report_df),
+    }
     state["uap_report_payload"] = payload
     return cast(dict[str, Any], payload)
 
@@ -350,6 +385,7 @@ def s12_compile_report(req: ReportCompileReq, x_session_id: str | None = Header(
             "table_previews": table_previews,
             "n_charts": len(payload.get("charts") or []),
             "chart_previews": chart_previews,
+            "study_scope": payload["study_scope"],
         },
     )
 
@@ -360,6 +396,10 @@ def s12_export_report(fmt: str, x_session_id: str | None = Header(default="defau
     payload = state.get("uap_report_payload")
     if payload is None:
         payload = _compile_report_payload(state, ReportCompileReq())
+    elif "study_scope" not in payload:
+        active_df = _wb()._require_df(state)
+        if _wb().get_analysis_dataframe(state, active_df) is not active_df:
+            raise HTTPException(status_code=409, detail="Compile this saved report again to apply the current study scope.")
     ext_map = {
         "docx": (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
         "pdf": (".pdf", "application/pdf"),

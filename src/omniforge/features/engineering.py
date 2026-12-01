@@ -64,6 +64,7 @@ class _FittedFeatureState:
     group_agg_defaults: dict[str, float] = field(default_factory=dict)
     column_medians: dict[str, float] = field(default_factory=dict)
     output_columns: list[str] = field(default_factory=list)
+    derived_sources: dict[str, tuple[str, ...]] = field(default_factory=dict)
     train_row_count: int = 0
     time_origin_ns: float | None = None
     time_step_ns: float | None = None
@@ -278,6 +279,12 @@ class FeatureEngineeringPipeline:
         eff_offset = self._state.train_row_count if fourier_offset is None else int(fourier_offset)
         return self._transform_internal(X, apply_scaling=True, fit_medians=False, fourier_offset=eff_offset)
 
+    def derived_feature_sources(self) -> dict[str, tuple[str, ...]]:
+        """Return fitted source columns for generated tabular features."""
+        if not self._is_fitted:
+            raise FeatureEngineeringError("Fit the feature pipeline before reading its generated feature sources.")
+        return dict(getattr(self._state, "derived_sources", {}))
+
     def fit_transform(self, X: pd.DataFrame, y: pd.Series | np.ndarray | None = None) -> pd.DataFrame:
         """Fit pipeline on ``X`` (and optional ``y``) and return leak-free OOF-encoded training features."""
         self.fit(X, y)
@@ -311,6 +318,11 @@ class FeatureEngineeringPipeline:
         out = pd.DataFrame(index=X.index)
         excluded = set(self.config.exclude_columns)
 
+        def derived(name: str, values: Any, *sources: str) -> None:
+            out[name] = values
+            if fit_medians:
+                self._state.derived_sources[name] = sources
+
         # Preserve excluded columns as-is when present
         for col in self.config.exclude_columns:
             if col in X.columns:
@@ -342,18 +354,20 @@ class FeatureEngineeringPipeline:
                     if col in X.columns
                     else pd.Series(pd.NaT, index=X.index, dtype="datetime64[ns]")
                 )
-                out[f"{col}_year"] = dt.dt.year.fillna(0).astype(np.int32)
-                out[f"{col}_month"] = dt.dt.month.fillna(1).astype(np.int16)
-                out[f"{col}_day"] = dt.dt.day.fillna(1).astype(np.int16)
-                out[f"{col}_dayofweek"] = dt.dt.day_of_week.fillna(0).astype(np.int16)
-                out[f"{col}_dayofyear"] = dt.dt.day_of_year.fillna(1).astype(np.int16)
-                out[f"{col}_quarter"] = dt.dt.quarter.fillna(1).astype(np.int16)
-                out[f"{col}_is_weekend"] = (dt.dt.day_of_week >= 5).fillna(False).astype(np.int8)
+                derived(f"{col}_year", dt.dt.year.fillna(0).astype(np.int32), col)
+                derived(f"{col}_month", dt.dt.month.fillna(1).astype(np.int16), col)
+                derived(f"{col}_day", dt.dt.day.fillna(1).astype(np.int16), col)
+                derived(f"{col}_dayofweek", dt.dt.day_of_week.fillna(0).astype(np.int16), col)
+                derived(f"{col}_dayofyear", dt.dt.day_of_year.fillna(1).astype(np.int16), col)
+                derived(f"{col}_quarter", dt.dt.quarter.fillna(1).astype(np.int16), col)
+                derived(f"{col}_is_weekend", (dt.dt.day_of_week >= 5).fillna(False).astype(np.int8), col)
                 if self.config.add_cyclical_time:
-                    out[f"{col}_month_sin"] = np.sin(2.0 * np.pi * out[f"{col}_month"] / 12.0)
-                    out[f"{col}_month_cos"] = np.cos(2.0 * np.pi * out[f"{col}_month"] / 12.0)
-                    out[f"{col}_dow_sin"] = np.sin(2.0 * np.pi * out[f"{col}_dayofweek"] / 7.0)
-                    out[f"{col}_dow_cos"] = np.cos(2.0 * np.pi * out[f"{col}_dayofweek"] / 7.0)
+                    month_angle = 2.0 * np.pi * out[f"{col}_month"] / 12.0
+                    day_angle = 2.0 * np.pi * out[f"{col}_dayofweek"] / 7.0
+                    derived(f"{col}_month_sin", np.sin(month_angle), col)
+                    derived(f"{col}_month_cos", np.cos(month_angle), col)
+                    derived(f"{col}_dow_sin", np.sin(day_angle), col)
+                    derived(f"{col}_dow_cos", np.cos(day_angle), col)
 
         # Categorical features
         for col in self._state.categorical_cols:
@@ -366,17 +380,18 @@ class FeatureEngineeringPipeline:
                 s = pd.Series("MISSING", index=X.index, dtype=str)
             if col in self._state.onehot_categories:
                 for cat, out_col_name in self._state.onehot_categories[col]:
-                    out[out_col_name] = (s == cat).astype(np.float32)
+                    derived(out_col_name, (s == cat).astype(np.float32), col)
             if col in self._state.freq_maps:
                 fmap = self._state.freq_maps[col]
-                out[f"{col}__freq"] = s.map(lambda v, _m=fmap: _m.get(v, 0.0)).astype(np.float32)
+                derived(f"{col}__freq", s.map(lambda v, _m=fmap: _m.get(v, 0.0)).astype(np.float32), col)
             if col in self._state.target_maps:
                 if oof_target_override is not None and col in oof_target_override and len(oof_target_override[col]) == len(s):
-                    out[f"{col}__target_enc"] = oof_target_override[col].astype(np.float32)
+                    encoded = oof_target_override[col].astype(np.float32)
                 else:
                     tmap = self._state.target_maps[col]
                     gmean = self._state.global_target_mean
-                    out[f"{col}__target_enc"] = s.map(lambda v, _m=tmap, _g=gmean: _m.get(v, _g)).astype(np.float32)
+                    encoded = s.map(lambda v, _m=tmap, _g=gmean: _m.get(v, _g)).astype(np.float32)
+                derived(f"{col}__target_enc", encoded, col)
 
         # Pairwise interactions & ratios (fill missing values with fitted training medians before interaction)
         if self.config.create_interactions and len(self._state.interaction_cols) >= 2:
@@ -387,8 +402,8 @@ class FeatureEngineeringPipeline:
                 for col_b in cols[i + 1 :]:
                     med_b = self._state.raw_numeric_medians.get(col_b, 0.0)
                     vb = out[col_b].fillna(med_b).astype(float)
-                    out[f"{col_a}_x_{col_b}"] = va * vb
-                    out[f"{col_a}_div_{col_b}"] = va / (np.abs(vb) + 1e-6)
+                    derived(f"{col_a}_x_{col_b}", va * vb, col_a, col_b)
+                    derived(f"{col_a}_div_{col_b}", va / (np.abs(vb) + 1e-6), col_a, col_b)
 
         # Polynomial terms
         if self.config.create_polynomials and self._state.interaction_cols:
@@ -397,7 +412,7 @@ class FeatureEngineeringPipeline:
                     med_c = self._state.raw_numeric_medians.get(col, 0.0)
                     v = out[col].fillna(med_c).astype(float)
                     for deg in range(2, self.config.polynomial_degree + 1):
-                        out[f"{col}_pow{deg}"] = v**deg
+                        derived(f"{col}_pow{deg}", v**deg, col)
 
         # Group aggregations (unseen groups fall back to global training statistics, not 0.0)
         for group_col, agg_tbl in self._state.group_agg_tables.items():

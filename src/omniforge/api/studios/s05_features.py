@@ -13,6 +13,7 @@ from omniforge.api.studios.schemas import FeatureEngReq, FeatureSelReq, wb_cache
 from omniforge.core.types import Principal
 from omniforge.features import FeatureConfig, FeatureEngineeringPipeline, FeatureSelector
 from omniforge.features.screening import screen_marginal_features
+from omniforge.ui.state import get_protected_engineered_columns, set_engineered_feature_sources
 
 router = APIRouter(tags=["workbench-s05"])
 
@@ -34,7 +35,10 @@ def s05_engineer_features(
     state = _wb().get_session_state(sid)
     df = _wb()._require_df(state)
     targets = set(_wb().get_selected_targets(state, df))
-    feat_cols = [c for c in _wb().get_analysis_dataframe(state, df).columns if c not in targets]
+    study = _wb().get_analysis_dataframe(state, df)
+    train_df, _test_df, lock = _wb().get_active_split_frames(state, df)
+    controls = {lock.get(key) for key in ("time_col", "group_col", "row_id_col")} if lock is not None else set()
+    fit_columns = [c for c in study.columns if c not in targets and c not in controls]
     mode = req.mode.lower()
     if mode == "complete":
         cfg = FeatureConfig(
@@ -64,26 +68,19 @@ def s05_engineer_features(
             extract_datetime_features=req.add_datetime_features,
         )
     fe = FeatureEngineeringPipeline(cfg)
-    primary_target = next((t for t in _wb().get_selected_targets(state, df) if t in df.columns), None)
-    train_df, _test_df, lock = _wb().get_active_split_frames(state, df)
-    split_locked = (
-        isinstance(lock, dict) and bool(lock.get("active"))
-        and isinstance(train_df, pd.DataFrame) and not train_df.empty
-        and all(c in train_df.columns for c in feat_cols)
-    )
-    if split_locked:
-        y_fit_fe = train_df[primary_target] if (primary_target and primary_target in train_df.columns) else None
-        fe.fit(train_df[feat_cols], y_fit_fe)
-        transformed = fe.transform(df[feat_cols])
-        leakage_warning = None
-    else:
-        y_full_fe = df[primary_target] if primary_target else None
-        transformed = fe.fit_transform(df[feat_cols], y_full_fe)
-        leakage_warning = "Split Lock is not active; feature engineering was fitted on full dataset."
+    # Study-wide features can persist through later splits and model CV.
+    # Only estimate target-independent transforms at this boundary.
+    fe.fit(train_df.loc[:, fit_columns])
+    transformed = fe.transform(df.loc[:, fit_columns])
+    split_locked = lock is not None
     new_cols = [c for c in transformed.columns if c not in df.columns]
+    fitted_sources = fe.derived_feature_sources()
+    new_sources = {name: fitted_sources[name] for name in new_cols}
+    protected_features = get_protected_engineered_columns(state, df)
     if req.commit and new_cols:
         merged = pd.concat([df, transformed[new_cols]], axis=1)
-        state["uap_s05_engineered"] = True
+        merged.attrs = df.attrs.copy()
+        set_engineered_feature_sources(merged, df, new_sources)
         _wb().update_active_dataset(
             state,
             merged,
@@ -93,6 +90,7 @@ def s05_engineer_features(
             preserve_stage="s05_features",
             row_index_preserved=True,  # concatenation retains the input row labels.
         )
+        state["uap_s05_engineered"] = True
     return wb_cache_and_respond(
         state,
         sid,
@@ -102,7 +100,20 @@ def s05_engineer_features(
             "new_features": new_cols,
             "n_created": len(new_cols),
             "split_locked": split_locked,
-            "leakage_warning": leakage_warning,
+            "leakage_warning": (
+                None if split_locked else
+                "Split Lock is not active. These feature statistics use the full dataset and are exploratory."
+            ),
+            "feature_provenance": {
+                "fit_scope": "train_only" if split_locked else "full_frame",
+                "fit_rows": len(train_df),
+                "split_strategy": lock.get("strategy") if lock is not None else None,
+                "target_encoding": "disabled",
+                "categorical_encoding": "one_hot_or_frequency",
+                "excluded_split_controls": [column for column in df.columns if column in controls],
+                "excluded_derived_features": protected_features,
+                "sources": new_sources,
+            },
         },
     )
 

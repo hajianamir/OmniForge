@@ -95,7 +95,8 @@ class ClusterReq(BaseModel):
 
 
 class ClusterCommitReq(BaseModel):
-    mode: str = Field(default="attach", description="'attach' or 'remove_clusters'")
+    mode: Literal["attach", "remove_clusters"] = "attach"
+    preview_id: str | None = Field(default=None, min_length=32, max_length=32)
     remove_cluster_ids: list[int] = Field(default_factory=list)
     attach_cluster_id: bool = False
 
@@ -109,7 +110,8 @@ class AnomalyReq(BaseModel):
 
 
 class AnomalyCommitReq(BaseModel):
-    mode: str = Field(default="attach", description="'attach' or 'remove_anomalies'")
+    mode: Literal["attach", "remove_anomalies"] = "attach"
+    preview_id: str | None = Field(default=None, min_length=32, max_length=32)
 
 
 class MiningReq(BaseModel):

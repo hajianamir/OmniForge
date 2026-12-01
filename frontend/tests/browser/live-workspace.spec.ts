@@ -345,3 +345,27 @@ test('declared decimal commas keep their scale in an EDA chart', async ({ page }
   expect(result.distributions.find((distribution: { column: string }) => distribution.column === 'Price').mean).toBe(2.34);
   await expect(page.getByText('Distribution: Price', { exact: true })).toBeVisible();
 });
+
+test('packaged Studio 00 displays mixed association and Studio 09 separates censored observations', async ({ page }) => {
+  await page.addInitScript((key) => localStorage.setItem('omniforge_api_key', key), apiKey!);
+  await page.goto('/');
+  const rows = ['treatment,duration,event'];
+  for (let i = 0; i < 20; i++) {
+    const group = i % 2;
+    rows.push(`${group ? 'control' : 'trial'},${group ? 12 : 4},0`);
+  }
+  await page.locator('input[accept=".csv,.tsv,.xlsx,.xls,.xlsm,.parquet,.json"]').setInputFiles({
+    name: 'survival-association.csv', mimeType: 'text/csv', buffer: Buffer.from(rows.join('\n')),
+  });
+  const pairs = page.getByRole('table', { name: 'Pairwise variable relationships' });
+  const mixed = pairs.getByRole('row').filter({hasText:'treatment'}).filter({hasText:'duration'});
+  await expect(mixed.getByText('η²', {exact:true})).toBeVisible();
+  await expect(mixed.getByText('1.0000', {exact:true})).toHaveCount(2);
+  await page.locator('[data-studio="09"]').click();
+  await page.getByRole('button', {name:'Survival Analysis', exact:true}).click();
+  await page.getByLabel('Duration Column').selectOption('duration');
+  await page.getByLabel('Event Column').selectOption('event');
+  await page.getByRole('button', {name:'Fit Kaplan-Meier & CoxPH'}).click();
+  await expect(page.getByText('Included 20 of 20 rows · 0 events · 20 censored.')).toBeVisible();
+  await expect(page.getByText('Cox PH requires observed events. All included rows are censored.')).toBeVisible();
+});

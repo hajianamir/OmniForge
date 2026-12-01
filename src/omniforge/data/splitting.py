@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -32,6 +33,52 @@ from omniforge.data.cpcv import iter_cpcv_splits
 logger = get_logger(__name__)
 
 SplitStrategyType = Literal["auto", "stratified", "random", "group", "time_series"]
+
+
+def temporal_row_order(frame: pd.DataFrame, time_col: str | None) -> np.ndarray:
+    """Return stable chronological row positions, preserving numeric clock precision."""
+    if time_col is None:
+        return np.arange(len(frame), dtype=int)
+    if time_col not in frame.columns:
+        raise DataValidationError("The selected temporal column is unavailable.")
+    clock = frame[time_col]
+    if pd.api.types.is_numeric_dtype(clock):
+        values = clock
+        valid = bool(np.isfinite(values.to_numpy(dtype=float, na_value=np.nan)).all())
+    else:
+        numeric = pd.to_numeric(clock, errors="coerce") if not pd.api.types.is_datetime64_any_dtype(clock) else None
+        if numeric is not None and np.isfinite(numeric.to_numpy(dtype=float, na_value=np.nan)).all():
+            values, valid = numeric, True
+        else:
+            values = pd.to_datetime(clock, errors="coerce", format="mixed", utc=True)
+            valid = bool(values.notna().all())
+    if not valid:
+        raise DataValidationError(
+            "The temporal column contains missing, nonfinite, or unrecognized values.",
+            suggestions=["Provide a complete numeric or timestamp column, or use explicitly ordered rows."],
+        )
+    return np.argsort(values.to_numpy(), kind="stable")
+
+
+def temporal_partition_gaps(order: np.ndarray, *partitions: np.ndarray) -> list[int]:
+    """Count withheld rows between consecutive nonempty partitions in chronological order."""
+    ranks = np.empty(len(order), dtype=int)
+    ranks[order] = np.arange(len(order), dtype=int)
+    boundaries = [(int(ranks[part].min()), int(ranks[part].max())) for part in partitions if len(part)]
+    return [later_start - earlier_end - 1 for (_, earlier_end), (later_start, _) in zip(boundaries, boundaries[1:], strict=False)]
+
+
+class _ChronologicalTimeSeriesSplit(TimeSeriesSplit):
+    """Map sklearn's expanding chronological positions back to the caller's rows."""
+
+    def __init__(self, *, n_splits: int, gap: int, time_col: str) -> None:
+        super().__init__(n_splits=n_splits, gap=gap)
+        self.time_col = time_col
+
+    def split(self, X: Any, y: Any = None, groups: Any = None) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        order = temporal_row_order(X, self.time_col)
+        for train, test in super().split(order, y, groups):
+            yield order[train], order[test]
 
 
 class SplitConfig(BaseModel):
@@ -127,27 +174,24 @@ class LeakageSafeSplitter:
         test_idx: np.ndarray
 
         if strategy == "time_series":
-            if self.config.time_col and self.config.time_col in work.columns:
-                order = pd.to_datetime(work[self.config.time_col], errors="coerce", format="mixed")
-                if order.notna().sum() >= n * 0.8:
-                    sorted_pos = np.argsort(order.to_numpy(), kind="mergesort")
-                else:
-                    sorted_pos = np.argsort(work[self.config.time_col].to_numpy(), kind="mergesort")
-            else:
-                sorted_pos = all_pos
-
+            sorted_pos = temporal_row_order(work, self.config.time_col)
             n_test = max(1, int(round(n * self.config.test_size)))
-            gap = min(self.config.gap, max(0, n - n_test - 2))
+            gap = self.config.gap
             test_start = n - n_test
-            train_end = max(2, test_start - gap)
-
-            if self.config.val_size > 0.0 and train_end >= 6:
-                n_val = max(1, int(round(train_end * self.config.val_size)))
-                val_start = max(2, train_end - n_val)
-                train_idx = sorted_pos[: max(2, val_start - gap)]
-                val_idx = sorted_pos[val_start:train_end]
-            else:
-                train_idx = sorted_pos[:train_end]
+            evaluation_end = test_start - gap
+            train_end = evaluation_end
+            if self.config.val_size > 0.0:
+                n_val = max(1, int(round(evaluation_end * self.config.val_size)))
+                val_start = evaluation_end - n_val
+                train_end = val_start - gap
+            if train_end < 2:
+                raise DataValidationError(
+                    f"The requested temporal gap of {gap} rows and evaluation sizes leave fewer than two training rows.",
+                    suggestions=["Reduce the gap or evaluation sizes, or provide more chronological rows."],
+                )
+            if self.config.val_size > 0.0:
+                val_idx = sorted_pos[val_start:evaluation_end]
+            train_idx = sorted_pos[:train_end]
             test_idx = sorted_pos[test_start:]
 
         elif strategy == "group":
@@ -311,10 +355,29 @@ class LeakageSafeSplitter:
                     f"Group leakage detected: {group_overlap} entity group(s) in '{self.config.group_col}' appear across split boundaries."
                 )
 
-        # Temporal non-inversion check across Train, Validation, and Test
+        # Temporal order and embargo checks across Train, Validation, and Test.
         temporal_valid = True
+        temporal_gap_valid = True
         temporal_boundary = ""
-        if self.config.time_col and self.config.time_col in df.columns:
+        if strategy_used == "time_series":
+            order = temporal_row_order(df, self.config.time_col)
+            validation = val_idx if val_idx is not None else np.array([], dtype=int)
+            gaps = temporal_partition_gaps(order, train_idx, validation, test_idx)
+            temporal_valid = bool(len(train_idx) and len(test_idx) and all(gap >= 0 for gap in gaps))
+            temporal_gap_valid = temporal_valid and all(gap >= self.config.gap for gap in gaps)
+            clock = self.config.time_col or "row order"
+            temporal_boundary = f"Chronological order by {clock}; rows between successive partitions: {gaps}"
+            checks.extend([
+                {"check": "Chronological Order", "passed": temporal_valid, "details": temporal_boundary},
+                {
+                    "check": "Temporal Gap", "passed": temporal_gap_valid,
+                    "details": f"Requested {self.config.gap} withheld rows at each boundary; observed {gaps}.",
+                    "requested_gap": self.config.gap, "observed_gaps": gaps,
+                },
+            ])
+            if not temporal_gap_valid:
+                warnings.append(f"Requested temporal gap of {self.config.gap} rows was not preserved: {temporal_boundary}.")
+        elif self.config.time_col and self.config.time_col in df.columns:
             t_tr = pd.to_datetime(df.iloc[train_idx][self.config.time_col], errors="coerce", format="mixed").dropna()
             t_te = pd.to_datetime(df.iloc[test_idx][self.config.time_col], errors="coerce", format="mixed").dropna()
             t_va = (
@@ -380,6 +443,7 @@ class LeakageSafeSplitter:
             (idx_overlap == 0)
             and (group_overlap == 0)
             and temporal_valid
+            and temporal_gap_valid
             and (dup_leaks == 0 if enforce_strict_dups else True)
         )
         return LeakageAuditReport(
@@ -420,7 +484,16 @@ class LeakageSafeSplitter:
 
         if strategy == "time_series":
             n_splits = max(2, min(self.config.cv_folds, max(2, n // 10)))
-            gap = min(self.config.gap, max(0, (n // (n_splits + 1)) - 2))
+            gap = self.config.gap
+            test_size = n // (n_splits + 1)
+            if test_size < 1 or n - n_splits * test_size - gap < 2:
+                raise DataValidationError(
+                    f"The requested temporal gap of {gap} rows is infeasible for {n_splits} CV folds and {n} rows.",
+                    suggestions=["Reduce the gap or number of folds, or provide more chronological rows."],
+                )
+            if self.config.time_col and self.config.time_col in X.columns:
+                return _ChronologicalTimeSeriesSplit(n_splits=n_splits, gap=gap, time_col=self.config.time_col), None
+            # Some callers remove split-control columns from an already ordered feature matrix.
             return TimeSeriesSplit(n_splits=n_splits, gap=gap), None
 
         if strategy == "group":
@@ -573,7 +646,7 @@ class LeakageSafePipelineBuilder:
 
         return {
             "metric": "f1_weighted" if is_clf else "rmse",
-            "cv_strategy": type(cv_obj).__name__,
+            "cv_strategy": "TimeSeriesSplit" if isinstance(cv_obj, TimeSeriesSplit) else type(cv_obj).__name__,
             "n_splits": int(len(raw_test)),
             "test_scores": [round(float(v), 6) for v in raw_test],
             "test_mean": round(float(np.mean(raw_test)), 6),

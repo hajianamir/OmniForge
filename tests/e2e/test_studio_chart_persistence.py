@@ -503,7 +503,8 @@ def test_compiled_static_spa_ships_studio_charts_across_lifecycle() -> None:
     assets_dir = get_static_app_dir() / "assets"
     combined_js = "\n".join(p.read_text(encoding="utf-8") for p in sorted(assets_dir.glob("*.js")))
     expected_markers = [
-        "Target Correlation Profile",
+        "Target association by measure",
+        "Pairwise association by measure",
         "6D Intake Quality & Readiness Profile",
         "Cleaning Remediation Impact",
         "Ranked Baseline Model Performance",

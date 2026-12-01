@@ -52,8 +52,8 @@ _TABLE_SECTION_MAP: dict[str, str] = {
     "Future_Target_Engine_Forecasts": "future_predictions",
     "Future_Target_Predictions": "future_predictions",
     "Risk_Assessment_Summary": "decision_intelligence",
-    "Dataset_Summary_Statistics": "executive_summary",
-    "Active_Dataset_Sample": "executive_summary",
+    "Dataset_Summary_Statistics": "dataset_appendix",
+    "Active_Dataset_Sample": "dataset_appendix",
 }
 
 

@@ -24,6 +24,40 @@ export interface StateEnvelope {
 // Studio 01 — Ingestion, intake audit, cleaning
 // ---------------------------------------------------------------------------
 
+export interface RelationshipMeasure {
+  pearson?: number | null;
+  spearman?: number | null;
+  dcor?: number | null;
+  cramers_v?: number | null;
+  eta_squared?: number | null;
+  association_metric?: 'pearson' | 'distance_correlation' | 'cramers_v_bias_corrected' | 'eta_squared' | null;
+  association_value?: number | null;
+  n_complete?: number;
+  n_used?: number;
+  dcor_n?: number;
+  relationship_type: string;
+  reason?: string | null;
+  dcor_reason?: string | null;
+}
+
+export interface RelationshipResponse {
+  pairs: (RelationshipMeasure & { feature_a: string; feature_b: string })[];
+  target_relationships?: (RelationshipMeasure & { feature: string; target: string })[];
+  unresolved_number_columns?: string[];
+  scope?: {
+    columns_considered: string[];
+    columns_omitted: string[];
+    pairs_considered: number;
+    pairs_returned: number;
+    target_pairs_considered: number;
+    target_pairs_returned: number;
+    min_pair_rows: number;
+    distance_correlation_cap: number;
+    distance_correlation_selection: string;
+  };
+  correlation_matrix?: { columns?: string[]; values?: (number | null)[][]; n_complete?: number[][] };
+}
+
 export interface TableInfo {
   name: string;
   row_count?: number;
@@ -129,7 +163,14 @@ export interface ClusteringResponse extends StateEnvelope {
   mode?: string;
   n_clusters?: number;
   noise_count?: number;
-  metrics?: Record<string, number>;
+  preview_id?: string;
+  historical?: boolean;
+  active_rows?: number;
+  scored_rows?: number;
+  scored_train_rows?: number;
+  scored_test_rows?: number;
+  unscored_rows?: number;
+  metrics?: Record<string, number | null>;
   cluster_choices?: ClusterChoice[];
   cluster_profiles?: JsonRow[];
   algorithm_benchmark?: ClusterAlgorithmScore[];
@@ -153,6 +194,15 @@ export interface AnomalyResponse extends StateEnvelope {
   method?: string;
   mode?: string;
   n_anomalies?: number;
+  preview_id?: string;
+  historical?: boolean;
+  active_eligible_anomalies?: number;
+  active_rows?: number;
+  raw_rows?: number;
+  scored_raw_rows?: number;
+  scored_active_rows?: number;
+  unscored_active_rows?: number;
+  removed_raw_anomalies?: number;
   anomaly_rate_pct?: number;
   contamination?: number;
   detector_comparison?: JsonRow[];
@@ -587,6 +637,11 @@ export interface RecommendResponse extends StateEnvelope {
 }
 
 export interface SurvivalResponse extends StateEnvelope {
+  n_input_rows?: number;
+  n_events?: number;
+  n_censored?: number;
+  n_samples?: number;
+  note?: string | null;
   cox?: JsonRow | null;
   km_curve?: JsonRow[];
   median_survival?: number | null;

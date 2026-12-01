@@ -17,7 +17,7 @@ from omniforge.core.logging import get_logger
 from omniforge.core.types import TaskType
 from omniforge.data.format_audit import DataFormatAuditor
 from omniforge.data.intake_audit import InitialIntakeAuditor
-from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig
+from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig, temporal_partition_gaps, temporal_row_order
 
 logger = get_logger(__name__)
 
@@ -341,6 +341,8 @@ _PRE_FEATURE_SNAPSHOTS = frozenset({"s03_diagnostics", "s04_eda", "s04_hypothesi
 
 def save_studio_result(state: dict[str, Any], key: str, payload: dict[str, Any]) -> None:
     """Persist the latest serialized UI result payload for a studio card/panel so revisits restore instantly."""
+    if key == "s05_engineer":
+        _preserve_legacy_engineered_outcomes(state)
     cache = state.setdefault("uap_studio_results", {})
     if isinstance(cache, dict):
         # Avoid nesting bulky 'state' snapshots inside cached studio results
@@ -380,6 +382,7 @@ def _prune_studio_results_for_stage(state: dict[str, Any], stage_key: str | None
 
 def _prune_scope_results(state: dict[str, Any], *, split_only: bool = False) -> None:
     """Keep only results whose inputs are unchanged by a study or split change."""
+    _preserve_legacy_engineered_outcomes(state)
     cache = get_studio_results(state)
     keep = set(_DATASET_INDEPENDENT_RESULTS) | {"s01_quality"}
     clean = cache.get("s01_clean")
@@ -485,10 +488,32 @@ def get_audit_anomaly_dataframe(state: dict[str, Any], df: pd.DataFrame | None =
 
 
 _AUDIT_COLUMNS_ATTR = "omniforge.audit_only_columns"
+_ENGINEERED_SOURCES_ATTR = "omniforge.engineered_feature_sources"
 
 
 def set_audit_only_columns(df: pd.DataFrame, columns: list[str]) -> None:
     df.attrs[_AUDIT_COLUMNS_ATTR] = [c for c in dict.fromkeys(columns) if c in df.columns]
+
+
+def _legacy_engineered_outcomes(state: dict[str, Any], frame: pd.DataFrame) -> list[str]:
+    """Use recorded names to identify possible legacy outcome encodings."""
+    old_features = get_studio_results(state).get("s05_engineer")
+    raw = state.get("uap_raw_df")
+    if not isinstance(old_features, dict) or "feature_provenance" in old_features or not isinstance(raw, pd.DataFrame):
+        return []
+    names = old_features.get("new_features")
+    if not isinstance(names, list):
+        return []
+    return [
+        name for name in names
+        if isinstance(name, str) and name.endswith("__target_enc") and name in frame.columns and name not in raw.columns
+    ]
+
+
+def _preserve_legacy_engineered_outcomes(state: dict[str, Any]) -> None:
+    active = state.get("uap_df")
+    if isinstance(active, pd.DataFrame) and _legacy_engineered_outcomes(state, active):
+        set_audit_only_columns(active, get_audit_only_columns(state, active))
 
 
 def get_audit_only_columns(state: dict[str, Any], df: pd.DataFrame | None = None) -> list[str]:
@@ -504,7 +529,29 @@ def get_audit_only_columns(state: dict[str, Any], df: pd.DataFrame | None = None
         raw_columns = set(original.columns) if isinstance(original, pd.DataFrame) else set()
         columns = [renamed.get(c, c) for c in report.get("columns_added", []) if c not in raw_columns]
         columns = [c for c in columns if c not in raw_columns]
-    return [c for c in columns if c in frame.columns]
+    return [c for c in dict.fromkeys([*columns, *_legacy_engineered_outcomes(state, frame)]) if c in frame.columns]
+
+
+def set_engineered_feature_sources(
+    updated: pd.DataFrame, previous: pd.DataFrame, sources: dict[str, tuple[str, ...]],
+) -> None:
+    """Carry exact source ancestry through a Studio 05 materialization."""
+    existing: dict[str, tuple[str, ...]] = previous.attrs.get(_ENGINEERED_SOURCES_ATTR, {})
+    ancestry = {name: parents for name, parents in existing.items() if name in updated.columns}
+    for name, parents in sources.items():
+        ancestry[name] = tuple(dict.fromkeys(root for parent in parents for root in (parent, *existing.get(parent, ()))))
+    updated.attrs[_ENGINEERED_SOURCES_ATTR] = ancestry
+
+
+def get_protected_engineered_columns(state: dict[str, Any], frame: pd.DataFrame) -> list[str]:
+    """Resolve generated descendants of outcomes, excluded fields and split controls."""
+    sources = frame.attrs.get(_ENGINEERED_SOURCES_ATTR, {})
+    protected = set(state.get("uap_targets") or ())
+    protected.update(get_excluded_columns(state, frame))
+    lock = state.get("uap_split_lock")
+    if isinstance(lock, dict) and lock.get("active"):
+        protected.update(lock.get(key) for key in ("time_col", "group_col", "row_id_col"))
+    return [name for name, parents in sources.items() if name in frame.columns and protected.intersection(parents)]
 
 
 def get_analysis_dataframe(state: dict[str, Any], df: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -516,7 +563,11 @@ def get_analysis_dataframe(state: dict[str, Any], df: pd.DataFrame | None = None
     active_df = df if df is not None else state.get("uap_df")
     if active_df is None:
         return pd.DataFrame()
-    excluded = set(get_excluded_columns(state, active_df)) | set(get_audit_only_columns(state, active_df))
+    excluded = (
+        set(get_excluded_columns(state, active_df))
+        | set(get_audit_only_columns(state, active_df))
+        | set(get_protected_engineered_columns(state, active_df))
+    )
     if not excluded:
         return active_df
     return active_df.drop(columns=excluded)
@@ -977,7 +1028,10 @@ def _realign_split_lock(
 
     # An audit calculated on the old rows/columns cannot describe the new data.
     try:
-        config = SplitConfig(group_col=lock.get("group_col"), time_col=lock.get("time_col"), strict_duplicates=True)
+        config = SplitConfig(
+            group_col=lock.get("group_col"), time_col=lock.get("time_col"), gap=lock.get("gap", 0),
+            strict_duplicates=True,
+        )
         audit = LeakageSafeSplitter(config).verify_no_leakage(
             updated,
             train_idx=np.asarray(train_idx, dtype=int),
@@ -1265,6 +1319,8 @@ def lock_leakage_safe_split(
     random_seed: int = 42,
 ) -> dict[str, Any]:
     """Lock a leakage-free Train/Test holdout split BEFORE cleaning, feature engineering, or modeling."""
+    if gap < 0:
+        raise DataValidationError("The requested temporal gap must be nonnegative.")
     targets = get_selected_targets(state, df)
     resolved_target = target_col if (target_col and target_col in df.columns) else (targets[0] if targets else None)
     cfg = SplitConfig(
@@ -1278,6 +1334,11 @@ def lock_leakage_safe_split(
         strict_duplicates=True,
     )
     res = LeakageSafeSplitter(cfg).split(df, target_col=resolved_target)
+    if res.strategy_used == "time_series" and (len(res.train_indices) < 5 or len(res.test_indices) < 2):
+        raise DataValidationError(
+            "The requested temporal gap and test size must leave at least five training and two test rows for Split Lock.",
+            suggestions=["Adjust the gap or test size, or provide more chronological rows."],
+        )
     lock_payload: dict[str, Any] = {
         "active": True,
         "strategy": res.strategy_used,
@@ -1329,17 +1390,24 @@ def get_active_split_frames(state: dict[str, Any], df: pd.DataFrame | None = Non
     lock = state.get("uap_split_lock")
     if not isinstance(lock, dict) or not lock.get("active"):
         return active_df, None, None
+    # A study projection can omit identity and clock columns. Use the original
+    # metadata only for an index-aligned projection; return the requested columns.
+    full_frame = state.get("uap_df")
+    metadata_frame = active_df
+    if isinstance(full_frame, pd.DataFrame) and active_df is not full_frame:
+        if full_frame.index.is_unique and full_frame.index.equals(active_df.index):
+            metadata_frame = full_frame
     row_id_col = lock.get("row_id_col")
     has_row_ids = row_id_col is not None or lock.get("train_row_ids") is not None or lock.get("test_row_ids") is not None
     if has_row_ids:
         row_id_sets = _locked_row_id_sets(lock)
-        if not isinstance(row_id_col, str) or row_id_col not in active_df.columns or row_id_sets is None:
+        if not isinstance(row_id_col, str) or row_id_col not in metadata_frame.columns or row_id_sets is None:
             raise DataValidationError(
                 "Active Split Lock is invalid or corrupted (ambiguous train/test row_ids).",
                 suggestions=["Clear and rebuild the Split Lock from the active dataset."],
             )
         try:
-            ids = active_df[row_id_col]
+            ids = active_df[row_id_col] if row_id_col in active_df else metadata_frame[row_id_col]
             if not ids.is_unique or ids.isna().any():
                 raise DataValidationError(
                     "Active Split Lock is invalid or corrupted (ambiguous train/test row_ids).",
@@ -1360,15 +1428,29 @@ def get_active_split_frames(state: dict[str, Any], df: pd.DataFrame | None = Non
                 "Active Split Lock is invalid or corrupted (missing or insufficient train/test row_ids).",
                 suggestions=["Clear and rebuild the Split Lock from the active dataset."],
             )
-        return active_df.loc[tr_mask].copy(), active_df.loc[te_mask].copy(), lock
-    # The splitter stores zero-based positions, regardless of DataFrame labels.
-    tr_idx = _locked_positions(lock.get("train_indices"), len(active_df))
-    te_idx = _locked_positions(lock.get("test_indices"), len(active_df))
-    if tr_idx is None or te_idx is None or len(tr_idx) < 5 or len(te_idx) < 2 or set(tr_idx) & set(te_idx):
-        raise DataValidationError(
-            "Active Split Lock is invalid or corrupted (invalid or overlapping train/test indices).",
-            suggestions=["Clear and rebuild the Split Lock from the active dataset."],
-        )
+        tr_idx = np.flatnonzero(tr_mask.to_numpy()).tolist()
+        te_idx = np.flatnonzero(te_mask.to_numpy()).tolist()
+    else:
+        # The splitter stores zero-based positions, regardless of DataFrame labels.
+        tr_idx = _locked_positions(lock.get("train_indices"), len(active_df))
+        te_idx = _locked_positions(lock.get("test_indices"), len(active_df))
+        if tr_idx is None or te_idx is None or len(tr_idx) < 5 or len(te_idx) < 2 or set(tr_idx) & set(te_idx):
+            raise DataValidationError(
+                "Active Split Lock is invalid or corrupted (invalid or overlapping train/test indices).",
+                suggestions=["Clear and rebuild the Split Lock from the active dataset."],
+            )
+    if lock.get("strategy") == "time_series":
+        requested_gap = lock.get("gap", 0)
+        time_col = lock.get("time_col")
+        order = temporal_row_order(active_df if time_col in active_df else metadata_frame, time_col)
+        [observed_gap] = temporal_partition_gaps(order, np.asarray(tr_idx, dtype=int), np.asarray(te_idx, dtype=int))
+        if isinstance(requested_gap, bool) or not isinstance(requested_gap, (int, np.integer)) or not 0 <= requested_gap <= observed_gap:
+            raise DataValidationError(
+                "Active Split Lock is invalid: the saved partitions do not preserve the requested temporal gap.",
+                suggestions=["Clear and rebuild the Split Lock from the active dataset."],
+            )
+        tr_idx = order[np.isin(order, tr_idx)].tolist()
+        te_idx = order[np.isin(order, te_idx)].tolist()
     return active_df.iloc[tr_idx].copy(), active_df.iloc[te_idx].copy(), lock
 
 
