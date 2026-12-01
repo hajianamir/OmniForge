@@ -1399,6 +1399,8 @@ def get_active_split_frames(state: dict[str, Any], df: pd.DataFrame | None = Non
             metadata_frame = full_frame
     row_id_col = lock.get("row_id_col")
     has_row_ids = row_id_col is not None or lock.get("train_row_ids") is not None or lock.get("test_row_ids") is not None
+    tr_idx: list[int] | None
+    te_idx: list[int] | None
     if has_row_ids:
         row_id_sets = _locked_row_id_sets(lock)
         if not isinstance(row_id_col, str) or row_id_col not in metadata_frame.columns or row_id_sets is None:
