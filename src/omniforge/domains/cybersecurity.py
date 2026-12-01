@@ -16,7 +16,7 @@ class CybersecurityDomainPlugin(BaseDomainPlugin):
         display_name="Cybersecurity & Threat Detection",
         description="Network intrusion detection, UEBA anomaly scoring, phishing NLP detection, and lateral-movement graphs.",
         compliance_frameworks=["NIST-CSF", "ISO-27001", "SOC2"],
-        kpis=["intrusion_rate", "mean_bytes_ratio", "high_entropy_events_pct"],
+        kpis=["intrusion_rate", "mean_bytes_ratio"],
         recommended_models=["anomaly_detector", "gradient_boosting", "graph_analytics"],
         default_target="is_intrusion",
         config_file="configs/domains/cybersecurity.yaml",

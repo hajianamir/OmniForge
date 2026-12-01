@@ -31,6 +31,7 @@ class DomainMetadata(BaseModel):
     version: str = "1.0.0"
     compliance_frameworks: list[str] = Field(default_factory=list)
     kpis: list[str] = Field(default_factory=list)
+    kpi_definitions: dict[str, str] = Field(default_factory=dict)
     recommended_models: list[str] = Field(default_factory=list)
     default_target: str = "target"
     config_file: str | None = None

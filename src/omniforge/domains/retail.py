@@ -17,6 +17,10 @@ class RetailDomainPlugin(BaseDomainPlugin):
         description="Demand forecasting, RFM customer lifetime value, personalized recommendations, and price elasticity.",
         compliance_frameworks=["GDPR", "CCPA"],
         kpis=["average_order_value", "conversion_rate", "gross_margin_pct", "repeat_purchase_rate"],
+        kpi_definitions={
+            "repeat_purchase_rate": "Fraction of purchasing customer rows (order_count > 0) with more than one order. Each row represents one customer over the reporting period.",
+            "gross_margin_pct": "100 × (total sales_revenue − total cost_of_goods_sold) / total sales_revenue across complete records with positive total revenue.",
+        },
         recommended_models=["hybrid_recommender", "gradient_boosting", "forecasting_engine"],
         default_target="converted",
         config_file="configs/domains/retail.yaml",
@@ -34,6 +38,16 @@ class RetailDomainPlugin(BaseDomainPlugin):
         kpis: dict[str, float] = {}
         if {"monetary_total", "order_count"}.issubset(df.columns):
             kpis["average_order_value"] = round(float(df["monetary_total"].sum() / max(df["order_count"].sum(), 1)), 2)
+        if {"sales_revenue", "cost_of_goods_sold"}.issubset(df):
+            sales = df[["sales_revenue", "cost_of_goods_sold"]].replace([np.inf, -np.inf], np.nan).dropna()
+            revenue = float(sales["sales_revenue"].sum())
+            if revenue > 0:
+                kpis["gross_margin_pct"] = 100 * (revenue - float(sales["cost_of_goods_sold"].sum())) / revenue
+        if "order_count" in df:
+            # Each customer row summarizes its own purchase history.
+            buyers = df.loc[df["order_count"] > 0, "order_count"]
+            if len(buyers):
+                kpis["repeat_purchase_rate"] = float(buyers.gt(1).mean())
         if "converted" in df.columns:
             kpis["conversion_rate"] = round(float(df["converted"].mean()), 4)
         return kpis

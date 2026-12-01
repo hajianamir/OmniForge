@@ -17,6 +17,9 @@ class TelecomDomainPlugin(BaseDomainPlugin):
         description="Subscriber churn prediction, survival tenure modeling, ARPU analytics, and 5G tower anomaly detection.",
         compliance_frameworks=["GDPR", "ePrivacy"],
         kpis=["churn_rate", "arpu_monthly", "drop_call_rate"],
+        kpi_definitions={
+            "drop_call_rate": "Arithmetic mean of observed per-record drop_call_rate fractions in [0, 1]. Each record carries equal weight.",
+        },
         recommended_models=["gradient_boosting", "cox_ph", "anomaly_detector"],
         default_target="churned",
         config_file="configs/domains/telecom.yaml",
@@ -34,6 +37,10 @@ class TelecomDomainPlugin(BaseDomainPlugin):
         kpis: dict[str, float] = {}
         if "churned" in df.columns:
             kpis["churn_rate"] = round(float(df["churned"].mean()), 4)
+        if "drop_call_rate" in df:
+            rates = df["drop_call_rate"].dropna()
+            if len(rates) and rates.between(0, 1).all():
+                kpis["drop_call_rate"] = float(rates.mean())
         if "monthly_charges" in df.columns:
             kpis["arpu_monthly"] = round(float(df["monthly_charges"].mean()), 2)
         return kpis

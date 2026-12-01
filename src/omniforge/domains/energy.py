@@ -17,17 +17,39 @@ class EnergyDomainPlugin(BaseDomainPlugin):
         display_name="Energy, Utilities & Smart Grid",
         description="Grid load forecasting, renewable generation modeling, battery dispatch optimization, and outage risk.",
         compliance_frameworks=["NERC-CIP", "ISO-50001"],
-        kpis=["load_factor", "peak_demand_mw", "renewable_penetration_pct", "grid_carbon_intensity_g_kwh"],
+        kpis=["load_factor", "peak_demand_mw", "renewable_penetration_pct", "mean_net_load_mw", "grid_carbon_intensity_g_kwh"],
+        kpi_definitions={
+            "grid_carbon_intensity_g_kwh": "1000 × sum(grid_emissions_kg_co2e) / sum(electricity_delivered_kwh), in gCO₂e/kWh across complete records with positive total delivered energy.",
+            "mean_net_load_mw": "Mean of load_mw − solar_mw − wind_mw across complete observations.",
+        },
         recommended_models=["forecasting_engine", "gradient_boosting", "linear_programming"],
         default_target="load_mw",
         config_file="configs/domains/energy.yaml",
     )
 
     def engineer_domain_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Integrate an interval-average temperature over its coverage in days.
+
+        Use declared interval_hours when supplied. For regular, ordered
+        timestamped samples each row (including the last) represents one
+        cadence. Irregular or undated observations need explicit durations.
+        """
         out = df.copy()
         if "temperature_c" in out.columns:
-            out["cooling_degree_days"] = np.maximum(out["temperature_c"] - 18.0, 0.0)
-            out["heating_degree_days"] = np.maximum(18.0 - out["temperature_c"], 0.0)
+            seconds_per_day = 86_400
+            if "interval_hours" in out:
+                hours = pd.to_numeric(out["interval_hours"], errors="coerce")
+                days = hours.where(np.isfinite(hours) & hours.gt(0)) / 24
+            else:
+                days = pd.Series(np.nan, index=out.index)
+                if "timestamp" in out and len(out) >= 2:
+                    times = pd.to_datetime(out["timestamp"], errors="coerce", utc=True, format="mixed")
+                    steps = times.diff().iloc[1:].dt.total_seconds()
+                    if times.notna().all() and steps.iloc[0] > 0 and steps.eq(steps.iloc[0]).all():
+                        days[:] = steps.iloc[0] / seconds_per_day
+            degrees = pd.to_numeric(out["temperature_c"], errors="coerce").replace([np.inf, -np.inf], np.nan) - 18.0
+            out["cooling_degree_days"] = degrees.clip(lower=0) * days
+            out["heating_degree_days"] = (-degrees).clip(lower=0) * days
         return out
 
     def compute_domain_kpis(self, df: pd.DataFrame, *, predictions: np.ndarray | None = None) -> dict[str, float]:
@@ -36,13 +58,20 @@ class EnergyDomainPlugin(BaseDomainPlugin):
             peak = float(df["load_mw"].max())
             avg = float(df["load_mw"].mean())
             kpis["peak_demand_mw"] = round(peak, 3)
-            kpis["load_factor"] = round(avg / max(peak, 1e-9), 4)
+            if peak > 0:
+                kpis["load_factor"] = round(avg / peak, 4)
         if {"solar_mw", "wind_mw", "load_mw"}.issubset(df.columns):
             net_load = df["load_mw"] - df["solar_mw"] - df["wind_mw"]
             kpis["mean_net_load_mw"] = float(net_load.mean())
             ren = float((df["solar_mw"] + df["wind_mw"]).sum())
             tot = float(df["load_mw"].sum())
-            kpis["renewable_penetration_pct"] = round(100.0 * ren / max(tot, 1e-9), 2)
+            if tot > 0:
+                kpis["renewable_penetration_pct"] = round(100.0 * ren / tot, 2)
+        if {"grid_emissions_kg_co2e", "electricity_delivered_kwh"}.issubset(df):
+            amounts = df[["grid_emissions_kg_co2e", "electricity_delivered_kwh"]].replace([np.inf, -np.inf], np.nan).dropna()
+            delivered = float(amounts["electricity_delivered_kwh"].sum())
+            if delivered > 0:
+                kpis["grid_carbon_intensity_g_kwh"] = 1000.0 * float(amounts["grid_emissions_kg_co2e"].sum()) / delivered
         return kpis
 
     def get_validation_rules(self) -> list[ValidationRule]:

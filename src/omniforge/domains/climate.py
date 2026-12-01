@@ -16,7 +16,12 @@ class ClimateDomainPlugin(BaseDomainPlugin):
         display_name="Climate Science & ESG Analytics",
         description="Temperature anomaly modeling, Scope 1/2/3 GHG accounting, air quality forecasting, and climate risk.",
         compliance_frameworks=["TCFD", "CSRD", "GHG-Protocol"],
-        kpis=["mean_temp_anomaly_c", "total_ghg_tco2eq", "extreme_event_rate"],
+        kpis=["mean_temp_anomaly_c", "total_ghg_tco2eq", "extreme_event_rate", "temperature_observed_rows", "temperature_missing_rows"],
+        kpi_definitions={
+            "extreme_event_rate": "Fraction of finite temp_anomaly_c values above 1.5 °C. Requires at least one observed value.",
+            "temperature_observed_rows": "Count of finite temperature anomaly observations.",
+            "temperature_missing_rows": "Count of missing or nonfinite temperature anomaly observations.",
+        },
         recommended_models=["forecasting_engine", "monte_carlo", "gradient_boosting"],
         default_target="temp_anomaly_c",
         config_file="configs/domains/climate.yaml",
@@ -31,8 +36,12 @@ class ClimateDomainPlugin(BaseDomainPlugin):
     def compute_domain_kpis(self, df: pd.DataFrame, *, predictions: np.ndarray | None = None) -> dict[str, float]:
         kpis: dict[str, float] = {}
         if "temp_anomaly_c" in df.columns:
-            kpis["mean_temp_anomaly_c"] = round(float(df["temp_anomaly_c"].mean()), 4)
-            kpis["extreme_event_rate"] = round(float((df["temp_anomaly_c"] > 1.5).mean()), 4)
+            observed = df["temp_anomaly_c"].replace([np.inf, -np.inf], np.nan).dropna()
+            kpis["temperature_observed_rows"] = len(observed)
+            kpis["temperature_missing_rows"] = len(df) - len(observed)
+            if len(observed):
+                kpis["mean_temp_anomaly_c"] = round(float(observed.mean()), 4)
+                kpis["extreme_event_rate"] = round(float(observed.gt(1.5).mean()), 4)
         if {"scope1_tco2", "scope2_tco2", "scope3_tco2"}.issubset(df.columns):
             kpis["total_ghg_tco2eq"] = round(float((df["scope1_tco2"] + df["scope2_tco2"] + df["scope3_tco2"]).sum()), 2)
         return kpis

@@ -18,6 +18,9 @@ class HealthcareDomainPlugin(BaseDomainPlugin):
         description="Patient readmission prediction, ICU triage risk, clinical survival analysis, and treatment effects.",
         compliance_frameworks=["HIPAA", "GDPR", "FDA-21CFR11"],
         kpis=["readmission_rate", "mean_length_of_stay_days", "high_risk_cohort_pct"],
+        kpi_definitions={
+            "high_risk_cohort_pct": "Percentage of supplied patient-level risk predictions at or above 0.5.",
+        },
         recommended_models=["logistic_regression", "random_forest", "cox_ph", "kaplan_meier"],
         default_target="readmitted_30d",
         config_file="configs/domains/healthcare.yaml",

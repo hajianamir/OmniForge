@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from omniforge.core.exceptions import DataValidationError
 from omniforge.core.tail_risk import empirical_tail_risk
 from omniforge.data.validation import ValidationRule
 from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata
@@ -18,7 +19,12 @@ class FinanceDomainPlugin(BaseDomainPlugin):
         display_name="Finance & Quantitative Analytics",
         description="Credit scoring, AML/fraud detection, algorithmic risk, Value-at-Risk, and portfolio optimization.",
         compliance_frameworks=["SOX", "Basel-III", "PCI-DSS", "GDPR"],
-        kpis=["sharpe_ratio", "value_at_risk_95", "expected_shortfall_95", "default_rate", "expected_loss_ratio"],
+        kpis=["sharpe_ratio", "value_at_risk_95", "expected_shortfall_95", "default_rate", "expected_loss_ratio", "expected_loss_total"],
+        kpi_definitions={
+            "expected_loss_total": "Sum of default probability × 0.45 loss given default × loan_amount, in common exposure currency units. Requires one finite probability per loan.",
+            "expected_loss_ratio": "Expected loss total divided by positive total loan_amount, using the unrounded loss.",
+            "sharpe_ratio": "Mean finite daily return divided by sample standard deviation, multiplied by √252. Assumes zero risk-free return. Requires at least three observed returns with nonzero volatility.",
+        },
         recommended_models=["gradient_boosting", "random_forest", "logistic_regression", "markowitz_optimizer"],
         default_target="default_flag",
         config_file="configs/domains/finance.yaml",
@@ -27,31 +33,54 @@ class FinanceDomainPlugin(BaseDomainPlugin):
     def engineer_domain_features(self, df: pd.DataFrame) -> pd.DataFrame:
         out = df.copy()
         if {"debt", "income"}.issubset(out.columns):
-            out["debt_to_income_ratio"] = out["debt"] / np.maximum(out["income"], 1.0)
+            out["debt_to_income_ratio"] = out["debt"] / out["income"].where(out["income"].gt(0))
         if {"loan_amount", "collateral_value"}.issubset(out.columns):
-            out["loan_to_value_ratio"] = out["loan_amount"] / np.maximum(out["collateral_value"], 1.0)
+            out["loan_to_value_ratio"] = out["loan_amount"] / out["collateral_value"].where(out["collateral_value"].gt(0))
         if {"credit_used", "credit_limit"}.issubset(out.columns):
-            out["credit_utilization"] = out["credit_used"] / np.maximum(out["credit_limit"], 1.0)
+            out["credit_utilization"] = out["credit_used"] / out["credit_limit"].where(out["credit_limit"].gt(0))
         return out
 
     def compute_domain_kpis(self, df: pd.DataFrame, *, predictions: np.ndarray | None = None) -> dict[str, float]:
+        """Annualized daily Sharpe uses zero risk-free return and 252 periods per year.
+
+        For loan rows, expected loss is in loan-amount units, using a fixed
+        LGD of 45%. The loss ratio divides this total by total exposure.
+        Undefined ratios are omitted. Unlabelled PDs follow input row order.
+        """
         kpis: dict[str, float] = {}
         if "daily_return" in df.columns:
             rets = df["daily_return"].dropna().to_numpy(dtype=float)
             rets = rets[np.isfinite(rets)]
             if len(rets) > 2:
-                std = float(np.std(rets, ddof=1))
-                kpis["sharpe_ratio"] = round(float(np.mean(rets) / max(std, 1e-9) * np.sqrt(252)), 4)
+                if rets.min() != rets.max():
+                    scaled = rets / np.max(np.abs(rets))
+                    kpis["sharpe_ratio"] = round(float(scaled.mean() / scaled.std(ddof=1) * np.sqrt(252)), 4)
                 _, _, var95, shortfall95 = empirical_tail_risk(-rets)
                 kpis["value_at_risk_95"] = round(var95, 6)
                 kpis["expected_shortfall_95"] = round(shortfall95, 6)
         if "default_flag" in df.columns:
             kpis["default_rate"] = round(float(df["default_flag"].mean()), 4)
         if "loan_amount" in df.columns and predictions is not None:
-            pd_prob = np.clip(np.asarray(predictions, dtype=float), 0.0, 1.0)
-            lgd = 0.45
-            ead = df["loan_amount"].to_numpy(dtype=float)[: len(pd_prob)]
-            kpis["expected_loss_total"] = round(float(np.sum(pd_prob * lgd * ead)), 2)
+            if isinstance(predictions, (pd.Series, pd.DataFrame)):
+                if not df.index.is_unique or not predictions.index.is_unique or len(predictions) != len(df) or not df.index.isin(predictions.index).all():
+                    raise DataValidationError("Labeled default probabilities must identify every loan row exactly once.")
+                predictions = predictions.reindex(df.index)
+            try:
+                pd_prob = np.asarray(predictions, dtype=float)
+                ead = df["loan_amount"].to_numpy(dtype=float)
+            except (TypeError, ValueError) as exc:
+                raise DataValidationError("Loan amounts and default probabilities must be numeric.") from exc
+            if pd_prob.shape == (len(df), 1):
+                pd_prob = pd_prob[:, 0]
+            if pd_prob.shape != (len(df),) or not np.isfinite(pd_prob).all() or not ((0 <= pd_prob) & (pd_prob <= 1)).all():
+                raise DataValidationError("Supply one finite default probability in [0, 1] per loan row.")
+            if not np.isfinite(ead).all() or (ead < 0).any():
+                raise DataValidationError("Each loan exposure must be finite and nonnegative.")
+            loss = float(np.dot(pd_prob * 0.45, ead))
+            exposure = float(ead.sum())
+            kpis["expected_loss_total"] = round(loss, 2)
+            if exposure > 0:
+                kpis["expected_loss_ratio"] = loss / exposure
         return kpis
 
     def get_validation_rules(self) -> list[ValidationRule]:

@@ -17,6 +17,9 @@ class TransportationDomainPlugin(BaseDomainPlugin):
         description="ETA prediction, Vehicle Routing (CVRP), freight cost optimization, and on-time delivery tracking.",
         compliance_frameworks=["ISO-28000", "DOT-Safety"],
         kpis=["on_time_delivery_rate", "avg_transit_hours", "cost_per_km"],
+        kpi_definitions={
+            "cost_per_km": "Total freight_cost divided by total distance_km across complete trips. Requires nonnegative distances with positive total distance.",
+        },
         recommended_models=["cvrp_solver", "transportation_lp", "gradient_boosting"],
         default_target="delayed",
         config_file="configs/domains/transportation.yaml",
@@ -25,9 +28,9 @@ class TransportationDomainPlugin(BaseDomainPlugin):
     def engineer_domain_features(self, df: pd.DataFrame) -> pd.DataFrame:
         out = df.copy()
         if {"distance_km", "planned_hours"}.issubset(out.columns):
-            out["planned_speed_kmh"] = out["distance_km"] / np.maximum(out["planned_hours"], 0.1)
+            out["planned_speed_kmh"] = out["distance_km"] / out["planned_hours"].where(out["planned_hours"].gt(0))
         if {"freight_cost", "distance_km"}.issubset(out.columns):
-            out["cost_per_km"] = out["freight_cost"] / np.maximum(out["distance_km"], 1.0)
+            out["cost_per_km"] = out["freight_cost"] / out["distance_km"].where(out["distance_km"].gt(0))
         return out
 
     def compute_domain_kpis(self, df: pd.DataFrame, *, predictions: np.ndarray | None = None) -> dict[str, float]:
@@ -37,7 +40,10 @@ class TransportationDomainPlugin(BaseDomainPlugin):
         if "actual_hours" in df.columns:
             kpis["avg_transit_hours"] = round(float(df["actual_hours"].mean()), 2)
         if {"freight_cost", "distance_km"}.issubset(df.columns):
-            kpis["cost_per_km"] = round(float(df["freight_cost"].sum() / max(df["distance_km"].sum(), 1.0)), 3)
+            trips = df[["freight_cost", "distance_km"]].replace([np.inf, -np.inf], np.nan).dropna()
+            distances = trips["distance_km"]
+            if distances.ge(0).all() and distances.sum() > 0:
+                kpis["cost_per_km"] = round(float(trips["freight_cost"].sum() / distances.sum()), 3)
         return kpis
 
     def generate_sample_dataset(self, n_samples: int = 200, random_state: int = 42) -> pd.DataFrame:

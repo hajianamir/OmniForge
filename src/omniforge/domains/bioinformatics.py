@@ -16,7 +16,7 @@ class BioinformaticsDomainPlugin(BaseDomainPlugin):
         display_name="Bioinformatics & Genomics",
         description="High-dimensional gene expression modeling, biomarker selection, molecular response, and survival curves.",
         compliance_frameworks=["HIPAA", "GxP", "FAIR-Data"],
-        kpis=["responder_rate", "mean_log2_fold_change", "biomarker_signal_snr"],
+        kpis=["responder_rate", "mean_log2_fold_change"],
         recommended_models=["elastic_net", "random_forest", "cox_ph", "feature_selector"],
         default_target="drug_response",
         config_file="configs/domains/bioinformatics.yaml",

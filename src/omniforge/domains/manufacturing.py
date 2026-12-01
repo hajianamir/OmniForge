@@ -17,6 +17,9 @@ class ManufacturingDomainPlugin(BaseDomainPlugin):
         description="Predictive maintenance, Remaining Useful Life (RUL), OEE tracking, and defect anomaly detection.",
         compliance_frameworks=["ISO-9001", "IATF-16949"],
         kpis=["oee_score", "failure_rate", "mean_vibration_rms", "yield_pct"],
+        kpi_definitions={
+            "yield_pct": "100 × sum(good_units) / sum(total_units) across complete batches with valid unit counts and positive total production.",
+        },
         recommended_models=["anomaly_detector", "gradient_boosting", "cox_ph", "digital_twin"],
         default_target="machine_failure",
         config_file="configs/domains/manufacturing.yaml",
@@ -34,6 +37,11 @@ class ManufacturingDomainPlugin(BaseDomainPlugin):
         kpis: dict[str, float] = {}
         if {"availability", "performance", "quality_rate"}.issubset(df.columns):
             kpis["oee_score"] = round(float((df["availability"] * df["performance"] * df["quality_rate"]).mean()), 4)
+        if {"good_units", "total_units"}.issubset(df):
+            production = df[["good_units", "total_units"]].replace([np.inf, -np.inf], np.nan).dropna()
+            total = float(production["total_units"].sum())
+            if total > 0 and production["good_units"].between(0, production["total_units"]).all():
+                kpis["yield_pct"] = 100 * float(production["good_units"].sum()) / total
         if "machine_failure" in df.columns:
             kpis["failure_rate"] = round(float(df["machine_failure"].mean()), 4)
         if "vibration_rms" in df.columns:
