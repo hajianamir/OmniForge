@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from functools import partial
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -13,9 +14,10 @@ from omniforge.api.studios.schemas import DAGRunReq, wb_cache_and_respond
 from omniforge.automl.backends import AutoMLBackendHub
 from omniforge.core.performance import compute_df_fingerprint
 from omniforge.core.types import Principal
-from omniforge.data.cleaning import CleaningConfig
-from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig
+from omniforge.data.cleaning import CleaningConfig, DataCleaner
+from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig, SplitStrategyType
 from omniforge.features.engineering import FeatureConfig, FeatureEngineeringPipeline
+from omniforge.features.inference import WorkbenchInputPreprocessor
 from omniforge.pipelines.builder import PipelineBuilder
 from omniforge.pipelines.executor import PipelineExecutor
 
@@ -34,12 +36,51 @@ def _initial_split_frames(
     """Extract active Split-Lock train/test frames or deterministic 80/20 holdout frames for leak-free DAG execution."""
     train_df, test_df, _ = _wb().get_active_split_frames(state, active_df)
     if test_df is not None:
-        return train_df.loc[:, df.columns], test_df.loc[:, df.columns]
+        return train_df, test_df
     n = len(df)
     if n < 5:
         return df.copy(), pd.DataFrame(columns=df.columns)
     result = LeakageSafeSplitter(SplitConfig(test_size=0.2)).split(df, target_col=target)
     return result.train_df, result.test_df
+
+
+class _DAGFoldTransform:
+    """Fit the requested modeling transforms without changing a fold's row membership."""
+
+    def __init__(self, *, stages: tuple[str, ...], chronological: bool) -> None:
+        self.stages = stages
+        self.chronological = chronological
+        self.transformers: list[DataCleaner | FeatureEngineeringPipeline] = []
+        self.normalizer = WorkbenchInputPreprocessor(mode="raw")
+
+    def fit_transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        frame = X
+        self.transformers.clear()
+        for stage in self.stages:
+            if stage == "clean":
+                cleaner = DataCleaner(CleaningConfig(
+                    drop_exact_duplicates=False, outlier_action="flag", causal_time_series=self.chronological,
+                ))
+                frame, report = cleaner.fit_transform(frame)
+                frame = frame.drop(columns=report.columns_added)
+                self.transformers.append(cleaner)
+            else:
+                features = FeatureEngineeringPipeline(FeatureConfig(
+                    scale_numeric="standard", create_interactions=frame.shape[1] >= 2,
+                ))
+                frame = features.fit_transform(frame)
+                self.transformers.append(features)
+        return self.normalizer.fit(frame).transform(frame)
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        frame = X
+        for transformer in self.transformers:
+            if isinstance(transformer, DataCleaner):
+                frame, report = transformer.transform(frame)
+                frame = frame.drop(columns=report.columns_added)
+            else:
+                frame = transformer.transform(frame)
+        return self.normalizer.transform(frame)
 
 
 @router.post("/s10/run")
@@ -62,17 +103,23 @@ def s10_run_dag(
     target = req.target if req.target is not None else (targets[0] if targets else None)
     if "automl" in req.stages and target is None:
         raise HTTPException(status_code=422, detail="Select a target before running the AutoML stage.")
+    locked_split = scope_lock if isinstance(scope_lock, dict) and scope_lock.get("active") else {}
+    split_controls = {locked_split[key] for key in ("group_col", "time_col", "row_id_col") if locked_split.get(key)}
+    if "automl" in req.stages and target in split_controls:
+        raise HTTPException(status_code=422, detail="The AutoML target must be separate from the Split Lock controls.")
     if target is not None and ("features" in req.stages or "automl" in req.stages):
-        df = df.drop(columns=[col for col in targets if col != target])
+        df = df.drop(columns=(set(targets) - {target}) | split_controls, errors="ignore")
     if "automl" in req.stages and df.shape[1] < 2:
         raise HTTPException(status_code=422, detail="AutoML requires a predictor in addition to the target.")
 
-    init_train, init_test = _initial_split_frames(state, active_df, df, target)
+    locked_train, locked_test = _initial_split_frames(state, active_df, df, target)
+    init_train, init_test = (part.loc[:, df.columns] for part in (locked_train, locked_test))
     if "automl" in req.stages and init_test.empty:
         raise HTTPException(status_code=400, detail="Predictive pipelines require a separate holdout partition.")
-    locked_split = state.get("uap_split_lock") or {}
-    locked_time = locked_split.get("time_col") if locked_split.get("active") and locked_split.get("strategy") == "time_series" else None
-
+    split_strategy = cast(SplitStrategyType, locked_split.get("strategy", "auto"))
+    locked_time = locked_split.get("time_col") if split_strategy == "time_series" else None
+    locked_group = locked_split.get("group_col") if split_strategy == "group" else None
+    gap = locked_split.get("gap", 0) if split_strategy == "time_series" else 0
     builder = PipelineBuilder(name="OmniForge_DAG_Workflow")
     prev: str | None = None
     nodes: list[dict[str, Any]] = []
@@ -183,30 +230,44 @@ def s10_run_dag(
             builder.add_step(node_id, _step_features, depends_on=[prev] if prev else [])
         else:  # The request schema restricts the remaining stage to AutoML.
             assert target is not None
+            preprocessing_stages = tuple(stage for stage in req.stages[:idx] if stage in {"clean", "features"})
 
-            def _run_fast(ctx: Any, tgt: str = target) -> dict[str, Any]:
-                train_df: pd.DataFrame = ctx.get("train_df")
-                if tgt not in train_df.columns:
-                    raise HTTPException(status_code=422, detail="An upstream stage removed the AutoML target.")
-                X_d, y_d, t_d = _wb()._prepare_xy(train_df, tgt, raw_features=True)
-                w_df = X_d.copy()
-                w_df[tgt] = y_d.to_numpy()
-                # Keep the reserved test rows out of model selection.
+            def _run_fast(_ctx: Any, tgt: str = target, stages: tuple[str, ...] = preprocessing_stages) -> dict[str, Any]:
+                # Refit the requested stages inside the stacker's own holdout and folds.
+                # The DAG's preview frames have already seen all outer-training predictors.
                 r = AutoMLBackendHub.run(
-                    w_df,
+                    init_train,
                     target_col=tgt,
                     backend="multi_layer_stacker",
-                    task_type=t_d,
                     time_budget_seconds=15.0,
+                    split_strategy=split_strategy,
+                    cv_folds=locked_split.get("cv_folds", 3),
+                    random_seed=locked_split.get("random_seed", 42),
+                    groups=locked_train[locked_group].to_numpy() if locked_group else None,
+                    time_values=locked_train[locked_time].to_numpy() if locked_time else None,
+                    gap=gap,
+                    fold_transform_factory=partial(
+                        _DAGFoldTransform, stages=stages, chronological=split_strategy == "time_series",
+                    ),
                 )
+                evaluation = getattr(r, "extra", {}).get("evaluation", {})
                 return {
                     "best_model": r.best_model_name,
                     "score": r.best_score,
                     "score_partition": "validation",
                     "primary_metric": r.primary_metric,
-                    "lift": r.lift_over_best_baseline,
-                    "reserved_test_rows": len(ctx.get("test_df")),
-                    "upstream_data_fingerprint": compute_df_fingerprint(w_df),
+                    "lift": None,
+                    "lift_status": "unavailable_without_reserved_test_scoring",
+                    "validation_baseline_score": evaluation.get("validation_baseline_score"),
+                    "validation_baseline_name": evaluation.get("validation_baseline_name"),
+                    "development_rows": evaluation.get("n_train"),
+                    "validation_rows": evaluation.get("n_validation"),
+                    "reserved_test_rows": len(init_test),
+                    "selection_split_strategy": evaluation.get("validation_split_strategy", split_strategy),
+                    "selection_gap": gap,
+                    "preprocessing_fit_scope": "development_and_fold_training_only",
+                    "fold_preprocessing_stages": list(stages),
+                    "selection_input_fingerprint": compute_df_fingerprint(init_train),
                 }
 
             builder.add_step(node_id, _run_fast, depends_on=[prev] if prev else [])

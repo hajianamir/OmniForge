@@ -7,8 +7,9 @@ import platform
 import shutil
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 import pandas as pd
@@ -264,7 +265,7 @@ class _CaruanaStackPredictor:
 
     def __init__(
         self,
-        preprocessor: ColumnTransformer,
+        preprocessor: ColumnTransformer | _StackFoldPreprocessor,
         l1_models: dict[str, Any],
         l2_models: dict[str, Any],
         weights: dict[str, float],
@@ -383,7 +384,7 @@ def _caruana_greedy_weights(
 
 @dataclass
 class _StackingScope:
-    preprocessor: ColumnTransformer
+    preprocessor: ColumnTransformer | _StackFoldPreprocessor
     train_matrix: np.ndarray
     eval_matrix: np.ndarray
     estimators: dict[str, Any] = field(default_factory=dict)
@@ -391,12 +392,52 @@ class _StackingScope:
     inner_preds: dict[str, np.ndarray] = field(default_factory=dict)
 
 
+class _FoldTransform(Protocol):
+    def fit_transform(self, X: pd.DataFrame) -> pd.DataFrame: ...
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame: ...
+
+
+class _StackFoldPreprocessor:
+    """Replay optional study transforms inside a stacker's own fit scope."""
+
+    def __init__(self, stage_transform: _FoldTransform) -> None:
+        self.stage_transform = stage_transform
+
+    def fit_transform(self, X: pd.DataFrame) -> np.ndarray:
+        self.feature_names_in_ = X.columns.to_numpy()
+        transformed = self.stage_transform.fit_transform(X)
+        if not transformed.index.equals(X.index):
+            raise AutoMLError("Fold transformations must preserve training row identities and order.")
+        self.base = _build_preprocessor(transformed)
+        return np.asarray(self.base.fit_transform(transformed))
+
+    def transform(self, X: pd.DataFrame) -> np.ndarray:
+        transformed = self.stage_transform.transform(X)
+        if not transformed.index.equals(X.index):
+            raise AutoMLError("Fold transformations must preserve evaluation row identities and order.")
+        return np.asarray(self.base.transform(transformed))
+
+    def get_feature_names_out(self) -> np.ndarray:
+        return np.asarray(self.base.get_feature_names_out())
+
+
+def _stack_preprocessor(
+    X: pd.DataFrame, factory: Callable[[], _FoldTransform] | None,
+) -> ColumnTransformer | _StackFoldPreprocessor:
+    return _StackFoldPreprocessor(factory()) if factory is not None else _build_preprocessor(X)
+
+
 class MultiLayerStackingAutoML:
     """AutoGluon-inspired K-Fold Out-of-Fold Multi-Layer Stack Ensembling + Caruana Weighted Ensemble."""
 
-    def __init__(self, *, cv_folds: int = 4, random_seed: int = 42) -> None:
+    def __init__(
+        self, *, cv_folds: int = 4, random_seed: int = 42,
+        fold_transform_factory: Callable[[], _FoldTransform] | None = None,
+    ) -> None:
         self.cv_folds = max(2, int(cv_folds))
         self.random_seed = int(random_seed)
+        self.fold_transform_factory = fold_transform_factory
 
     def _layer1_specs(self, is_clf: bool) -> dict[str, Any]:
         jobs = parallel_n_jobs()
@@ -491,12 +532,12 @@ class MultiLayerStackingAutoML:
         self, X: pd.DataFrame, y: np.ndarray, X_eval: pd.DataFrame, specs: dict[str, Any],
         classes: np.ndarray | None, inner_folds: list[tuple[np.ndarray, np.ndarray]],
     ) -> _StackingScope:
-        pre = _build_preprocessor(X)
+        pre = _stack_preprocessor(X, self.fold_transform_factory)
         train_matrix = pre.fit_transform(X)
         eval_matrix = pre.transform(X_eval)
         inner_matrices = []
         for train, valid in inner_folds:
-            transformer = _build_preprocessor(X.iloc[train])
+            transformer = _stack_preprocessor(X.iloc[train], self.fold_transform_factory)
             inner_matrices.append((transformer.fit_transform(X.iloc[train]), transformer.transform(X.iloc[valid])))
         scope = _StackingScope(pre, train_matrix, eval_matrix)
         for name, proto in specs.items():
@@ -982,11 +1023,14 @@ class AutoMLBackendHub:
         gap: int = 0,
         holdout: tuple[pd.DataFrame, pd.Series] | None = None,
         holdout_strategy: str | None = None,
+        fold_transform_factory: Callable[[], _FoldTransform] | None = None,
     ) -> MultiBackendAutoMLResult:
         """Run any selected AutoML engine with baseline comparison and optional native fallback."""
         if target_col not in df.columns:
             raise AutoMLError(f"Target column '{target_col}' not found in DataFrame.")
         req_backend = str(backend).lower().strip()
+        if fold_transform_factory is not None and req_backend != "multi_layer_stacker":
+            raise AutoMLError("Optional fold transformations require the nested stacking backend.")
         clean_df = df.dropna(subset=[target_col]).copy()
         y_all = clean_df[target_col]
         X_all = clean_df.drop(columns=[target_col])
@@ -1086,9 +1130,12 @@ class AutoMLBackendHub:
             raise AutoMLError("Insufficient rows to preserve the requested chronological embargo.")
         tr_df = clean_df.iloc[split_res.train_indices]
         va_df = clean_df.iloc[split_res.test_indices]
-        input_columns = nonconstant_predictors(tr_df.drop(columns=[target_col]))
+        raw_inputs = tr_df.drop(columns=[target_col])
+        input_columns = (
+            list(raw_inputs.columns) if fold_transform_factory is not None else nonconstant_predictors(raw_inputs)
+        )
         if not input_columns:
-            raise AutoMLError("No nonconstant predictors remain on the training partition.")
+            raise AutoMLError("No usable predictors remain on the training partition.")
         tr_df, va_df = (frame.loc[:, [*input_columns, target_col]] for frame in (tr_df, va_df))
         X_tr, y_tr = tr_df.drop(columns=[target_col]), tr_df[target_col]
         X_va, y_va = va_df.drop(columns=[target_col]), va_df[target_col]
@@ -1097,7 +1144,7 @@ class AutoMLBackendHub:
             result: dict[str, Any], *, extra: dict[str, Any] | None = None, leaderboard_partition: str = "validation",
         ) -> MultiBackendAutoMLResult:
             # Fit baseline preprocessing on the same development rows as the selected adapter.
-            preprocessor = _build_preprocessor(X_tr)
+            preprocessor = _stack_preprocessor(X_tr, fold_transform_factory)
             X_train_values = preprocessor.fit_transform(X_tr)
             baseline_columns = preprocessor.get_feature_names_out()
             X_train_matrix = pd.DataFrame(X_train_values, columns=baseline_columns, index=X_tr.index)
@@ -1168,6 +1215,7 @@ class AutoMLBackendHub:
                 "lift_comparison": {"status": "unavailable", "reason": "Selection and scoring share the validation partition."},
                 "n_train": len(X_tr),
                 "n_validation": len(X_va),
+                "validation_split_strategy": split_res.strategy_used,
             }
             test_positions = None
             if holdout is not None:
@@ -1240,7 +1288,9 @@ class AutoMLBackendHub:
 
         # Specialized engines select using development rows only.
         if exec_backend == "multi_layer_stacker":
-            res = MultiLayerStackingAutoML(cv_folds=cv_folds, random_seed=random_seed).fit(
+            res = MultiLayerStackingAutoML(
+                cv_folds=cv_folds, random_seed=random_seed, fold_transform_factory=fold_transform_factory,
+            ).fit(
                 X_tr, y_tr, X_va, y_va, resolved_task,
                 groups=stack_groups[split_res.train_indices] if stack_groups is not None else None,
                 time_ordered=stack_ordered, gap=gap,
