@@ -22,6 +22,7 @@ from sklearn.metrics import r2_score
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import export_text
 
+from omniforge.core.exceptions import ModelError
 from omniforge.core.logging import get_logger
 from omniforge.core.types import TaskType
 
@@ -66,7 +67,7 @@ def _build_linear_strings(
     wrap_sigmoid: bool = False,
 ) -> tuple[str, str]:
     """Assemble readable plain-text and LaTeX linear/logistic equations."""
-    non_zero = [(name, float(coef)) for name, coef in terms if abs(float(coef)) > 1e-12]
+    non_zero = [(name, float(coef)) for name, coef in terms if float(coef) != 0.0]
     non_zero.sort(key=lambda item: abs(item[1]), reverse=True)
     shown = non_zero[:max_terms]
     omitted = max(0, len(non_zero) - len(shown))
@@ -141,15 +142,10 @@ def _build_external_deployment_formulas(
             "external_usage_summary": "Portable evaluation is unavailable for this structural equation.",
         }
 
-    # Keep all non-trivial physical coefficients sorted by magnitude
-    terms = [
-        (str(k), float(v))
-        for k, v in coefficients.items()
-        if isinstance(v, (int, float)) and math.isfinite(float(v)) and abs(float(v)) > 1e-12
-    ]
-    terms.sort(key=lambda kv: abs(kv[1]), reverse=True)
-    # Keep all statistically non-zero / impactful terms without an arbitrary hard cap
-    used_terms = [kv for kv in terms if abs(float(kv[1])) > 1e-12]
+    # A small slope can contribute substantially in the original feature units.
+    used_terms = [(name, value) for name, value in coefficients.items() if value != 0.0]
+    if not math.isfinite(float(intercept)) or any(not math.isfinite(value) for _, value in used_terms):
+        raise ModelError("Portable equation parameters must be finite.")
     safe_tgt = _safe_identifier(target_name)
 
     # 1. Standalone Zero-Dependency Python Function
@@ -165,6 +161,12 @@ def _build_external_deployment_formulas(
         "    " + repr(f"Predict {target_name} from input feature values."),
         f"    val = {b0:{number_format}}",
     ]
+    if equation_type == "exact_closed_form" and coefficients:
+        py_lines.extend([
+            f"    inputs = {{key: float(row[key]) for key in {tuple(coefficients)!r}}}",
+            "    if not all(math.isfinite(value) for value in inputs.values()):",
+            "        raise ValueError('Exact prediction requires finite prepared feature values.')",
+        ])
     for fname, coef in used_terms:
         sign = "+" if coef >= 0 else "-"
         rule = encoding.get(fname)
@@ -180,6 +182,8 @@ def _build_external_deployment_formulas(
                 "        numeric = math.nan",
             ])
             expression = f"(numeric if math.isfinite(numeric) else {rule['fill']!r})"
+        elif equation_type == "exact_closed_form":
+            expression = f"inputs[{fname!r}]"
         else:
             expression = f"float(row.get({fname!r}, 0.0))"
         py_lines.append(f"    val {sign}= {abs(coef):{number_format}} * {expression}")
@@ -195,7 +199,9 @@ def _build_external_deployment_formulas(
     else:
         py_lines.append("    return val")
     sample_features = dict.fromkeys(encoding[fname]["feature"] if fname in encoding else fname for fname, _ in used_terms)
-    sample_dict = ", ".join(f"{feature!r}: 0.0" for feature in list(sample_features)[:5])
+    if equation_type == "exact_closed_form":
+        sample_features = dict.fromkeys(coefficients)
+    sample_dict = ", ".join(f"{feature!r}: 0.0" for feature in sample_features)
     py_lines.extend([
         "",
         'if __name__ == "__main__":',
@@ -229,7 +235,8 @@ def _build_external_deployment_formulas(
     for fname, coef in used_terms:
         sign = "+" if coef >= 0 else "-"
         q_col = '"' + fname.replace('"', '""') + '"'
-        sql_parts.append(f"    {sign} {abs(coef):{number_format}} * COALESCE({q_col}, 0.0)")
+        operand = q_col if equation_type == "exact_closed_form" else f"COALESCE({q_col}, 0.0)"
+        sql_parts.append(f"    {sign} {abs(coef):{number_format}} * {operand}")
     sql_body = "\n".join(sql_parts)
     if use_sigmoid:
         formula_sql = (
@@ -332,6 +339,8 @@ class ModelEquationReport(BaseModel):
     formula_matlab: str = ""
     intercept: float | None = None
     parameter_count: int | None = None
+    output_index: int | None = None
+    output_equations: list[ModelEquationReport] = Field(default_factory=list)
     coefficients_table: list[dict[str, Any]] = Field(default_factory=list)
     layer_summary: list[dict[str, Any]] = Field(default_factory=list)
     decision_rules_text: str | None = None
@@ -458,7 +467,13 @@ class ModelEquationExtractor:
         is_clf = task_val in (TaskType.BINARY_CLASSIFICATION, TaskType.MULTICLASS_CLASSIFICATION)
 
         # Resolve feature names cleanly
-        resolved_features = list(feature_names or getattr(model, "feature_names_", []) or [])
+        resolved_features = list(feature_names or [])
+        for attribute in ("feature_names_", "feature_names_in_"):
+            if resolved_features:
+                break
+            fitted_names = getattr(model, attribute, None)
+            if fitted_names is not None:
+                resolved_features = [str(name) for name in fitted_names]
         if not resolved_features and isinstance(X_reference, pd.DataFrame):
             resolved_features = [str(c) for c in X_reference.columns]
 
@@ -784,6 +799,7 @@ class ModelEquationExtractor:
         task_str: str,
         is_clf: bool,
         max_terms: int,
+        output_index: int | None = None,
     ) -> ModelEquationReport:
         if estimator is None or not hasattr(estimator, "coef_"):
             return ModelEquationReport(
@@ -802,8 +818,25 @@ class ModelEquationExtractor:
 
         # Handle binary vs multiclass vs regression coefficient vectors
         is_multiclass = is_clf and raw_coef.ndim == 2 and raw_coef.shape[0] > 1
-        coef_vec = raw_coef[0] if raw_coef.ndim == 2 else raw_coef.ravel()
-        intercept_scaled = float(raw_intercept[0]) if len(raw_intercept) else 0.0
+        if not is_clf and raw_coef.ndim == 2 and output_index is None:
+            outputs = [
+                cls._extract_linear_model(
+                    estimator=estimator, scaler=scaler, model_name=model_name, model_family=model_family,
+                    category=category, feature_names=feature_names, target_name=f"{target_name}_{index}",
+                    task_str=task_str, is_clf=False, max_terms=max_terms, output_index=index,
+                )
+                for index in range(raw_coef.shape[0])
+            ]
+            return ModelEquationReport(
+                model_name=model_name, model_family=model_family, category=category, target_name=target_name,
+                task_type=task_str, equation_type="multioutput_linear", output_equations=outputs,
+                plain_equation="[" + ", ".join(report.target_name for report in outputs) + "]",
+                latex_equation=r"\hat{\mathbf{y}} = B\mathbf{x} + \mathbf{b}",
+                external_usage_summary="Evaluate each output equation in order to obtain the prediction vector.",
+            )
+        component = output_index or 0
+        coef_vec = raw_coef[component] if raw_coef.ndim == 2 else raw_coef.ravel()
+        intercept_scaled = float(raw_intercept[component if len(raw_intercept) > 1 else 0]) if len(raw_intercept) else 0.0
 
         n_feat = len(coef_vec)
         names = list(feature_names[:n_feat]) if len(feature_names) >= n_feat else [f"x_{i + 1}" for i in range(n_feat)]
@@ -812,7 +845,7 @@ class ModelEquationExtractor:
         # w_j * (x_j - mu_j) / sigma_j + b = (b - sum(w_j * mu_j / sigma_j)) + sum((w_j / sigma_j) * x_j)
         if scaler is not None and hasattr(scaler, "mean_") and hasattr(scaler, "scale_"):
             means = np.asarray(scaler.mean_, dtype=float).ravel()
-            scales = np.where(np.asarray(scaler.scale_, dtype=float).ravel() > 1e-12, np.asarray(scaler.scale_, dtype=float).ravel(), 1.0)
+            scales = np.asarray(scaler.scale_, dtype=float).ravel()
             if len(means) == n_feat and len(scales) == n_feat:
                 beta_orig = coef_vec / scales
                 beta0_orig = float(intercept_scaled - np.sum(coef_vec * means / scales))
@@ -831,8 +864,8 @@ class ModelEquationExtractor:
         for fname, b_raw, b_std in zip(names, beta_orig, std_weights, strict=False):
             row: dict[str, Any] = {
                 "Feature": fname,
-                "Raw Coefficient (beta)": round(float(b_raw), 6),
-                "Standardized Weight (w)": round(float(b_std), 6),
+                "Raw Coefficient (beta)": float(b_raw),
+                "Standardized Weight (w)": float(b_std),
                 "Effect Direction": "Positive (+)" if b_raw > 0 else ("Negative (-)" if b_raw < 0 else "Neutral (0)"),
                 "Relative Weight %": round(abs(float(b_std)) / total_abs_std * 100.0, 2),
             }
@@ -892,7 +925,7 @@ class ModelEquationExtractor:
                 c_int = float(raw_intercept[idx]) if len(raw_intercept) > idx else 0.0
                 if scaler is not None and hasattr(scaler, "mean_") and hasattr(scaler, "scale_"):
                     means = np.asarray(scaler.mean_, dtype=float).ravel()
-                    scales = np.where(np.asarray(scaler.scale_, dtype=float).ravel() > 1e-12, np.asarray(scaler.scale_, dtype=float).ravel(), 1.0)
+                    scales = np.asarray(scaler.scale_, dtype=float).ravel()
                     b_c = c_vec / scales
                     b0_c = float(c_int - np.sum(c_vec * means / scales))
                 else:
@@ -934,6 +967,7 @@ class ModelEquationExtractor:
             task_type=task_str,
             equation_type="multiclass_softmax_structure" if is_multiclass else "exact_closed_form",
             response_class=pos_cls,
+            output_index=output_index,
             coefficients={} if is_multiclass else dict(zip(names, beta_orig.astype(float).tolist(), strict=True)),
             plain_equation=plain,
             latex_equation=latex,
