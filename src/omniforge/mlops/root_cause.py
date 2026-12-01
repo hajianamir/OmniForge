@@ -14,6 +14,8 @@ from scipy import stats
 from omniforge.core.exceptions import DataValidationError
 from omniforge.core.logging import get_logger
 from omniforge.core.types import DriftStatus
+from omniforge.core.utils import to_json_safe
+from omniforge.data.splitting import temporal_row_order
 from omniforge.evaluation.interpretability import InterpretabilityEngine
 from omniforge.mlops.drift import DriftDetector, DriftReport, FeatureDriftResult
 
@@ -31,8 +33,8 @@ class DriftedFeature(BaseModel):
     psi: float | None = None
     wasserstein_distance: float | None = None
     js_divergence: float | None = None
-    delta_prediction: float = 0.0  # prediction-shift attribution (Delta-SHAP style)
-    abs_delta_prediction: float = 0.0
+    delta_prediction: float | None = None  # prediction-shift attribution (Delta-SHAP style)
+    abs_delta_prediction: float | None = None
     is_root_cause: bool = False
     is_symptom: bool = False
     root_cause_confidence: float = 0.0  # Legacy field for a heuristic ranking score.
@@ -51,7 +53,11 @@ class RootCauseReport(BaseModel):
     root_causes: list[str] = Field(default_factory=list)
     symptoms: list[str] = Field(default_factory=list)
     dag_edges: list[list[str]] = Field(default_factory=list)  # [parent, child] pairs
-    graph_method: str = "partial_correlation_with_heuristic_orientation"
+    undirected_edges: list[list[str]] = Field(default_factory=list)
+    graph_method: str = "pooled_partial_correlation_with_temporal_onset_hypotheses"
+    prediction_class: Any = None
+    attribution_rows_per_cohort: int = 0
+    unexplained_prediction_shift: float | None = None
     root_cause_score_method: str = "heuristic_drift_attribution_and_graph_position"
     prediction_shift: float | None = None
     prediction_response: str | None = None
@@ -69,7 +75,7 @@ class CausalDiscovery:
 
     Learns a parent-set DAG from observational tabular data using first-order partial
     correlation conditional-independence tests (PC skeleton), then orients edges using
-    a temporal column when available or deterministic stability/naming heuristics.
+    distinct measured drift onset windows when a temporal column is available.
     The parent map represents upstream hypotheses from an observational sample.
     """
 
@@ -97,6 +103,10 @@ class CausalDiscovery:
             return 0.0, 1.0
         outcomes = data[:, :2]
         outcomes = outcomes - outcomes.mean(axis=0)
+        outcome_scales = np.abs(outcomes).max(axis=0)
+        if (outcome_scales == 0).any():
+            return 0.0, 1.0
+        outcomes /= outcome_scales
         effective_controls = 0
         if cond_cols:
             controls = data[:, 2:]
@@ -135,8 +145,7 @@ class CausalDiscovery:
         Returns ``None`` if no window drifts (or if there are too few rows).
         Lower index = earlier shift = more likely upstream root cause.
         """
-        sdf = df.sort_values(time_col)
-        vals = pd.to_numeric(sdf[col], errors="coerce").dropna()
+        vals = pd.to_numeric(df[col], errors="coerce")
         if len(vals) < max(10, n_windows * 2):
             return None
         bounds = np.linspace(0, len(vals), n_windows + 1).astype(int)
@@ -155,19 +164,22 @@ class CausalDiscovery:
     def discover(
         self, df: pd.DataFrame, time_col: str | None = None
     ) -> dict[str, set[str]]:
-        """Return ``{child: set of proposed parents}`` adjacency.
+        """Return directed temporal hypotheses for compatibility with adjacency consumers."""
+        return self.discover_structure(df, time_col)[0]
 
-        Skeleton: start complete, drop edges where X ⟂ Y | S for some small S.
-        Orientation: temporal column (rolling drift onset) if provided, otherwise
-        deterministic stability + naming heuristics (sensor/process -> derived/KPI).
-        """
+    def discover_structure(
+        self, df: pd.DataFrame, time_col: str | None = None,
+    ) -> tuple[dict[str, set[str]], list[list[str]]]:
+        """Preserve associations with unidentified direction in an undirected edge list."""
+        if time_col is not None:
+            df = df.iloc[temporal_row_order(df, time_col)]
         numeric_cols = [
             c
             for c in df.select_dtypes(include=[np.number]).columns
             if c != time_col and df[c].dropna().nunique() > 1
         ]
         if len(numeric_cols) < 2:
-            return {c: set() for c in numeric_cols}
+            return {c: set() for c in numeric_cols}, []
 
         cols = list(numeric_cols)
 
@@ -192,93 +204,22 @@ class CausalDiscovery:
                     to_remove.add((a, b))
             edges -= to_remove
 
-        # ---- Orientation -------------------------------------------------------
-        # Sensor/process upstream keywords -> derived/KPI downstream keywords.
-        upstream_hints = (
-            "temp", "pressure", "flow", "voltage", "current", "level", "ph",
-            "ph_value", "rate", "speed", "vibration", "load", "torque", "signal",
-            "raw", "sensor", "input", "feed", "inlet", "outlet",
-        )
-        downstream_hints = (
-            "ratio", "diff", "delta", "change", "score", "index", "kpi",
-            "efficiency", "yield", "quality", "output", "result", "prediction",
-            "target", "label", "flag", "alert", "anomaly",
-        )
-
-        def upstream_score(col: str) -> float:
-            c = col.lower()
-            score = 0.0
-            for hint in upstream_hints:
-                if hint in c:
-                    score += 1.0
-            for hint in downstream_hints:
-                if hint in c:
-                    score -= 1.0
-            return score
-
-        # Temporal drift onset: earlier shifting feature is upstream (root cause).
-        onset: dict[str, int | None] = {}
-        if time_col and time_col in df.columns:
-            for c in cols:
-                onset[c] = self._rolling_window_drift_onset(df, time_col, c)
-
-        # Drift magnitude: higher shift = more likely upstream source of change.
-        drift: dict[str, float] = {}
-        if not (time_col and time_col in df.columns):
-            drift = {c: float(df[c].std(ddof=1)) if df[c].notna().sum() > 1 else 0.0 for c in cols}
-        else:
-            try:
-                sdf = df.sort_values(time_col)
-                n = len(sdf)
-                third = max(1, n // 3)
-                early = sdf.iloc[:third]
-                late = sdf.iloc[-third:]
-                det = DriftDetector()
-                for c in cols:
-                    rep = det.detect(early[[c]], late[[c]])
-                    drift[c] = (
-                        float(rep.features[0].psi)
-                        if rep.features and rep.features[0].psi is not None
-                        else 0.0
-                    )
-            except Exception:  # pragma: no cover - defensive
-                drift = {c: float(df[c].std()) for c in cols}
-
         parents: dict[str, set[str]] = {c: set() for c in cols}
+        undirected: list[list[str]] = []
+        # Repeated times provide no ordering within a simultaneous block.
+        onset = (
+            {c: self._rolling_window_drift_onset(df, time_col, c) for c in cols}
+            if time_col is not None and df[time_col].is_unique else {}
+        )
         for a, b in sorted(edges):
-            sa, sb = upstream_score(a), upstream_score(b)
-            oa, ob = onset.get(a), onset.get(b)
-            da, db = drift.get(a, 0.0), drift.get(b, 0.0)
-            # 1) Use relative temporal drift onset when available.
-            if oa is not None and ob is not None and oa != ob:
-                parent, child = (a, b) if oa < ob else (b, a)
-            elif oa is not None and ob is None:
-                parent, child = a, b  # a shifts, b does not -> a upstream
-            elif ob is not None and oa is None:
-                parent, child = b, a
-            # 2) Fall back to drift magnitude (higher shift = more likely source).
-            elif da != db:
-                parent, child = (a, b) if da > db else (b, a)
-            # 3) Fall back to naming heuristics.
-            elif sa > sb:
-                parent, child = a, b
-            elif sb > sa:
-                parent, child = b, a
+            first, second = onset.get(a), onset.get(b)
+            if first is None or second is None or first == second:
+                undirected.append([a, b])
+            elif first < second:
+                parents[b].add(a)
             else:
-                # Exact tie: deterministic by name.
-                parent, child = a, b
-            parents[child].add(parent)
-            logger.debug(
-                "root_cause_edge_oriented", parent=parent, child=child,
-                upstream_score_a=sa, upstream_score_b=sb, onset_a=oa, onset_b=ob,
-                drift_a=round(da, 4), drift_b=round(db, 4),
-            )
-
-        # ---- Cycle detection & removal -----------------------------------------
-        # Break any cycles introduced by conflicting heuristics: remove the edge
-        # with the weakest orientation signal (smallest |drift_a - drift_b|).
-        parents = self._break_cycles(parents, drift)
-        return parents
+                parents[a].add(b)
+        return parents, undirected
 
     @staticmethod
     def _break_cycles(
@@ -430,7 +371,7 @@ class DriftRootCauseAnalyzer:
         # ---- feature selection -----------------------------------------------
         all_cols = [c for c in reference_df.columns if c in current_df.columns]
         if feature_cols is not None:
-            feat_cols = [c for c in feature_cols if c in all_cols]
+            feat_cols = [c for c in feature_cols if c in all_cols and c not in (time_col, target_col)]
         else:
             feat_cols = [c for c in all_cols if c != target_col and c != time_col]
         if not feat_cols:
@@ -485,13 +426,13 @@ class DriftRootCauseAnalyzer:
                         for col, val in shap_local.get("attributions", {}).items():
                             if col in agg:
                                 agg[col].append(float(val))
-                    return {c: float(np.mean(v)) if v else 0.0 for c, v in agg.items()}
+                    return {c: float(np.mean(v)) for c, v in agg.items() if len(v) == len(sample_df)}
 
                 attrs_ref = _mean_attrs(ref_sample)
                 attrs_cur = _mean_attrs(cur_sample)
-                for col in drifted_cols:
+                for col in set(drifted_cols) & attrs_ref.keys() & attrs_cur.keys():
                     attributions[col] = round(
-                        float(attrs_cur.get(col, 0.0) - attrs_ref.get(col, 0.0)), 6
+                        float(attrs_cur[col] - attrs_ref[col]), 6
                     )
             except Exception as exc:  # pragma: no cover - defensive
                 logger.warning("root_cause_attribution_skipped", error_type=type(exc).__name__)
@@ -503,7 +444,7 @@ class DriftRootCauseAnalyzer:
         graph_cols = feat_cols
         if time_col is not None and time_col in all_cols and time_col not in feat_cols:
             graph_cols = [*feat_cols, time_col]
-        parents = cd.discover(
+        parents, undirected_edges = cd.discover_structure(
             pd.concat([reference_df[graph_cols], current_df[graph_cols]], ignore_index=True), time_col=time_col
         )
 
@@ -538,10 +479,6 @@ class DriftRootCauseAnalyzer:
                 col in drifted_set
                 and len(drifted_ancestors) > 0
             )
-            # A drifted source with no descendants is still a root cause (isolated source).
-            if col in drifted_set and not drifted_ancestors and not drifted_descendants:
-                is_root = True
-
             # Confidence: combine drift magnitude, attribution strength, and DAG position.
             n_ancestors = len(drifted_ancestors)
             n_descendants = len(drifted_descendants)
@@ -563,8 +500,8 @@ class DriftRootCauseAnalyzer:
                 psi=fres.psi,
                 wasserstein_distance=fres.wasserstein_distance,
                 js_divergence=fres.js_divergence,
-                delta_prediction=round(attributions.get(col, 0.0), 6),
-                abs_delta_prediction=round(abs(attributions.get(col, 0.0)), 6),
+                delta_prediction=attributions.get(col),
+                abs_delta_prediction=abs(attributions[col]) if col in attributions else None,
                 is_root_cause=is_root,
                 is_symptom=is_symptom,
                 root_cause_confidence=round(confidence, 4),
@@ -593,13 +530,13 @@ class DriftRootCauseAnalyzer:
                     if drift_result is not None and drift_result.psi is not None
                     else "PSI=n/a"
                 )
-                attr = attributions.get(rc, 0.0)
+                attr_text = f"{attributions[rc]:+.4f}" if rc in attributions else "unavailable"
                 conf = conf_lookup.get(rc, 0.0)
                 conf_str = f"heuristic score={conf:.2f}"
                 prescriptions.append(
                     f"ROOT CAUSE HYPOTHESIS '{rc}' ({psi_str}, {conf_str}): investigate upstream "
                     f"sensor/source feed for '{rc}' (attributed prediction shift "
-                    f"{attr:+.4f}); check calibration, sensor drift, or upstream ETL change."
+                    f"{attr_text}); check calibration, sensor drift, or upstream ETL change."
                 )
             for sym in symptoms:
                 anc = ", ".join(
@@ -626,6 +563,13 @@ class DriftRootCauseAnalyzer:
             root_causes=root_causes,
             symptoms=symptoms,
             dag_edges=dag_edges,
+            undirected_edges=undirected_edges,
+            prediction_class=to_json_safe(max(model.classes_)) if model is not None and response_kind == "class_probability" else None,
+            attribution_rows_per_cohort=n_attr if attributions else 0,
+            unexplained_prediction_shift=(
+                round(prediction_shift - sum(attributions.values()), 6)
+                if prediction_shift is not None and attributions else None
+            ),
             prediction_shift=prediction_shift,
             prediction_response=response_kind,
             attributed_prediction_shift=round(sum(attributions.values()), 6) if attributions else None,

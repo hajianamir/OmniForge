@@ -20,6 +20,7 @@ class _FittedScorer:
 
     def __init__(self, entry: dict[str, Any]) -> None:
         self._entry = entry
+        self.classes_ = getattr(entry["_estimator"], "classes_", None)
         self.task_type = SupervisoryPredictionMonitor._model_task(entry["_estimator"])
 
     def predict(self, frame: pd.DataFrame) -> Any:
@@ -46,7 +47,7 @@ def analyze_study_cohorts(state: dict[str, Any], req: RootCauseReq) -> dict[str,
             train, _, lock = get_active_split_frames(state, active)
         except DataValidationError as exc:
             raise HTTPException(status_code=400, detail="The active Split Lock cannot be verified.") from exc
-        reference = train.loc[:, analysis.columns]
+        reference = train
         reference_label = "active_training_partition" if lock else "active_study"
     else:
         reference = named_datasets.get(req.reference_dataset)

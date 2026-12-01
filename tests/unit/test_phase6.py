@@ -80,7 +80,7 @@ def test_causal_discovery_dag_is_well_formed():
         assert par_set <= nodes
 
 
-def test_root_cause_isolates_source_as_root_cause():
+def test_observational_shift_preserves_unidentified_direction():
     ref, cur = _make_shifted_pair()
     model = _PredictShiftModel()
     report = DriftRootCauseAnalyzer(random_seed=7).analyze(
@@ -88,14 +88,15 @@ def test_root_cause_isolates_source_as_root_cause():
     )
     assert isinstance(report, RootCauseReport)
     assert report.overall_status.value in ("warning", "critical")
-    assert "source" in report.root_causes, f"source should be root cause; got {report.root_causes}"
+    assert not report.root_causes and not report.dag_edges
+    assert report.undirected_edges
     assert report.total_attribution > 0.0
     # DAG edges are [parent, child] pairs, well-formed.
     for edge in report.dag_edges:
         assert len(edge) == 2
         assert edge[0] != edge[1]
     # At least one remediation prescription mentions root cause.
-    assert any("ROOT CAUSE" in p for p in report.remediation_prescriptions)
+    assert any("no clear upstream root cause" in p for p in report.remediation_prescriptions)
 
 
 def test_root_cause_no_model_still_works():
@@ -316,8 +317,11 @@ def test_deltashap_integration():
     assert isinstance(report, RootCauseReport)
     # Every drifted feature should carry a Delta-SHAP attribution.
     for f in report.drifted_features:
-        assert f.abs_delta_prediction >= 0.0
-        assert isinstance(f.delta_prediction, float)
+        if f.status.value in {"warning", "critical"}:
+            assert f.abs_delta_prediction >= 0.0
+            assert isinstance(f.delta_prediction, float)
+        else:
+            assert f.delta_prediction is None
     assert report.total_attribution >= 0.0
 
 
