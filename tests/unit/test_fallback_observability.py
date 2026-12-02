@@ -32,8 +32,8 @@ def _fail(*args: Any, **kwargs: Any) -> Any:
 
 def _exercise_nlp(suite: advanced_nlp.AdvancedNLPSuite, operation: str) -> str:
     if operation == "zero_shot_classification":
-        result = suite.zero_shot_classify(_TEXTS, ["finance", "weather"])
-        assert len(result) == 2 and result[0]["top_label"] in {"finance", "weather"}
+        result = suite.zero_shot_classify(_TEXTS, ["revenue", "weather"])
+        assert len(result) == 2 and result[0]["top_label"] == "revenue"
         return str(result[0]["backend"])
     if operation == "question_answering":
         result = suite.answer_question("What grew?", " ".join(_TEXTS))
@@ -126,7 +126,7 @@ def test_nlp_absent_or_disabled_optional_backends_do_not_warn(monkeypatch: pytes
 def test_successful_nlp_backends_do_not_warn(monkeypatch: pytest.MonkeyPatch) -> None:
     def pipeline(task: str, **kwargs: Any) -> Any:
         if task == "zero-shot-classification":
-            return lambda text, **options: {"labels": ["finance", "weather"], "scores": [0.8, 0.2]}
+            return lambda text, **options: {"labels": options["candidate_labels"], "scores": [0.8, 0.2]}
         if task == "question-answering":
             return lambda **options: {"answer": "revenue", "score": 0.9, "start": 10, "end": 17}
         return lambda text, **options: [{"summary_text": "Revenue grew."}]

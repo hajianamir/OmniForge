@@ -109,7 +109,7 @@ class AdvancedNLPSuite(NLPEngine):
                     fallback="native_semantic_tfidf",
                 )
 
-        # Calibrated hybrid word + character n-gram TF-IDF semantic similarity
+        # Hybrid word and character n-gram TF-IDF ranking similarity.
         corpus = [*[self.preprocess(t) for t in texts], *[self.preprocess(lb) for lb in labels]]
         vec_w = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)
         vec_c = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True)
@@ -119,11 +119,18 @@ class AdvancedNLPSuite(NLPEngine):
             n_t = len(texts)
             sim = 0.65 * cosine_similarity(mw[:n_t], mw[n_t:]) + 0.35 * cosine_similarity(mc[:n_t], mc[n_t:])
         except ValueError:
-            sim = np.ones((len(texts), len(labels)), dtype=float) / max(len(labels), 1)
+            sim = np.zeros((len(texts), len(labels)), dtype=float)
 
         results: list[dict[str, Any]] = []
         for i, txt in enumerate(texts):
             row_s = sim[i]
+            if not np.any(row_s > 0) or (len(labels) > 1 and np.ptp(row_s) <= 1e-12):
+                results.append({
+                    "text": txt[:140], "top_label": None, "confidence": None, "scores": {},
+                    "backend": "native_semantic_tfidf", "status": "unavailable",
+                    "reason": "The document did not distinguish the candidate labels.",
+                })
+                continue
             if multi_label:
                 probs = 1.0 / (1.0 + np.exp(-6.0 * (row_s - 0.12)))
             else:
@@ -140,6 +147,7 @@ class AdvancedNLPSuite(NLPEngine):
                     "confidence": round(float(probs[best_j]), 5),
                     "scores": score_map,
                     "backend": "native_semantic_tfidf",
+                    "score_basis": "heuristic_label_similarity",
                 }
             )
         return results
@@ -149,7 +157,7 @@ class AdvancedNLPSuite(NLPEngine):
         q_clean = self.preprocess(question)
         ctx_clean = self.preprocess(context)
         if not q_clean or not ctx_clean:
-            return {"answer": "", "confidence": 0.0, "candidates": [], "backend": "none"}
+            return {"answer": "", "confidence": None, "candidates": [], "backend": "none", "status": "unavailable"}
 
         if self.use_pretrained and is_package_available("transformers"):
             try:
@@ -199,6 +207,8 @@ class AdvancedNLPSuite(NLPEngine):
                 cursor = pos + len(sent)
             s_tokens = set(re.findall(r"[a-zA-Z0-9]+", sent.lower()))
             overlap = len(q_tokens & s_tokens) / max(len(q_tokens), 1)
+            if not overlap and cos_scores[idx] <= 0:
+                continue
             bonus = 0.0
             if wants_num and re.search(r"[$€£¥]?\d+(?:[.,]\d+)?%?", sent):
                 bonus += 0.18
@@ -208,6 +218,8 @@ class AdvancedNLPSuite(NLPEngine):
             conf = float(1.0 / (1.0 + np.exp(-5.0 * (raw_sc - 0.25))))
             cands.append({"answer": sent, "confidence": round(conf, 5), "start": max(pos, 0), "end": max(pos, 0) + len(sent)})
 
+        if not cands:
+            return {"answer": "", "confidence": None, "candidates": [], "backend": "native_extractive_qa", "status": "unavailable", "reason": "No context passage matched the question."}
         cands.sort(key=lambda r: r["confidence"], reverse=True)
         best = cands[0]
         return {
@@ -322,6 +334,9 @@ class AdvancedNLPSuite(NLPEngine):
                     best_hits = hits
                     best_lang = code
             names = {"en": "English", "de": "German", "fr": "French", "es": "Spanish", "tr": "Turkish"}
+            if best_hits == 0:
+                results.append({"language": None, "name": None, "confidence": None, "status": "unavailable", "reason": "No supported script or stopword signal was detected."})
+                continue
             conf = min(0.98, 0.55 + 0.08 * best_hits)
             results.append({"language": best_lang, "name": names.get(best_lang, best_lang), "confidence": round(conf, 3)})
         return results

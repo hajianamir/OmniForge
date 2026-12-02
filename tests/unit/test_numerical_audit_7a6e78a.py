@@ -33,7 +33,7 @@ def test_adf_primary_result_and_stationarity_ledger_match_statsmodels() -> None:
         "nobs": reference.nobs, "critical_values": reference.critical_values,
     }
     assert result.reject_null == (reference.pvalue < result.alpha)
-    report = UniversalDiagnosticsSuite().run(series.to_frame(), selected_modules=["stationarity_autocorrelation"])
+    report = UniversalDiagnosticsSuite().run(series.to_frame().assign(step=np.arange(len(series))), selected_modules=["stationarity_autocorrelation"])
     row, = (row for row in report.hypothesis_ledger if row["family"] == "Stationarity")
     assert row["backend"] == "statsmodels"
     assert row["p_value"] == result.p_value

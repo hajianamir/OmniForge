@@ -46,6 +46,9 @@ export interface SplitLockSummary {
   n_train: number;
   n_test: number;
   cv_folds: number;
+  row_id_col?: string | null;
+  group_col?: string | null;
+  time_col?: string | null;
   test_size: number;
   passed: boolean;
 }
@@ -96,6 +99,7 @@ export interface WorkspaceState {
   primary_target: string | null;
   excluded_columns: string[];
   audit_only_columns?: string[];
+  protected_engineered_columns?: string[];
   analysis_cols_count: number;
   can_undo: boolean;
   processing_status: {

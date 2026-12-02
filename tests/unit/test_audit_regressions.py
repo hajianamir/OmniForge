@@ -467,7 +467,9 @@ def test_cleaning_distortion_and_manifold_trustworthiness() -> None:
     distorted = pd.DataFrame({"v": rng.normal(5.0, 1.0, 100)})
     audit = cleaning_distortion_audit(raw, distorted)
     assert audit["columns_audited"] == 1
-    assert "v" in audit["high_distortion_columns"]
+    assert audit["per_column"]["v"]["ks_stat"] > 0.95
+    assert audit["per_column"]["v"]["raw_finite_rows"] == audit["per_column"]["v"]["cleaned_finite_rows"] == 100
+    assert "ks_pvalue" not in audit["per_column"]["v"]
     assert audit["per_column"]["v"]["wasserstein"] > 4.0
 
     df_m = pd.DataFrame({"x1": rng.normal(0, 1, 40), "x2": rng.normal(0, 1, 40), "x3": rng.normal(0, 1, 40)})

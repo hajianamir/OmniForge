@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -30,6 +31,17 @@ def _is_classification_target(series: pd.Series) -> bool:
 
 def _finite_round(value: float, digits: int) -> float | None:
     return round(float(value), digits) if math.isfinite(value) else None
+
+
+def _absolute_percentage_errors(abs_errors: np.ndarray, actuals: np.ndarray) -> np.ndarray:
+    """Use the magnitude of the observed outcome wherever percentage error is defined."""
+    magnitude = np.abs(actuals)
+    eligible = np.isfinite(abs_errors) & np.isfinite(magnitude) & (magnitude > 0)
+    with np.errstate(over="ignore"):
+        percentages = np.divide(
+            abs_errors, magnitude, out=np.full(len(actuals), np.nan), where=eligible,
+        ) * 100.0
+    return np.where(np.isfinite(percentages), percentages, np.nan)
 
 
 class SupervisoryPredictionMonitor:
@@ -284,6 +296,8 @@ class SupervisoryPredictionMonitor:
         cls, incoming_df: pd.DataFrame, entry: dict[str, Any], ref_df: pd.DataFrame | None,
         fallback_features: list[str] | None = None, *, strict: bool = False,
     ) -> pd.DataFrame:
+        if strict and not incoming_df.columns.is_unique:
+            raise EvaluationError("Incoming feature column names must be unique.")
         preprocessor = entry.get("_input_preprocessor")
         feature_cols = entry["feature_cols"] or fallback_features or []
         if isinstance(preprocessor, WorkbenchInputPreprocessor):
@@ -307,6 +321,34 @@ class SupervisoryPredictionMonitor:
                 )
             return incoming_df.loc[:, feature_cols]
         return cls._align_features(incoming_df, feature_cols, ref_df=ref_df)
+
+    @classmethod
+    def _score_operational_inputs(
+        cls, frame: pd.DataFrame, entry: dict[str, Any], reference: pd.DataFrame | None,
+    ) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
+        """Apply a complete fitted schema and abstain where every input value is missing."""
+        transformed = cls._model_input(frame, entry, reference, strict=True)
+        columns = entry["input_columns"]
+        value_mask = frame.loc[:, columns].replace([np.inf, -np.inf, ""], np.nan).notna()
+        for column, kind in entry["input_types"].items():
+            if kind == "numeric":
+                numeric = pd.to_numeric(frame[column], errors="coerce")
+                value_mask[column] = np.isfinite(numeric.to_numpy(dtype=float, na_value=np.nan))
+        observed = value_mask.any(axis=1).to_numpy(dtype=bool)
+        if not observed.any():
+            return transformed, np.full(len(frame), np.nan), observed
+        requested_rows = transformed.loc[observed]
+        raw = entry["_estimator"].predict(requested_rows)
+        if isinstance(raw, pd.Series) and not raw.index.equals(requested_rows.index):
+            raise EvaluationError("Predictions did not preserve incoming row order.")
+        prediction = np.asarray(raw)
+        if prediction.shape != (len(requested_rows),):
+            raise EvaluationError("The model returned an invalid prediction shape.")
+        if observed.all():
+            return transformed, prediction, observed
+        output = np.full(len(frame), np.nan, dtype=float if prediction.dtype.kind in "iuf" else object)
+        output[observed] = prediction
+        return transformed, output, observed
 
     @staticmethod
     def _probabilities(estimator: Any, X: pd.DataFrame) -> tuple[pd.Index, np.ndarray] | None:
@@ -385,12 +427,7 @@ class SupervisoryPredictionMonitor:
         target_name: str,
         breach_indices: list[int],
     ) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
-        """Compute exact signed feature-level root-cause attributions explaining what caused
-        increases (+Δ) or decreases (-Δ) relative to the Baseline reference operating envelope.
-
-        Uses 2nd-order antithetic interventional perturbation (forward insertion + backward removal)
-        around the healthy reference operating point x_ref, normalized to preserve exact additivity.
-        """
+        """Estimate signed model sensitivities around a scored median/mode operating point."""
         n_rows = len(X_primary)
         if n_rows == 0 or X_primary.shape[1] == 0:
             return {
@@ -406,6 +443,7 @@ class SupervisoryPredictionMonitor:
         num_cols = [c for c in X_primary.columns if pd.api.types.is_numeric_dtype(X_primary[c])][:18]
         ref_row: dict[str, Any] = {}
         ref_stats: dict[str, dict[str, float]] = {}
+        operational_reference_columns: list[str] = []
 
         for c in X_primary.columns:
             if ref_df is not None and c in ref_df.columns:
@@ -419,6 +457,7 @@ class SupervisoryPredictionMonitor:
                         q05 = float(ser.quantile(0.05))
                         q95 = float(ser.quantile(0.95))
                     else:
+                        operational_reference_columns.append(str(c))
                         live_s = pd.to_numeric(X_primary[c], errors="coerce").fillna(0.0)
                         med, mu = float(live_s.median()), float(live_s.mean())
                         raw_sd = float(live_s.std()) if len(live_s) > 1 else 0.0
@@ -428,8 +467,12 @@ class SupervisoryPredictionMonitor:
                     ref_stats[c] = {"median": med, "mean": mu, "std": sd, "p05": q05, "p95": q95}
                 else:
                     modes = ref_df[c].dropna().astype(str).mode()
+                    if modes.empty:
+                        operational_reference_columns.append(str(c))
+                        modes = X_primary[c].dropna().astype(str).mode()
                     ref_row[c] = str(modes.iloc[0]) if len(modes) else "MISSING"
             else:
+                operational_reference_columns.append(str(c))
                 if c in num_cols:
                     live_s = pd.to_numeric(X_primary[c], errors="coerce").fillna(0.0)
                     med, mu = float(live_s.median()), float(live_s.mean())
@@ -445,8 +488,19 @@ class SupervisoryPredictionMonitor:
         ref_df_one = pd.DataFrame([ref_row], columns=X_primary.columns)
         try:
             y_ref = float(cls._predict_scalar_response(estimator, ref_df_one, response_class)[0])
-        except Exception:
-            y_ref = float(np.nanmedian(preds_scalar)) if len(preds_scalar) else 0.0
+            if not math.isfinite(y_ref):
+                raise EvaluationError("The reference operating point produced no finite response.")
+        except Exception as exc:
+            logger.debug("supervisory_attribution_reference_unavailable", error_type=type(exc).__name__)
+            return {
+                "overall_direction": "UNAVAILABLE",
+                "attribution_status": "unavailable",
+                "summary_narrative": "The fitted model could not score the reference operating point.",
+                "increase_drivers": [],
+                "decrease_drivers": [],
+                "all_factor_attributions": [],
+                "remediation_playbook": [],
+            }, {}
 
         # Select rows to attribute: ALL breached rows (up to 60) + evenly spaced sample across batch (total <= 80)
         selected_set = set(breach_indices[:60])
@@ -462,10 +516,10 @@ class SupervisoryPredictionMonitor:
         y_sub = np.asarray([float(preds_scalar[i]) for i in eval_indices], dtype=float)
         n_sub = len(eval_indices)
 
-        # 2. Vectorized 2nd-Order Antithetic Interventional Perturbation (Exact Sign & Efficiency)
+        # 2. Vectorized antithetic perturbation. Keep each measured signed change.
         # Forward: start from x_ref, insert x_{i,j} -> delta_fwd = f(x_ref with col j = x_sub[j]) - y_ref
         # Backward: start from x_sub, replace col j with x_ref[j] -> delta_bwd = y_sub - f(x_sub with col j = x_ref[j])
-        phi_mat = np.zeros((n_sub, len(num_cols)), dtype=float)
+        phi_mat = np.full((n_sub, len(num_cols)), np.nan, dtype=float)
         base_ref_block = pd.concat([ref_df_one] * n_sub, ignore_index=True)
 
         for j, col in enumerate(num_cols):
@@ -479,19 +533,9 @@ class SupervisoryPredictionMonitor:
                 y_bwd = cls._predict_scalar_response(estimator, X_bwd, response_class)
 
                 phi_j = 0.5 * ((y_fwd - y_ref) + (y_sub - y_bwd))
-                phi_mat[:, j] = np.nan_to_num(phi_j, nan=0.0, posinf=0.0, neginf=0.0)
-            except Exception:
-                phi_mat[:, j] = 0.0
-
-        # Enforce additive efficiency per row: sum_j phi[i, j] == y_sub[i] - y_ref
-        total_delta = y_sub - y_ref
-        raw_sum = np.sum(phi_mat, axis=1)
-        for r_i in range(n_sub):
-            if abs(raw_sum[r_i]) > 1e-9 and abs(total_delta[r_i]) > 1e-9:
-                # Only rescale proportionally when raw_sum aligns in sign or avoid blowing up tiny sums
-                ratio_scale = total_delta[r_i] / raw_sum[r_i]
-                if 0.25 <= ratio_scale <= 4.0:
-                    phi_mat[r_i, :] *= ratio_scale
+                phi_mat[:, j] = np.where(np.isfinite(phi_j), phi_j, np.nan)
+            except Exception as exc:
+                logger.debug("supervisory_attribution_feature_unavailable", error_type=type(exc).__name__)
 
         # 3. Per-Row Root-Cause Diagnosis for Alarmed Records (and Single Probe!)
         per_row_diag: dict[int, dict[str, Any]] = {}
@@ -499,6 +543,8 @@ class SupervisoryPredictionMonitor:
             row_effects: list[dict[str, Any]] = []
             for j, col in enumerate(num_cols):
                 eff = float(phi_mat[pos, j])
+                if not math.isfinite(eff):
+                    continue
                 st = ref_stats[col]
                 val = float(X_sub.iloc[pos][col])
                 z_sh = (val - st["mean"]) / st["std"]
@@ -535,11 +581,10 @@ class SupervisoryPredictionMonitor:
             culprit = (inc_rows[0] if delta_vs_base >= 0 and inc_rows else (dec_rows[0] if delta_vs_base < 0 and dec_rows else (inc_rows[0] if inc_rows else (dec_rows[0] if dec_rows else None))))
             if culprit is not None and abs(culprit["z_shift"]) >= 1.2:
                 st_c = ref_stats[culprit["feature"]]
-                verb = "Reduce" if culprit["live_value"] > st_c["p95"] else ("Increase" if culprit["live_value"] < st_c["p05"] else "Adjust")
                 fix_txt = (
-                    f"{verb} '{culprit['feature']}' from {culprit['live_value']} back toward normal baseline "
-                    f"{st_c['median']:.3g} (healthy band [{st_c['p05']:.3g}, {st_c['p95']:.3g}]) — "
-                    f"currently shifting {target_name} by {culprit['signed_impact']:+.3f}."
+                    f"Verify the measurement for '{culprit['feature']}' ({culprit['live_value']}) against the "
+                    f"reference range [{st_c['p05']:.3g}, {st_c['p95']:.3g}]. "
+                    f"The model response for {target_name} changed by {culprit['signed_impact']:+.3f} in the sensitivity analysis."
                 )
             elif act_v is not None and abs(unexplained_res) > max(abs(delta_vs_base) * 0.5, 1e-6):
                 fix_txt = (
@@ -559,17 +604,25 @@ class SupervisoryPredictionMonitor:
                 "top_decrease_drivers": top_dec_str,
                 "recommended_fix": fix_txt,
                 "factor_breakdown": sorted(row_effects, key=lambda x: abs(x["signed_impact"]), reverse=True)[:8],
+                "unattributed_model_change": pred_v - y_ref - math.fsum(
+                    float(value) for value in phi_mat[pos] if math.isfinite(value)
+                ),
             }
 
         # 4. Batch-Level Aggregate Root-Cause Attribution
         # Weight breached rows if breaches exist, otherwise all attributed rows
-        focus_pos = [p for p, oi in enumerate(eval_indices) if oi in set(breach_indices)] or list(range(n_sub))
+        breach_set = set(breach_indices)
+        breach_focus = [p for p, oi in enumerate(eval_indices) if oi in breach_set]
+        focus_pos = breach_focus or list(range(n_sub))
         mean_phi_all = np.mean(phi_mat, axis=0)
         mean_phi_focus = np.mean(phi_mat[focus_pos, :], axis=0)
-        total_abs_impact = float(np.sum(np.abs(mean_phi_focus))) or 1e-9
+        finite_phi = np.isfinite(mean_phi_focus)
+        total_abs_impact = float(np.sum(np.abs(mean_phi_focus[finite_phi]))) or 1e-9
 
         all_factors: list[dict[str, Any]] = []
         for j, col in enumerate(num_cols):
+            if not finite_phi[j]:
+                continue
             st = ref_stats[col]
             live_vals_focus = X_sub.iloc[focus_pos][col].to_numpy(dtype=float)
             live_mean = float(np.nanmean(live_vals_focus))
@@ -581,10 +634,10 @@ class SupervisoryPredictionMonitor:
             out_of_band = live_mean < st["p05"] or live_mean > st["p95"]
 
             if live_mean > st["p95"]:
-                action = f"Bring '{col}' DOWN from {live_mean:.3g} into healthy band [{st['p05']:.3g}, {st['p95']:.3g}] (normal median {st['median']:.3g})."
+                action = f"Verify why '{col}' averaged {live_mean:.3g}, above the reference range [{st['p05']:.3g}, {st['p95']:.3g}]."
                 band_status = "ABOVE_NORMAL_BAND"
             elif live_mean < st["p05"]:
-                action = f"Bring '{col}' UP from {live_mean:.3g} into healthy band [{st['p05']:.3g}, {st['p95']:.3g}] (normal median {st['median']:.3g})."
+                action = f"Verify why '{col}' averaged {live_mean:.3g}, below the reference range [{st['p05']:.3g}, {st['p95']:.3g}]."
                 band_status = "BELOW_NORMAL_BAND"
             elif abs(z_sh) >= 1.2:
                 action = f"Monitor '{col}' (shifted {z_sh:+.2f}σ from normal {st['median']:.3g}); verify actuator/sensor trim."
@@ -602,7 +655,7 @@ class SupervisoryPredictionMonitor:
                     "z_shift": round(z_sh, 2),
                     "pct_shift_from_normal": round(pct_sh, 1),
                     "signed_impact": round(imp_val, 4),
-                    "batch_mean_impact": round(imp_batch, 4),
+                    "batch_mean_impact": round(imp_batch, 4) if math.isfinite(imp_batch) else None,
                     "impact_share_pct": round(share, 1),
                     "direction": "INCREASE (+)" if imp_val > 1e-6 else ("DECREASE (-)" if imp_val < -1e-6 else "NEUTRAL"),
                     "band_status": band_status,
@@ -616,13 +669,17 @@ class SupervisoryPredictionMonitor:
         decrease_drivers = sorted([r for r in all_factors if r["signed_impact"] < -1e-6], key=lambda r: r["signed_impact"])
 
         # Overall batch shift metrics vs Baseline
+        observed_comparison = False
+        mean_unexplained: float | None = None
         if actuals_scalar is not None and base_scalar is not None:
             fin_m = np.isfinite(actuals_scalar) & np.isfinite(base_scalar) & np.isfinite(preds_scalar)
-            mean_act_base = float(np.mean(actuals_scalar[fin_m] - base_scalar[fin_m])) if fin_m.any() else 0.0
-            mean_base_ref = float(np.mean(np.abs(base_scalar[fin_m]))) if fin_m.any() else 1.0
+            observed_comparison = bool(fin_m.any())
+        if observed_comparison and actuals_scalar is not None and base_scalar is not None:
+            mean_act_base = float(np.mean(actuals_scalar[fin_m] - base_scalar[fin_m]))
+            mean_base_ref = float(np.mean(np.abs(base_scalar[fin_m])))
             mean_act_base_pct = (mean_act_base / max(mean_base_ref, 1e-6)) * 100.0
-            mean_champ_base = float(np.mean(preds_scalar[fin_m] - base_scalar[fin_m])) if fin_m.any() else 0.0
-            mean_unexplained = float(np.mean(actuals_scalar[fin_m] - preds_scalar[fin_m])) if fin_m.any() else 0.0
+            mean_champ_base = float(np.mean(preds_scalar[fin_m] - base_scalar[fin_m]))
+            mean_unexplained = float(np.mean(actuals_scalar[fin_m] - preds_scalar[fin_m]))
         else:
             b_arr = base_scalar if base_scalar is not None else np.full(n_rows, y_ref)
             fin_m = np.isfinite(preds_scalar) & np.isfinite(b_arr)
@@ -630,7 +687,6 @@ class SupervisoryPredictionMonitor:
             mean_base_ref = float(np.mean(np.abs(b_arr[fin_m]))) if fin_m.any() else 1.0
             mean_act_base = mean_champ_base
             mean_act_base_pct = (mean_champ_base / max(mean_base_ref, 1e-6)) * 100.0
-            mean_unexplained = 0.0
 
         if mean_act_base_pct > 1.0:
             overall_dir = "INCREASE_ABOVE_BASELINE"
@@ -648,13 +704,38 @@ class SupervisoryPredictionMonitor:
             for d in decrease_drivers[:3]
         ) or "none"
 
-        scope_label = f"{len(breach_indices)} breached/alarmed records" if breach_indices else f"all {n_rows} evaluated records"
+        scope_label = (
+            f"{len(breach_focus)} of {len(breach_set)} alarmed records"
+            if breach_focus else f"{len(focus_pos)} of {n_rows} scored records"
+        )
+        focus_prediction = float(np.mean(y_sub[focus_pos]))
+        signed_terms = {
+            str(col): float(mean_phi_focus[j]) for j, col in enumerate(num_cols) if finite_phi[j]
+        }
+        attribution_bridge = {
+            "source": "Studio 14",
+            "scope": scope_label,
+            "method": "Antithetic model perturbation",
+            "anchor": y_ref,
+            "prediction": focus_prediction,
+            "contributions": signed_terms,
+            "unattributed_change": math.fsum([focus_prediction, -y_ref, *(-v for v in signed_terms.values())]),
+            "reference_label": "Median/mode operating point",
+            "endpoint_label": "Mean predicted response",
+            "response_kind": "class_probability" if response_class is not None else "numeric_prediction",
+            "response_class": response_class,
+            "cohort_rows": len(focus_pos),
+            "features_available": X_primary.shape[1],
+            "features_attempted": len(num_cols),
+            "unavailable_features": [str(col) for j, col in enumerate(num_cols) if not finite_phi[j]],
+            "operational_reference_columns": operational_reference_columns,
+            "reference_cohort_rows": len(ref_df) if ref_df is not None else 0,
+        }
         summary_narrative = (
-            f"Relative to Baseline, '{target_name}' shifted by {mean_act_base:+.4f} ({mean_act_base_pct:+.2f}%) "
-            f"[Status: {overall_dir.replace('_', ' ')}]. Root-cause decomposition across {scope_label}: "
+            f"{'Observed outcome' if observed_comparison else 'Model response'} for '{target_name}' differs "
+            f"from its comparison reference by {mean_act_base:+.4f}. Estimated model sensitivities across {scope_label}. "
             f"Primary INCREASE (+) drivers: {top_up_txt}. "
-            f"Primary DECREASE (-) drivers: {top_dn_txt}. "
-            f"Unexplained residual (Actual − Champion): {mean_unexplained:+.4f}."
+            f"Primary DECREASE (-) drivers: {top_dn_txt}."
         )
 
         # Build prioritized actionable remediation playbook
@@ -675,7 +756,7 @@ class SupervisoryPredictionMonitor:
                     "corrective_action": item["remediation_action"],
                 }
             )
-        if actuals_scalar is not None and abs(mean_unexplained) > max(abs(mean_champ_base), 1e-4) * 0.75:
+        if mean_unexplained is not None and abs(mean_unexplained) > max(abs(mean_champ_base), 1e-4) * 0.75:
             remediation_playbook.append(
                 {
                     "priority": f"P{len(remediation_playbook) + 1}",
@@ -683,19 +764,20 @@ class SupervisoryPredictionMonitor:
                     "impact_on_target": f"{mean_unexplained:+.4f} (Actual − Model)",
                     "live_vs_normal": "Measured output deviates beyond measured input shifts",
                     "healthy_operating_band": "Residual near 0 ± 2σ",
-                    "corrective_action": "Audit target sensor calibration, check for unmeasured mechanical degradation/fouling, or retrain model on new regime (see Studio 11 Drift Monitor).",
+                    "corrective_action": "Review sensor calibration and investigate a possible change in operating conditions.",
                 }
             )
 
         root_cause_summary = {
             "overall_direction": overall_dir,
             "attribution_scope": scope_label,
-            "attribution_method": "2nd-Order Antithetic Interventional Perturbation (Signed Factor Decomposition vs. Reference Baseline)",
+            "attribution_method": "Antithetic model perturbation with a separate unattributed change",
+            "attribution_bridge": attribution_bridge,
             "reference_baseline_output": round(y_ref, 4),
-            "mean_actual_vs_baseline_delta": round(mean_act_base, 4),
-            "mean_actual_vs_baseline_pct": round(mean_act_base_pct, 2),
+            "mean_actual_vs_baseline_delta": round(mean_act_base, 4) if observed_comparison else None,
+            "mean_actual_vs_baseline_pct": round(mean_act_base_pct, 2) if observed_comparison else None,
             "mean_champion_vs_baseline_delta": round(mean_champ_base, 4),
-            "mean_unexplained_residual": round(mean_unexplained, 4),
+            "mean_unexplained_residual": _finite_round(mean_unexplained, 4) if mean_unexplained is not None else None,
             "summary_narrative": summary_narrative,
             "increase_drivers": increase_drivers[:10],
             "decrease_drivers": decrease_drivers[:10],
@@ -739,19 +821,22 @@ class SupervisoryPredictionMonitor:
         ref_df = state.get("uap_df") if isinstance(state.get("uap_df"), pd.DataFrame) else None
         if actual_col and actual_col not in incoming_df.columns:
             raise EvaluationError("The selected actual column is absent from the incoming data.")
+        if id_col and id_col not in incoming_df.columns:
+            raise EvaluationError("The selected record identifier is absent from the incoming data.")
         known_outcomes = {m["target"] for m in catalog} | set(state.get("uap_targets") or ())
         if actual_col != target_name and actual_col in known_outcomes:
             raise EvaluationError("The selected actual column belongs to a different trained outcome.")
         resolved_actual = actual_col or (target_name if target_name in incoming_df.columns else None)
+        if resolved_actual in primary_entry["input_columns"]:
+            raise EvaluationError("The observed outcome must be separate from the fitted model inputs.")
 
         work_df = incoming_df.copy().reset_index(drop=True)
         try:
-            X_primary = self._model_input(work_df, primary_entry, ref_df, strict=primary_entry.get("_input_preprocessor") is None)
-            preds = np.asarray(primary_entry["_estimator"].predict(X_primary))
+            X_primary, preds, observed_inputs = self._score_operational_inputs(work_df, primary_entry, ref_df)
+        except EvaluationError:
+            raise
         except Exception as exc:
             raise EvaluationError("The fitted model could not score the incoming feature schema.") from exc
-        if preds.shape != (len(work_df),):
-            raise EvaluationError("The model returned an invalid prediction shape.")
         model_task = self._model_task(primary_entry["_estimator"])
         if model_task is not None:
             is_clf = model_task != TaskType.REGRESSION
@@ -761,18 +846,23 @@ class SupervisoryPredictionMonitor:
             is_clf = not pd.api.types.is_numeric_dtype(preds)
 
         baseline_label = baseline_entry["label"] if baseline_entry is not None else None
+        baseline_unavailable = "No eligible comparison model is available." if baseline_entry is None else None
         X_base = None
         base_preds = np.full(len(work_df), np.nan)
+        baseline_observed = np.zeros(len(work_df), dtype=bool)
         if baseline_entry is not None:
             try:
-                X_base = self._model_input(
-                    work_df, baseline_entry, ref_df, strict=baseline_entry.get("_input_preprocessor") is None,
-                )
-                base_preds = np.asarray(baseline_entry["_estimator"].predict(X_base))
+                if resolved_actual in baseline_entry["input_columns"]:
+                    raise EvaluationError("The observed outcome must be separate from the comparison model inputs.")
+                X_base, base_preds, baseline_observed = self._score_operational_inputs(work_df, baseline_entry, ref_df)
             except Exception as exc:
-                raise EvaluationError("The comparison model could not score the incoming feature schema.") from exc
-            if base_preds.shape != (len(work_df),):
-                raise EvaluationError("The comparison model returned an invalid prediction shape.")
+                if baseline_model_id:
+                    if isinstance(exc, EvaluationError):
+                        raise
+                    raise EvaluationError("The comparison model could not score the incoming feature schema.") from exc
+                baseline_entry = None
+                baseline_label = None
+                baseline_unavailable = "The automatic comparison model could not score the incoming fitted inputs."
 
         # Compute reference feature means/stds for root-cause deviation hints on breach rows
         feat_stats: dict[str, tuple[float, float]] = {}
@@ -803,7 +893,9 @@ class SupervisoryPredictionMonitor:
             else [f"#{i + 1}" for i in range(len(work_df))]
         )
 
-        rows_out: list[dict[str, Any]] = []
+        row_status: list[str] = []
+        row_reasons: list[str] = []
+        scored_columns: dict[str, Any]
         alarms: list[dict[str, Any]] = []
         breach_indices: list[int] = []
         n_breach = 0
@@ -821,7 +913,7 @@ class SupervisoryPredictionMonitor:
             "baseline_model_id": baseline_entry["model_id"] if baseline_entry is not None else None,
             "model_family": primary_entry["family"],
             "baseline_label": baseline_label,
-            "baseline_unavailable_reason": "No eligible comparison model is available." if baseline_entry is None else None,
+            "baseline_unavailable_reason": baseline_unavailable,
         }
 
         trend_series: list[dict[str, Any]] = []
@@ -830,18 +922,20 @@ class SupervisoryPredictionMonitor:
         error_hist: list[dict[str, Any]] = []
         spc_limits: dict[str, float] = {}
         residual_sequence: np.ndarray | None = None
+        observed_outcome_rows = 0
 
         if resolved_actual is not None and not is_clf:
             actuals = pd.to_numeric(work_df[resolved_actual], errors="coerce").to_numpy(dtype=float)
+            observed_outcome_rows = int(np.isfinite(actuals).sum())
             p_num = pd.to_numeric(pd.Series(preds), errors="coerce").to_numpy(dtype=float)
             b_num = pd.to_numeric(pd.Series(base_preds), errors="coerce").to_numpy(dtype=float)
 
             residuals = actuals - p_num
             residual_sequence = residuals
             abs_errors = np.abs(residuals)
-            denom = np.where(np.abs(actuals) > 1e-6, np.abs(actuals), np.maximum(np.abs(p_num), 1.0))
-            pct_errors = (abs_errors / denom) * 100.0
+            pct_errors = _absolute_percentage_errors(abs_errors, actuals)
             base_abs_errors = np.abs(actuals - b_num)
+            base_pct_errors = _absolute_percentage_errors(base_abs_errors, actuals)
             base_denom = np.where(np.abs(b_num) > 1e-6, b_num, np.nan)
             actual_base_ratio = actuals / base_denom
 
@@ -877,7 +971,6 @@ class SupervisoryPredictionMonitor:
                 pe = float(pct_errors[i]) if math.isfinite(pct_errors[i]) else None
                 rz = float(res_z[i]) if math.isfinite(res_z[i]) else None
                 rat = float(actual_base_ratio[i]) if math.isfinite(actual_base_ratio[i]) else None
-                bae = float(base_abs_errors[i]) if math.isfinite(base_abs_errors[i]) else None
 
                 breach_reasons: list[str] = []
                 warn_reasons: list[str] = []
@@ -905,7 +998,16 @@ class SupervisoryPredictionMonitor:
                 if act is None or prd is None:
                     st = "UNAVAILABLE"
                     n_unavailable += 1
-                    reason_str = "Observed outcome or model prediction is missing or invalid."
+                    reason_str = (
+                        "All fitted input values are missing." if not observed_inputs[i]
+                        else "Observed outcome or model prediction is missing or invalid."
+                    )
+                elif pe is None and rz is None and rat is None and not (
+                    ae is not None and max_abs_error is not None and max_abs_error > 0
+                ):
+                    st = "UNAVAILABLE"
+                    n_unavailable += 1
+                    reason_str = "Percentage error is undefined and no other tolerance has an evaluable value."
                 elif breach_reasons:
                     st = "BREACH"
                     n_breach += 1
@@ -935,35 +1037,32 @@ class SupervisoryPredictionMonitor:
                     n_in_spec += 1
                     reason_str = "Within permissible tolerance"
 
-                if i < 500:
-                    rows_out.append(
-                        {
-                            "row_id": row_ids[i],
-                            "actual": round(act, 4) if act is not None else None,
-                            "model_pred": round(prd, 4) if prd is not None else None,
-                            "baseline_pred": round(bpr, 4) if bpr is not None else None,
-                            "abs_error": round(ae, 4) if ae is not None else None,
-                            "pct_error": round(pe, 2) if pe is not None else None,
-                            "residual": _finite_round(residuals[i], 4),
-                            "z_score": round(rz, 2) if rz is not None else None,
-                            "actual_vs_baseline_ratio": round(rat, 4) if rat is not None else None,
-                            "baseline_error": round(bae, 4) if bae is not None else None,
-                            "status": st,
-                            "alert_reason": reason_str,
-                        }
-                    )
+                row_status.append(st)
+                row_reasons.append(reason_str)
+
+            scored_columns = {
+                "actual": actuals, "model_pred": p_num, "baseline_pred": b_num, "abs_error": abs_errors,
+                "pct_error": pct_errors, "residual": residuals, "z_score": res_z,
+                "actual_vs_baseline_ratio": actual_base_ratio, "baseline_error": base_abs_errors,
+            }
+            n_scored = int(np.isfinite(p_num).sum())
 
             # Report primary performance on all valid rows and lift on matched rows only.
             valid = np.isfinite(actuals) & np.isfinite(p_num) & np.isfinite(residuals)
             kpis["evaluated_rows"] = int(valid.sum())
+            mape_valid = valid & np.isfinite(pct_errors)
+            kpis.update(
+                mape_pct=_finite_round(float(pct_errors[mape_valid].mean()), 2) if mape_valid.any() else None,
+                max_pct_error_observed=_finite_round(float(pct_errors[mape_valid].max()), 2) if mape_valid.any() else None,
+                mape_eligible_rows=int(mape_valid.sum()),
+                mape_omitted_rows=int((valid & ~mape_valid).sum()),
+            )
             if valid.any():
                 kpis.update(
                     {
                         "mae": _finite_round(mean_absolute_error(actuals[valid], p_num[valid]), 4),
                         "rmse": _finite_round(root_mean_squared_error(actuals[valid], p_num[valid]), 4),
-                        "mape_pct": _finite_round(np.mean(pct_errors[valid]), 2),
                         "mean_bias": _finite_round(np.mean(p_num[valid] - actuals[valid]), 4),
-                        "max_pct_error_observed": _finite_round(np.max(pct_errors[valid]), 2),
                         "max_abs_error_observed": _finite_round(np.max(abs_errors[valid]), 4),
                     }
                 )
@@ -971,6 +1070,14 @@ class SupervisoryPredictionMonitor:
                 kpis["r2"] = _finite_round(r2_score(actuals[valid], p_num[valid], force_finite=False), 4)
             matched = valid & np.isfinite(b_num) & np.isfinite(base_abs_errors)
             kpis["comparison_rows"] = int(matched.sum())
+            baseline_mape_valid = matched & np.isfinite(base_pct_errors)
+            kpis.update(
+                baseline_mape_pct=(
+                    _finite_round(float(base_pct_errors[baseline_mape_valid].mean()), 2) if baseline_mape_valid.any() else None
+                ),
+                baseline_mape_eligible_rows=int(baseline_mape_valid.sum()),
+                baseline_mape_omitted_rows=int((matched & ~baseline_mape_valid).sum()),
+            )
             if matched.any():
                 b_rmse = float(root_mean_squared_error(actuals[matched], b_num[matched]))
                 matched_rmse = float(root_mean_squared_error(actuals[matched], p_num[matched]))
@@ -979,7 +1086,6 @@ class SupervisoryPredictionMonitor:
                     {
                         "baseline_mae": _finite_round(mean_absolute_error(actuals[matched], b_num[matched]), 4),
                         "baseline_rmse": _finite_round(b_rmse, 4),
-                        "baseline_mape_pct": _finite_round(np.mean((base_abs_errors[matched] / denom[matched]) * 100.0), 2),
                         "model_vs_baseline_lift_pct": _finite_round((b_rmse - matched_rmse) / b_rmse * 100.0, 2) if b_rmse > 0 else None,
                         "mean_actual_to_baseline_ratio": _finite_round(np.mean(fin_rat), 4) if len(fin_rat) else None,
                     }
@@ -1039,9 +1145,13 @@ class SupervisoryPredictionMonitor:
             preds_s = pd.Series(preds)
             base_s = pd.Series(base_preds)
             classes = getattr(primary_entry["_estimator"], "classes_", None)
-            valid_labels = actuals_s.notna() & preds_s.notna()
+            observed_labels = actuals_s.notna()
             if classes is not None:
-                valid_labels &= actuals_s.isin(classes) & preds_s.isin(classes)
+                observed_labels &= actuals_s.isin(classes)
+            observed_outcome_rows = int(observed_labels.sum())
+            valid_labels = observed_labels & preds_s.notna()
+            if classes is not None:
+                valid_labels &= preds_s.isin(classes)
             matches = actuals_s.eq(preds_s).fillna(False)
             base_matches = actuals_s.eq(base_s).fillna(False)
             matched_labels = valid_labels & base_s.notna()
@@ -1056,12 +1166,14 @@ class SupervisoryPredictionMonitor:
                 actual = actuals_s.iloc[i] if pd.notna(actuals_s.iloc[i]) else None
                 prediction = preds_s.iloc[i] if pd.notna(preds_s.iloc[i]) else None
                 baseline = base_s.iloc[i] if pd.notna(base_s.iloc[i]) else None
-                match_b = bool(base_matches.iloc[i]) if matched_labels.iloc[i] else None
-                conf = _finite_round(probas[i], 1) if probas is not None else None
+                conf = float(probas[i]) if probas is not None and math.isfinite(probas[i]) else None
                 if not valid_labels.iloc[i]:
                     st = "UNAVAILABLE"
                     n_unavailable += 1
-                    reason_str = "Observed outcome or prediction is missing or outside the model's class labels."
+                    reason_str = (
+                        "All fitted input values are missing." if not observed_inputs[i]
+                        else "Observed outcome or prediction is missing or outside the model's class labels."
+                    )
                 elif not matches.iloc[i]:
                     st = "BREACH"
                     n_breach += 1
@@ -1089,19 +1201,17 @@ class SupervisoryPredictionMonitor:
                     st = "IN_SPEC"
                     n_in_spec += 1
                     reason_str = "Exact match"
-                if i < 500:
-                    rows_out.append(
-                        {
-                            "row_id": row_ids[i],
-                            "actual": actual,
-                            "model_pred": prediction,
-                            "baseline_pred": baseline,
-                            "confidence_pct": conf,
-                            "baseline_match": ("Match" if match_b else "Miss") if match_b is not None else None,
-                            "status": st,
-                            "alert_reason": reason_str,
-                        }
-                    )
+                row_status.append(st)
+                row_reasons.append(reason_str)
+
+            scored_columns = {
+                "actual": actuals_s, "model_pred": preds_s, "baseline_pred": base_s, "confidence_pct": probas,
+                "baseline_match": base_matches.map({True: "Match", False: "Miss"}).where(matched_labels),
+            }
+            scored_labels = preds_s.notna()
+            if classes is not None:
+                scored_labels &= preds_s.isin(classes)
+            n_scored = int(scored_labels.sum())
 
             kpis["evaluated_rows"] = int(valid_labels.sum())
             kpis["comparison_rows"] = int(matched_labels.sum())
@@ -1131,26 +1241,27 @@ class SupervisoryPredictionMonitor:
                 )
         else:
             # Predictions without observed outcomes cannot establish compliance.
-            for i in range(len(work_df)):
-                prediction = preds[i] if pd.notna(preds[i]) else None
-                baseline = base_preds[i] if pd.notna(base_preds[i]) else None
-                if not is_clf:
-                    prediction = _finite_round(pd.to_numeric(prediction, errors="coerce"), 4)
-                    baseline = _finite_round(pd.to_numeric(baseline, errors="coerce"), 4)
-                if not is_clf and i % max(1, math.ceil(len(work_df) / 180)) == 0:
-                    trend_series.append({"label": row_ids[i], "actual": None, "predicted": prediction, "baseline": baseline})
-                n_unavailable += 1
-                if i < 500:
-                    rows_out.append(
-                        {
-                            "row_id": row_ids[i],
-                            "actual": None,
-                            "model_pred": prediction,
-                            "baseline_pred": baseline,
-                            "status": "UNAVAILABLE",
-                            "alert_reason": "An observed outcome is required to evaluate tolerance compliance.",
-                        }
-                    )
+            if is_clf:
+                predicted_labels = pd.Series(preds)
+                classes = getattr(primary_entry["_estimator"], "classes_", None)
+                n_scored = int((predicted_labels.isin(classes) if classes is not None else predicted_labels.notna()).sum())
+            else:
+                preds = pd.to_numeric(pd.Series(preds), errors="coerce").to_numpy(dtype=float)
+                base_preds = pd.to_numeric(pd.Series(base_preds), errors="coerce").to_numpy(dtype=float)
+                n_scored = int(np.isfinite(preds).sum())
+                for i in range(0, len(work_df), max(1, math.ceil(len(work_df) / 180))):
+                    trend_series.append({
+                        "label": row_ids[i], "actual": None, "predicted": _finite_round(preds[i], 4),
+                        "baseline": _finite_round(base_preds[i], 4),
+                    })
+            n_unavailable = len(work_df)
+            scored_columns = {"actual": None, "model_pred": preds, "baseline_pred": base_preds}
+            row_status = ["UNAVAILABLE"] * n_unavailable
+            row_reasons = [
+                "An observed outcome is required to evaluate tolerance compliance."
+                if observed else "All fitted input values are missing."
+                for observed in observed_inputs
+            ]
 
         evaluated = n_breach + n_warn + n_in_spec
         breach_rate = round(n_breach / evaluated * 100.0, 2) if evaluated else None
@@ -1205,34 +1316,37 @@ class SupervisoryPredictionMonitor:
         # both models must predict the probability of the same explicit class.
         root_cause_analysis: dict[str, Any] | None = None
         per_row_diag: dict[int, dict[str, Any]] = {}
-        if baseline_entry is not None and X_base is not None:
+        comparable = np.flatnonzero(observed_inputs & baseline_observed)
+        if baseline_entry is not None and X_base is not None and len(comparable):
             estimator = primary_entry["_estimator"]
             baseline_estimator = baseline_entry["_estimator"]
             classes = getattr(estimator, "classes_", None)
             response_class = classes[-1] if is_clf and classes is not None and len(classes) >= 2 else None
             if not is_clf or response_class is not None:
                 try:
-                    preds_scalar = self._predict_scalar_response(estimator, X_primary, response_class)
-                    base_scalar = self._predict_scalar_response(baseline_estimator, X_base, response_class)
+                    preds_scalar = self._predict_scalar_response(estimator, X_primary.iloc[comparable], response_class)
+                    base_scalar = self._predict_scalar_response(baseline_estimator, X_base.iloc[comparable], response_class)
                 except (EvaluationError, FeatureEngineeringError, TypeError, ValueError):
                     pass
                 else:
                     if np.isfinite(preds_scalar).all() and np.isfinite(base_scalar).all():
                         actuals_scalar = (
-                            pd.to_numeric(work_df[resolved_actual], errors="coerce").to_numpy(dtype=float)
+                            pd.to_numeric(work_df[resolved_actual], errors="coerce").to_numpy(dtype=float)[comparable]
                             if resolved_actual is not None and not is_clf else None
                         )
-                        root_cause_analysis, per_row_diag = self._analyze_root_causes(
+                        breached_set = set(breach_indices)
+                        root_cause_analysis, relative_diagnostics = self._analyze_root_causes(
                             estimator=estimator,
-                            X_primary=X_primary,
+                            X_primary=X_primary.iloc[comparable],
                             ref_df=ref_df,
                             preds_scalar=preds_scalar,
                             base_scalar=base_scalar,
                             actuals_scalar=actuals_scalar,
                             response_class=response_class,
                             target_name=target_name,
-                            breach_indices=breach_indices,
+                            breach_indices=[i for i, row in enumerate(comparable) if row in breached_set],
                         )
+                        per_row_diag = {int(comparable[i]): diag for i, diag in relative_diagnostics.items()}
                         root_cause_analysis["response_class"] = response_class
 
         # Enrich every alarm record with its exact signed Increase/Decrease root-cause diagnosis & fix
@@ -1250,8 +1364,27 @@ class SupervisoryPredictionMonitor:
                 al_copy["factor_breakdown"] = diag["factor_breakdown"]
             enriched_alarms.append(al_copy)
 
+        scored_df = pd.DataFrame({
+            "row_position": np.arange(1, len(work_df) + 1), "row_id": row_ids, **scored_columns,
+            "status": row_status, "alert_reason": row_reasons,
+        }).replace([np.inf, -np.inf], np.nan)
+        evaluation_id = uuid4().hex
+        scored_df.attrs["evaluation_id"] = evaluation_id
+        preview = scored_df.head(500)
         result = to_json_safe(
             {
+                "evaluation_id": evaluation_id,
+                "input_scope": {
+                    "required_columns": primary_entry["input_columns"],
+                    "rows_without_observed_inputs": int((~observed_inputs).sum()),
+                    "observed_outcome_column": resolved_actual,
+                    "outcome_rows": observed_outcome_rows,
+                },
+                "row_counts": {
+                    "input_rows": len(work_df), "scored_rows": n_scored,
+                    "metric_evaluable_rows": kpis.get("evaluated_rows", 0), "compliance_evaluable_rows": evaluated,
+                    "telemetry_preview_rows": len(preview), "export_rows": len(scored_df),
+                },
                 "timestamp_utc": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC"),
                 "source": source_label,
                 "system_status": system_status,
@@ -1280,13 +1413,13 @@ class SupervisoryPredictionMonitor:
                 "ratio_points": ratio_points,
                 "error_histogram": error_hist,
                 "alarms": sorted(enriched_alarms, key=lambda a: float(a.get("pct_error") or 0.0), reverse=True),
-                "telemetry_rows": rows_out,
+                "telemetry_rows": preview.to_dict(orient="records"),
             }
         )
 
         # Persist latest result and longitudinal monitoring history for Reporting & Supervisory Dashboard
         state["uap_supervisory_result"] = result
-        state["uap_supervisory_scored_df"] = pd.DataFrame(rows_out)
+        state["uap_supervisory_scored_df"] = scored_df
         state["uap_supervisory_residual_sequence"] = residual_sequence
         # Retain the analysis inputs needed for cohort diagnostics. Unrelated
         # columns from operational uploads stay out of saved workspace results.

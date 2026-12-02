@@ -560,7 +560,7 @@ export const Studio01Data: React.FC<StudioProps & { sectionMode?: 'ingestion' | 
 
           {cleanMode === 'auto' && (
             <p style={{ margin: '0 0 12px', fontSize: 12.5, color: 'var(--text-muted)' }}>
-              <strong>Auto Mode</strong> configures every cleaning rule dynamically from your Automatic Intake Defect Audit (token standardization, string/HTML hygiene, type inference, exact duplicates, constant columns, median/mode imputation, and IQR winsorization where heavy outliers exist).
+              <strong>Auto Mode</strong> configures every cleaning rule dynamically from your Automatic Intake Defect Audit (token standardization, string/HTML hygiene, type inference, exact duplicates, constant columns, median/mode imputation, and outlier flags when the intake preset enables screening).
             </p>
           )}
           {cleanMode === 'complete' && (
@@ -660,6 +660,9 @@ export const Studio01Data: React.FC<StudioProps & { sectionMode?: 'ingestion' | 
             </button>
           </div>
 
+          {cleanPreview?.cleaning_report?.outlier_policy && (
+            <p>Outlier policy: {cleanPreview.cleaning_report.outlier_policy.method}, action {cleanPreview.cleaning_report.outlier_policy.action}{Object.entries(cleanPreview.cleaning_report.outlier_policy.parameters ?? {}).map(([key, value]) => `, ${key.replace(/_/g, ' ')} ${value}`)}.</p>
+          )}
           {cleanPreview?.cleaning_report && (
             <div className="kpi-grid" style={{ marginTop: 12 }}>
               <div className="kpi-card"><div className="kpi-label">Mode</div><div className="kpi-value" style={{ fontSize: 16 }}>{String(cleanPreview.cleaning_report.mode_used || cleanMode).toUpperCase()}</div></div>
@@ -833,6 +836,7 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
   // Data Mining Lab state
   const [mineMode, setMineMode] = useState<ExecutionMode>('complete');
   const [selectedMiningTarget, setSelectedMiningTarget] = useState('');
+  const [positiveMiningCategory, setPositiveMiningCategory] = useState('');
   const miningTarget = ws.targets.length === 1 ? ws.targets[0] : ws.targets.includes(selectedMiningTarget) ? selectedMiningTarget : '';
   const [mineTasks, setMineTasks] = useState<string[]>(['association_rules', 'subgroups', 'manifold']);
   const [manifoldMethod, setManifoldMethod] = useState('pca');
@@ -946,7 +950,9 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
     setErr(null);
     try {
       const url = miningTarget ? `/api/workbench/s02/advanced_mining?target_col=${encodeURIComponent(miningTarget)}` : '/api/workbench/s02/advanced_mining';
-      const { state, ...result } = await apiPost<AdvancedMiningResponse>(url, {});
+      const { state, ...result } = await apiPost<AdvancedMiningResponse>(url, {
+        positive_category: positiveMiningCategory || null,
+      });
       onSync(state);
       setStudioResult('s02_advanced_mining', result);
     } catch (e: unknown) {
@@ -963,6 +969,7 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
         mode: mineMode,
         tasks: mineTasks,
         target: miningTarget || null,
+        positive_category: positiveMiningCategory || null,
         manifold_method: manifoldMethod,
         min_support: minSupport,
         min_confidence: minConf,
@@ -1046,9 +1053,25 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
           {clRes && (
             <div className="card">
               <div className="card-title">
-                <span>Clustering Preview — Winner: {clRes.algorithm} ({clRes.n_clusters} clusters, {clRes.noise_count} noise pts)</span>
+                <span>Clustering Preview · {clRes.algorithm} ({clRes.n_clusters} clusters, {clRes.noise_count} noise points in fit)</span>
                 <span className="badge badge-accent">Silhouette = {clRes.metrics?.silhouette?.toFixed(4) ?? 'unavailable'}</span>
               </div>
+              {clRes.validation_evidence && (
+                <p>
+                  Assigned {clRes.validation_evidence.assigned_rows} of {clRes.validation_evidence.fit_rows}
+                  {' '}{clRes.ranking?.cohort === 'locked_training_rows' ? 'locked training rows' : 'fit rows'}. Noise is excluded from validity metrics.
+                  {' '}{clRes.validation_evidence.rank_eligible
+                    ? `Silhouette uses ${clRes.validation_evidence.silhouette_rows} assigned rows in the fitted Euclidean space.`
+                    : clRes.validation_evidence.unavailable_reason}
+                </p>
+              )}
+              {clRes.geometry && (
+                <p>
+                  Numeric scaling: {clRes.geometry.numeric_scaler}.
+                  {clRes.geometry.categorical_features.length > 0 && ' Each categorical variable contributes one fixed distance penalty for a level mismatch.'}
+                  {' '}Variable weights: {Object.entries(clRes.geometry.feature_weights).map(([name, weight]) => `${name} × ${weight}`).join(', ')}.
+                </p>
+              )}
               {clRes.active_rows != null && (
                 <p>Scored {clRes.scored_rows} of {clRes.active_rows} active rows ({clRes.scored_train_rows} training, {clRes.scored_test_rows} test). Unscored rows: {clRes.unscored_rows}. Unscored rows retain a blank cluster ID.</p>
               )}
@@ -1061,7 +1084,8 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
 
               {(clRes.algorithm_benchmark?.length ?? 0) > 1 && (
                 <div style={{ marginBottom: 14 }}>
-                  <SimpleTable title="Multi-Algorithm Clustering Benchmark (Ranked by Silhouette)" rows={clRes.algorithm_benchmark || []} />
+                  <p>Ranks compare fit-cohort silhouette on each candidate's assigned rows. Compare assigned coverage alongside rank.</p>
+                  <SimpleTable title="Internal Clustering Benchmark" rows={clRes.algorithm_benchmark || []} />
                 </div>
               )}
 
@@ -1197,11 +1221,23 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
             </div>
             {ws.targets.length > 1 && (
               <label className="field">Target for this mining run
-                <select value={miningTarget} onChange={(event) => setSelectedMiningTarget(event.target.value)} disabled={busy}>
+                <select value={miningTarget} onChange={(event) => {
+                  setSelectedMiningTarget(event.target.value);
+                  setPositiveMiningCategory('');
+                }} disabled={busy}>
                   <option value="">Choose one target</option>
                   {ws.targets.map((target) => <option value={target} key={target}>{target}</option>)}
                 </select>
               </label>
+            )}
+            {miningTarget && (
+              <>
+                <label className="field" htmlFor="s02-positive-category">Positive category
+                  <input id="s02-positive-category" aria-describedby="s02-category-hint"
+                    value={positiveMiningCategory} onChange={(event) => setPositiveMiningCategory(event.target.value)} />
+                </label>
+                <p id="s02-category-hint">Enter the exact category label for an event rate. Leave blank to compare numeric means.</p>
+              </>
             )}
             {mineMode === 'custom' && (
               <div className="row" style={{ gap: 14, marginBottom: 12 }}>
@@ -1242,6 +1278,7 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
             {advMineRes && (
               <div className="card" style={{ marginTop: 10 }}>
                 <div className="card-title"><span>Advanced Mining Diagnostics (Beam Search, Bootstrap ARI, dCor)</span></div>
+                {advMineRes.analysis_scope?.beam_search?.reason && <p>{advMineRes.analysis_scope.beam_search.reason}</p>}
                 <pre style={{ fontSize: 12, maxHeight: 220, overflow: 'auto', margin: 0 }}>{JSON.stringify(advMineRes, null, 2)}</pre>
               </div>
             )}
@@ -1271,6 +1308,9 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
               {mineRes.subgroups && (
                 <div className="card">
                   <div className="card-title">High-Contrast Subgroup Discovery ({mineRes.subgroups.subgroups?.length || 0} subgroups)</div>
+                  {mineRes.subgroups.reason ? <p>{mineRes.subgroups.reason}</p> : mineRes.subgroups.metric_label && (
+                    <p>{mineRes.subgroups.metric_label} across {mineRes.subgroups.eligible_target_rows} eligible target rows.</p>
+                  )}
                   <SimpleTable title="Discovered Subgroups (Ranked by WRAcc / Lift)" rows={mineRes.subgroups.subgroups || []} />
                 </div>
               )}
@@ -1292,6 +1332,9 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
   const [fdr, setFdr] = useState('fdr_bh');
   const [paramMode, setParamMode] = useState('auto');
   const [normMethod, setNormMethod] = useState('auto');
+  const [clockChoice, setClockChoice] = useState('');
+  const clockColumns = ws.columns.filter((column) => !ws.excluded_columns.includes(column) && !ws.audit_only_columns?.includes(column));
+  const sequentialClock = clockColumns.includes(clockChoice) ? clockChoice : '';
   const [corrMethod, setCorrMethod] = useState('auto');
   const [vifThresh, setVifThresh] = useState(5.0);
   const [riskAlpha, setRiskAlpha] = useState(0.05);
@@ -1305,6 +1348,13 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
   const report = studioCache.s03_diagnostics?.report ?? null;
   const reportedVifThreshold = report?.criteria?.vif_threshold ?? 5;
   const vifEntries = Object.entries(report?.vif_scores ?? {});
+  const vifEvidence = Object.entries(report?.vif_diagnostics ?? {});
+  const vifNotes: Record<string, string> = {
+    constant_on_complete_rows: 'Constant on complete rows',
+    insufficient_complete_rows: 'Insufficient complete rows',
+    fewer_than_two_nonconstant_predictors: 'Fewer than two nonconstant predictors',
+    linearly_dependent_at_numeric_precision: 'Perfect collinearity at numerical precision',
+  };
   const vifItems = vifEntries.flatMap(([label, value]) =>
     typeof value === 'number' && Number.isFinite(value)
       ? [{ label, value, color: value >= reportedVifThreshold ? '#f87171' : '#34d399' }]
@@ -1342,6 +1392,7 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
         fdr_method: fdr,
         parametric_mode: paramMode,
         normality_method: normMethod,
+        time_col: sequentialClock || null,
         correlation_method: corrMethod,
         vif_threshold: vifThresh,
         risk_tail_alpha: riskAlpha,
@@ -1402,6 +1453,12 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
               <option value="auto">Auto (Shapiro-Guided)</option>
               <option value="parametric">Parametric</option>
               <option value="non_parametric">Non-Parametric</option>
+            </select>
+          </label>
+          <label className="field">Sequential test time column
+            <select value={sequentialClock} onChange={(e) => setClockChoice(e.target.value)}>
+              <option value="">Split Lock or detected time column</option>
+              {clockColumns.map((column) => <option key={column}>{column}</option>)}
             </select>
           </label>
           <label className="field">Normality Test
@@ -1534,7 +1591,15 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
                 />
               )}
               {vifItems.length > 14 && <p>Showing 14 of {vifItems.length} finite VIF scores.</p>}
-              {vifEntries.length > vifItems.length && (
+              {vifEvidence.length > 0 && (
+                <SimpleTable title="VIF evidence" rows={vifEvidence.map(([column, row]) => ({
+                  Column: column,
+                  VIF: row.status === 'perfect_collinearity' ? '∞' : row.value,
+                  Status: row.reason ? vifNotes[row.reason] ?? row.reason : 'Computed',
+                  'Complete rows': row.n_complete,
+                }))} />
+              )}
+              {vifEvidence.length === 0 && vifEntries.length > vifItems.length && (
                 <p>{vifEntries.length - vifItems.length} non-finite VIF score(s) not charted.</p>
               )}
             </div>
@@ -1571,6 +1636,7 @@ export const Studio03Diagnostics: React.FC<StudioProps> = ({ ws, onSync, studioC
 
           <div className="card">
             <div className="card-title">Hypothesis Test Ledger</div>
+            {report.inference_scope?.description && <p>{report.inference_scope.description}</p>}
             {report.correction_family && <p>Correction: {report.correction_family.method} · {report.correction_family.id ?? 'no correction family'} ({report.correction_family.n_evaluable} evaluable tests)</p>}
             <SimpleTable title="Universal Statistical Diagnostics Ledger" rows={report.hypothesis_ledger || []} maxRows={80} />
           </div>
@@ -1993,7 +2059,10 @@ export const Studio05Features: React.FC<StudioProps> = ({ ws, onSync, bumpGrid, 
           <BarChartSVG
             title="Feature Importance / Consensus Ranking"
             horizontal
-            items={(selRes.rankings || []).map((r) => ({ label: r.feature, value: r.score, color: r.selected ? '#34d399' : '#64748b' }))}
+            items={(selRes.rankings || []).map((r) => ({
+              label: r.score_status === 'perfect_separation' ? `${r.feature} (perfect F separation)` : r.feature,
+              value: r.normalized_score ?? r.score ?? 0, color: r.selected ? '#34d399' : '#64748b',
+            }))}
           />
         </div>
       )}

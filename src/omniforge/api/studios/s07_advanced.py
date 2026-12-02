@@ -131,7 +131,7 @@ def s07_explain(req: ExplainReq, x_session_id: str | None = Header(default="defa
         "row_index": req.row_index,
         "heldout_rows": len(X_te),
     })
-    state["uap_shap_result"] = payload
+    state["uap_shap_result"] = {**payload, "holdout_fingerprint": fingerprint}
     _wb().save_studio_result(state, "s07_explain", payload)
     return payload
 

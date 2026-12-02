@@ -127,9 +127,11 @@ def test_all_regression_and_dataset_chart_types_generate_and_export_svg_png_xlsx
     assert client.post(
         "/api/workbench/s08/causal",
         headers=headers,
-        json={"treatment_col": "treatment", "outcome_col": "revenue"},
+        json={"treatment_col": "treatment", "outcome_col": "revenue", "confounders": []},
     ).status_code == 200
-    assert client.post("/api/workbench/s08/optimize", headers=headers, json={"risk_aversion": 1.5}).status_code == 200
+    assert client.post("/api/workbench/s08/optimize", headers=headers, json={
+        "asset_cols": ["temperature", "pressure"], "input_mode": "prices", "order": "row_order", "risk_aversion": 1.5,
+    }).status_code == 200
     assert client.post("/api/workbench/s11/drift", headers=headers, json={}).status_code == 200
 
     cat = client.get("/api/workbench/charts/catalog?studio_id=all", headers=headers).json()

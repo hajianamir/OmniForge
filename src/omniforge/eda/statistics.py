@@ -76,6 +76,16 @@ def _pairwise_difference_quantiles(a: np.ndarray, b: np.ndarray, ranks: list[int
     return [selected[k] for k in ranks]
 
 
+def _scale_for_shape(values: np.ndarray) -> np.ndarray:
+    """Affine-normalize finite observations using exact power-of-two rescaling."""
+    if not len(values) or values.min() == values.max():
+        return np.zeros_like(values)
+    _, exponent = np.frexp(np.abs(values).max())
+    scaled = np.ldexp(values, -int(exponent))
+    shifted = scaled - scaled.min()
+    return np.asarray(shifted / shifted.max(), dtype=float)
+
+
 class HypothesisTestResult(BaseModel):
     """Standardized output of a statistical hypothesis test with effect size, CI, and multiple-testing support."""
 
@@ -146,6 +156,7 @@ class StatisticalAnalyzer:
     ) -> HypothesisTestResult:
         """Run Shapiro-Wilk, D'Agostino-Pearson, Kolmogorov-Smirnov, or Anderson-Darling normality test."""
         vals = pd.to_numeric(series, errors="coerce").dropna().to_numpy(dtype=float)
+        vals = vals[np.isfinite(vals)]
         if len(vals) < 8:
             return HypothesisTestResult(
                 test_name="not_evaluable",
@@ -156,15 +167,16 @@ class StatisticalAnalyzer:
                 interpretation="Not evaluable: insufficient observations (<8) for normality testing.",
             )
 
+        vals = _scale_for_shape(vals)
         std = float(np.std(vals, ddof=1))
-        if std <= 1e-12:
+        if not std:
             return HypothesisTestResult(
-                test_name=method if method != "auto" else "shapiro_wilk",
-                statistic=0.0,
-                p_value=0.0,
+                test_name="not_evaluable",
+                statistic=float("nan"),
+                p_value=float("nan"),
                 alpha=alpha,
-                reject_null=True,
-                interpretation="Constant column (zero variance); strictly non-normal.",
+                reject_null=False,
+                interpretation="The selected observations have no variation; normality is not evaluable.",
             )
 
         chosen = method
@@ -175,6 +187,11 @@ class StatisticalAnalyzer:
         if chosen == "shapiro_wilk":
             sample = vals if len(vals) <= 5000 else np.random.default_rng(42).choice(vals, size=5000, replace=False)
             n_scanned = len(sample)
+            if sample.min() == sample.max():
+                return HypothesisTestResult(
+                    test_name="not_evaluable", statistic=float("nan"), p_value=float("nan"), alpha=alpha,
+                    reject_null=False, interpretation="The selected Shapiro sample has no variation.",
+                )
             stat, p_val = stats.shapiro(sample)
             name = "shapiro_wilk"
         elif chosen == "dagostino_pearson":
@@ -293,8 +310,8 @@ class StatisticalAnalyzer:
         if len(vals) < 3:
             return HypothesisTestResult(
                 test_name="one_sample_t_test",
-                statistic=0.0,
-                p_value=1.0,
+                statistic=float("nan"),
+                p_value=float("nan"),
                 alpha=alpha,
                 reject_null=False,
                 interpretation="Insufficient observations (<3) for one-sample t-test.",
@@ -354,8 +371,8 @@ class StatisticalAnalyzer:
         if len(groups) < 2:
             return HypothesisTestResult(
                 test_name="levene_variance_test",
-                statistic=0.0,
-                p_value=1.0,
+                statistic=float("nan"),
+                p_value=float("nan"),
                 alpha=alpha,
                 reject_null=False,
                 interpretation="Fewer than 2 valid groups for variance homogeneity test.",
@@ -403,8 +420,8 @@ class StatisticalAnalyzer:
         if len(a) < 2 or len(b) < 2:
             return HypothesisTestResult(
                 test_name="two_sample_test",
-                statistic=0.0,
-                p_value=1.0,
+                statistic=float("nan"),
+                p_value=float("nan"),
                 alpha=alpha,
                 reject_null=False,
                 interpretation="Insufficient observations in one or both groups.",
@@ -512,34 +529,44 @@ class StatisticalAnalyzer:
         group_col: str,
         *,
         parametric: bool = True,
+        equal_var: bool = True,
         alpha: float = 0.05,
     ) -> HypothesisTestResult:
-        """Compare >=2 groups using one-way ANOVA (eta-squared) or Kruskal-Wallis H-test (epsilon-squared)."""
+        """Compare independent groups using classical ANOVA, Welch ANOVA, or Kruskal–Wallis."""
         groups = [
-            pd.to_numeric(g[value_col], errors="coerce").dropna().to_numpy(dtype=float)
-            for _, g in df.groupby(group_col, observed=True)
-            if len(pd.to_numeric(g[value_col], errors="coerce").dropna()) >= 2
+            pd.to_numeric(group[value_col], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            for _, group in df.groupby(group_col, observed=True)
         ]
-        if len(groups) < 2:
+        groups = [values[np.isfinite(values)] for values in groups]
+        name = ("one_way_anova" if equal_var else "welch_one_way_anova") if parametric else "kruskal_wallis"
+        if len(groups) < 2 or any(len(values) < 2 for values in groups) or (
+            parametric and not equal_var and any(values.min() == values.max() for values in groups)
+        ):
             return HypothesisTestResult(
-                test_name="anova",
-                statistic=0.0,
-                p_value=1.0,
+                test_name=name,
+                statistic=float("nan"),
+                p_value=float("nan"),
                 alpha=alpha,
                 reject_null=False,
-                interpretation="Fewer than 2 valid groups available.",
+                interpretation=(
+                    "Welch ANOVA needs at least two finite observations and positive variance in each group."
+                    if parametric and not equal_var else "The test needs at least two groups with two finite observations each."
+                ),
+                details={"n_groups": len(groups), "group_sizes": [len(values) for values in groups]},
             )
         all_vals = np.concatenate(groups)
         n_total = len(all_vals)
         k_groups = len(groups)
 
         if parametric:
-            stat, p_val = stats.f_oneway(*groups)
-            name = "one_way_anova"
-            grand_mean = float(np.mean(all_vals))
-            ss_between = float(sum(len(g) * (float(np.mean(g)) - grand_mean) ** 2 for g in groups))
-            ss_total = float(np.sum((all_vals - grand_mean) ** 2))
-            eff = ss_between / ss_total if ss_total > 1e-12 else 0.0
+            scale = float(np.max(np.abs(all_vals))) or 1.0
+            scaled = [g / scale for g in groups]
+            stat, p_val = stats.f_oneway(*scaled, equal_var=equal_var)
+            scaled_all = np.concatenate(scaled)
+            grand_mean = float(np.mean(scaled_all))
+            ss_between = float(sum(len(g) * (float(np.mean(g)) - grand_mean) ** 2 for g in scaled))
+            ss_total = float(np.sum((scaled_all - grand_mean) ** 2))
+            eff = ss_between / ss_total if ss_total > 0 else 0.0
             es_name = "eta_squared"
             extra_multi: dict[str, Any] = {"n_groups": k_groups, "n_total": n_total}
         else:
@@ -560,6 +587,7 @@ class StatisticalAnalyzer:
             }
 
         reject = bool(p_val < alpha)
+        extra_multi["group_sizes"] = [len(group) for group in groups]
         return HypothesisTestResult(
             test_name=name,
             statistic=round(float(stat), 6),
@@ -592,8 +620,8 @@ class StatisticalAnalyzer:
         if n < 4 or float(pair["a"].std()) <= 1e-12 or float(pair["b"].std()) <= 1e-12:
             return HypothesisTestResult(
                 test_name=f"{method}_correlation",
-                statistic=0.0,
-                p_value=1.0,
+                statistic=float("nan"),
+                p_value=float("nan"),
                 alpha=alpha,
                 reject_null=False,
                 effect_size=0.0,
@@ -659,8 +687,8 @@ class StatisticalAnalyzer:
         if ct.shape[0] < 2 or ct.shape[1] < 2:
             return HypothesisTestResult(
                 test_name="chi_square_independence",
-                statistic=0.0,
-                p_value=1.0,
+                statistic=float("nan"),
+                p_value=float("nan"),
                 alpha=alpha,
                 reject_null=False,
                 effect_size=0.0,
@@ -703,60 +731,78 @@ class StatisticalAnalyzer:
 
     @staticmethod
     def compute_vif(df: pd.DataFrame) -> dict[str, float]:
-        """Compute exact Variance Inflation Factor (VIF_j = 1 / (1 - R_j^2)) via OLS regression.
+        """Return the SDK's numeric VIF map, including infinity for collinearity."""
+        return {
+            name: float("inf") if status["status"] == "perfect_collinearity"
+            else float("nan") if status["value"] is None else float(status["value"])
+            for name, status in StatisticalAnalyzer.compute_vif_diagnostics(df).items()
+        }
 
-        Uses SVD-backed ``np.linalg.lstsq`` on centered predictors rather than ``pinv(R)``,
-        because Moore-Penrose pseudoinverse under-reports singular / perfectly collinear
-        correlation matrices (e.g. returning 0.25 -> 1.0 instead of ``inf`` for exact duplicates).
-        """
-        num_df = df.select_dtypes(include=[np.number]).dropna()
-        cols = list(num_df.columns)
-        if len(cols) < 2 or len(num_df) <= len(cols):
-            return {str(c): float("nan") for c in cols}
+    @staticmethod
+    def compute_vif_diagnostics(df: pd.DataFrame) -> dict[str, dict[str, Any]]:
+        """Evaluate intercept-aware VIF with explicit finite, singular and unavailable states."""
+        numeric = df.select_dtypes(include=[np.number])
+        cols = list(numeric.columns)
+        matrix = numeric.to_numpy(dtype=float, na_value=np.nan)
+        matrix = matrix[np.isfinite(matrix).all(axis=1)]
+        n_rows = len(matrix)
+        result: dict[str, dict[str, Any]] = {
+            str(col): {"status": "unavailable", "value": None, "reason": "insufficient_complete_rows", "n_complete": n_rows}
+            for col in cols
+        }
+        if n_rows < 2:
+            return result
 
-        X = num_df.to_numpy(dtype=float)
-        stds = X.std(axis=0)
-        valid_mask = stds > 1e-12
-        valid_cols = [cols[i] for i in range(len(cols)) if valid_mask[i]]
-        if len(valid_cols) < 2:
-            return {str(c): float("nan") for c in cols}
+        valid = (matrix.min(axis=0) != matrix.max(axis=0)) if cols else np.array([], dtype=bool)
+        n_predictors = int(valid.sum())
+        for name, varies in zip(cols, valid, strict=True):
+            if not varies:
+                result[str(name)]["reason"] = "constant_on_complete_rows"
+            elif n_predictors < 2:
+                result[str(name)]["reason"] = "fewer_than_two_nonconstant_predictors"
+        if n_predictors < 2 or n_rows <= n_predictors:
+            return result
 
-        # Standardize valid predictors (zero mean, unit std -> no intercept needed after centering)
-        Z = (X[:, valid_mask] - X[:, valid_mask].mean(axis=0)) / stds[valid_mask]
-        n_rows, p = Z.shape
-        out: dict[str, float] = {}
-        for j, col in enumerate(valid_cols):
-            y_j = Z[:, j]
-            X_other = np.delete(Z, j, axis=1)
-            # Add explicit intercept column for full numerical accuracy
-            design = np.column_stack([np.ones(n_rows, dtype=float), X_other])
-            coef, *_ = np.linalg.lstsq(design, y_j, rcond=None)
-            resid = y_j - design @ coef
-            ss_res = float(np.dot(resid, resid))
-            ss_tot = float(np.dot(y_j, y_j))
-            r2_j = 1.0 - (ss_res / max(ss_tot, 1e-15))
-            one_minus_r2 = 1.0 - r2_j
-            if one_minus_r2 <= 1e-12:
-                out[str(col)] = float("inf")
-            else:
-                out[str(col)] = round(float(max(1.0, 1.0 / one_minus_r2)), 4)
-        return out
+        # Scale by absolute magnitude before centering to preserve units and
+        # avoid squaring extreme raw values. Re-scale centered deviations before SVD.
+        values = matrix[:, valid]
+        scaled = values / np.max(np.abs(values), axis=0)
+        centered = scaled - scaled.mean(axis=0)
+        centered /= np.max(np.abs(centered), axis=0)
+        standardized = centered / np.linalg.norm(centered, axis=0)
+        for j, col in enumerate(np.asarray(cols, dtype=object)[valid]):
+            y = standardized[:, j]
+            controls = np.delete(standardized, j, axis=1)
+            # Centering absorbs the intercept. The standardized response has unit sum of squares.
+            coefs, *_ = np.linalg.lstsq(controls, y, rcond=None)
+            residual = y - controls @ coefs
+            unexplained_share = float(residual @ residual)
+            tolerance = np.finfo(float).eps * max(controls.shape)
+            singular = unexplained_share <= tolerance**2
+            result[str(col)] = {
+                "status": "perfect_collinearity" if singular else "finite",
+                "value": None if singular else round(max(1.0, 1.0 / unexplained_share), 4),
+                "reason": "linearly_dependent_at_numeric_precision" if singular else None,
+                "n_complete": n_rows,
+            }
+        return result
 
     @staticmethod
     def ljung_box_autocorrelation_test(series: pd.Series, lags: int = 10, alpha: float = 0.05) -> HypothesisTestResult:
         """Run Ljung-Box Q-test for serial autocorrelation / departure from white noise."""
-        vals = pd.to_numeric(series, errors="coerce").dropna().to_numpy(dtype=float)
+        vals = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
         n = len(vals)
         eff_lags = min(lags, max(1, n // 5))
-        if n < 12 or float(np.std(vals)) <= 1e-12:
+        if n < 12 or not np.isfinite(vals).all() or vals.min() == vals.max():
             return HypothesisTestResult(
                 test_name="ljung_box_autocorrelation",
-                statistic=0.0,
-                p_value=1.0,
+                statistic=float("nan"),
+                p_value=float("nan"),
                 alpha=alpha,
                 reject_null=False,
-                interpretation="Insufficient non-constant observations (<12) for Ljung-Box test.",
+                interpretation="At least 12 consecutive finite, varying observations are required for Ljung-Box test.",
             )
+        vals = _scale_for_shape(vals)
         centered = vals - np.mean(vals)
         denom = float(np.dot(centered, centered))
         q_stat = 0.0
@@ -764,7 +810,7 @@ class StatisticalAnalyzer:
             rk = float(np.dot(centered[:-k], centered[k:]) / denom)
             q_stat += (rk**2) / float(n - k)
         q_stat *= float(n * (n + 2))
-        p_val = float(1.0 - stats.chi2.cdf(q_stat, df=eff_lags))
+        p_val = float(stats.chi2.sf(q_stat, df=eff_lags))
         reject = bool(p_val < alpha)
         return HypothesisTestResult(
             test_name="ljung_box_autocorrelation",
@@ -783,16 +829,17 @@ class StatisticalAnalyzer:
     @staticmethod
     def stationarity_test(series: pd.Series, alpha: float = 0.05) -> HypothesisTestResult:
         """Run Augmented Dickey-Fuller test via statsmodels, or a NumPy MacKinnon approximation if absent."""
-        vals = pd.to_numeric(series, errors="coerce").dropna().to_numpy(dtype=float)
-        if len(vals) < 12 or float(np.std(vals)) <= 1e-12:
+        vals = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+        if len(vals) < 12 or not np.isfinite(vals).all() or vals.min() == vals.max():
             return HypothesisTestResult(
                 test_name="adf_stationarity",
-                statistic=0.0,
-                p_value=1.0,
+                statistic=float("nan"),
+                p_value=float("nan"),
                 alpha=alpha,
                 reject_null=False,
-                interpretation="Insufficient non-constant observations (<12) for ADF stationarity test.",
+                interpretation="At least 12 consecutive finite, varying observations are required for ADF stationarity test.",
             )
+        vals = _scale_for_shape(vals)
         try:
             from statsmodels.tsa.stattools import adfuller
         except ImportError as exc:
@@ -946,14 +993,15 @@ class StatisticalAnalyzer:
                 "Jarque-Bera test requires at least 3 finite observations.",
                 suggestions=["Check the input sample, table shape and test settings."],
             )
-        if float(np.std(arr)) <= 1e-12:
+        arr = _scale_for_shape(arr)
+        if arr.min() == arr.max():
             return HypothesisTestResult(
                 test_name="jarque_bera",
-                statistic=0.0,
-                p_value=0.0,
+                statistic=float("nan"),
+                p_value=float("nan"),
                 alpha=alpha,
-                reject_null=True,
-                interpretation="Constant column (zero variance); strictly non-normal.",
+                reject_null=False,
+                interpretation="The observations have no variation; normality is not evaluable.",
                 details={"n": int(len(arr))},
             )
         stat, p_val = stats.jarque_bera(arr)
@@ -1004,14 +1052,15 @@ class StatisticalAnalyzer:
                 "Anderson-Darling test requires at least 5 finite observations.",
                 suggestions=["Check the input sample, table shape and test settings."],
             )
-        if float(np.std(arr)) <= 1e-12:
+        arr = _scale_for_shape(arr)
+        if arr.min() == arr.max():
             return HypothesisTestResult(
                 test_name="anderson_darling",
-                statistic=0.0,
-                p_value=0.0,
+                statistic=float("nan"),
+                p_value=float("nan"),
                 alpha=alpha,
-                reject_null=True,
-                interpretation="Constant column (zero variance); strictly non-normal.",
+                reject_null=False,
+                interpretation="The observations have no variation; normality is not evaluable.",
                 details={"n": int(len(arr)), "method": "zero_variance"},
             )
         stat, p_val, a_star = StatisticalAnalyzer._anderson_darling_norm_stat_and_pvalue(arr)

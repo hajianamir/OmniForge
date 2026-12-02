@@ -101,7 +101,7 @@ def test_spa_static_bundle_gzip_and_all_13_studios_e2e() -> None:
 
     # 9. Studio 08: Deep Forecasting (TFT) + Portfolio Optimization + Monte Carlo
     r_fc = client.post("/api/workbench/s08/forecast", json={
-        "target_col": num_cols[0], "horizon": 6, "deep_arch": "tft", "epochs": 8,
+        "target_col": num_cols[0], "order": "row_order", "horizon": 6, "deep_arch": "tft", "epochs": 8,
         "interval_calibration_origins": 1, "interval_evaluation_origins": 3,
     }, headers=hdr)
     assert r_fc.status_code == 200 and len(r_fc.json()["deep_forecast"]) == 6
@@ -109,7 +109,9 @@ def test_spa_static_bundle_gzip_and_all_13_studios_e2e() -> None:
     assert classical["champion_model"] and len(classical["forecast"]) == 6
     assert classical["metadata"]["champion_interval_calibration"]["status"] == "insufficient_history_or_origins"
     assert classical["metadata"]["champion_interval_calibration"]["requested_evaluation_origins"] == 3
-    r_opt = client.post("/api/workbench/s08/optimize", json={}, headers=hdr)
+    r_opt = client.post("/api/workbench/s08/optimize", json={
+        "asset_cols": ["loan_amount", "collateral_value"], "input_mode": "prices", "order": "row_order",
+    }, headers=hdr)
     assert r_opt.status_code == 200
     r_sim = client.post("/api/workbench/s08/simulate", json={"target_col": num_cols[0], "n_simulations": 400}, headers=hdr)
     assert r_sim.status_code == 200

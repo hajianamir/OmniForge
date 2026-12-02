@@ -347,12 +347,18 @@ class GraphAutoencoderLinkModel:
         self.embeddings_: np.ndarray | None = None
         self.loss_history_: list[float] = []
 
-    def fit_embeddings(self, adj: np.ndarray, features: np.ndarray | None = None) -> np.ndarray:
+    def fit_embeddings(
+        self, adj: np.ndarray, features: np.ndarray | None = None, *,
+        excluded_pairs: list[tuple[int, int]] | None = None,
+    ) -> np.ndarray:
         """Train GAE/VGAE encoder on adjacency matrix to learn link-predictive latent embeddings Z."""
         n = adj.shape[0]
         X = features.astype(np.float32) if features is not None else np.eye(n, dtype=np.float32)
         a_norm = GraphNeuralNetworkModel.normalize_adjacency(adj).astype(np.float32)
 
+        observed = np.ones((n, n), dtype=bool)
+        for row, col in excluded_pairs or []:
+            observed[row, col] = observed[col, row] = False
         if is_package_available("torch") and n <= 2500:
             import torch
             import torch.nn as nn
@@ -393,8 +399,9 @@ class GraphAutoencoderLinkModel:
             # and ELBO per node-pair L = norm * mean_BCE + KL(q(Z|X,A) || p(Z)) / N^2
             adj_label = ((adj > 0) | np.eye(n, dtype=bool)).astype(np.float32)
             target_adj = torch.tensor(adj_label)
-            pos_cnt = float(target_adj.sum().item())
-            total_pairs = float(n * n)
+            observed_t = torch.as_tensor(observed)
+            pos_cnt = float(target_adj[observed_t].sum().item())
+            total_pairs = float(observed.sum())
             neg_cnt = max(total_pairs - pos_cnt, 1.0)
             pos_weight = torch.tensor([min(neg_cnt / max(pos_cnt, 1.0), 20.0)], dtype=torch.float32)
             recon_norm = total_pairs / max(2.0 * neg_cnt, 1.0)
@@ -404,7 +411,7 @@ class GraphAutoencoderLinkModel:
             for _ in range(self.epochs):
                 opt.zero_grad()
                 logits, mu, logstd = net(Xt, At)
-                bce = recon_norm * F.binary_cross_entropy_with_logits(logits, target_adj, pos_weight=pos_weight)
+                bce = recon_norm * F.binary_cross_entropy_with_logits(logits[observed_t], target_adj[observed_t], pos_weight=pos_weight)
                 if logstd is not None:
                     # Total KL across N nodes divided by N^2 matches mean-reduced BCE over N^2 adjacency entries
                     kl_total = -0.5 * torch.sum(1.0 + 2.0 * logstd - mu.pow(2) - torch.exp(2.0 * logstd))
@@ -448,12 +455,12 @@ class GraphAutoencoderLinkModel:
         z_init = u[:, :k] * np.sqrt(np.maximum(s[:k], 1e-12))
 
         adj_target = ((adj > 0) | np.eye(n_nodes, dtype=bool)).astype(np.float64)
-        pos_cnt = float(adj_target.sum())
-        total_pairs = float(n_nodes * n_nodes)
+        pos_cnt = float(adj_target[observed].sum())
+        total_pairs = float(observed.sum())
         neg_cnt = max(total_pairs - pos_cnt, 1.0)
         pos_weight = min(neg_cnt / max(pos_cnt, 1.0), 20.0)
         recon_norm = total_pairs / max(2.0 * neg_cnt, 1.0)
-        weight_mat = np.where(adj_target > 0, pos_weight, 1.0)
+        weight_mat = np.where(adj_target > 0, pos_weight, 1.0) * observed
         var_flag = bool(self.variational)
 
         def _elbo(z_mat: np.ndarray) -> float:
@@ -461,7 +468,7 @@ class GraphAutoencoderLinkModel:
             probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
             eps = 1e-7
             bce = recon_norm * float(
-                np.mean(
+                np.sum(
                     -(
                         weight_mat
                         * (
@@ -470,7 +477,7 @@ class GraphAutoencoderLinkModel:
                         )
                     )
                 )
-            )
+            ) / total_pairs
             kl = 0.5 * float(np.sum(z_mat * z_mat)) / total_pairs if var_flag else 0.0
             return bce + kl
 
@@ -502,7 +509,7 @@ class GraphAutoencoderLinkModel:
         return self.embeddings_
 
     def score_pairs(self, pairs: list[tuple[int, int]]) -> np.ndarray:
-        """Compute calibrated sigmoid link probabilities sigma(z_u^T z_v) for candidate node index pairs."""
+        """Compute sigmoid decoder ranking scores for candidate node index pairs."""
         if self.embeddings_ is None:
             raise ModelNotFittedError(
                 "GraphAutoencoderLinkModel must call fit_embeddings() first.",
@@ -518,13 +525,15 @@ class GraphAutoencoderLinkModel:
         pos_test_pairs: list[tuple[int, int]],
         neg_test_pairs: list[tuple[int, int]],
         features: np.ndarray | None = None,
-    ) -> dict[str, float]:
-        """Train on train_adj and evaluate held-out link prediction ROC-AUC & Average Precision."""
-        self.fit_embeddings(train_adj, features=features)
+    ) -> dict[str, float | None]:
+        """Train without holdout labels and report ranking metrics on the held-out pairs."""
+        if not pos_test_pairs or not neg_test_pairs:
+            return {"roc_auc": None, "average_precision": None}
         pairs = [*pos_test_pairs, *neg_test_pairs]
+        self.fit_embeddings(train_adj, features=features, excluded_pairs=pairs)
         y_true = np.array([1] * len(pos_test_pairs) + [0] * len(neg_test_pairs), dtype=int)
         probs = self.score_pairs(pairs)
         return {
-            "roc_auc": round(float(roc_auc_score(y_true, probs)), 6) if len(np.unique(y_true)) == 2 else 0.5,
-            "average_precision": round(float(average_precision_score(y_true, probs)), 6) if len(np.unique(y_true)) == 2 else 0.5,
+            "roc_auc": round(float(roc_auc_score(y_true, probs)), 6),
+            "average_precision": round(float(average_precision_score(y_true, probs)), 6),
         }

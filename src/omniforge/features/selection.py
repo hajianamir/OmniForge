@@ -191,12 +191,23 @@ class FeatureSelector:
         elif self.method == "f_test":
             if y_arr is None:
                 raise FeatureEngineeringError("Target 'y' is required for f_test selection.")
-            fn = f_classif if self.task == "classification" else f_regression
-            non_const = np.std(arr, axis=0) > 1e-12
+            non_const = arr.min(axis=0) != arr.max(axis=0)
             f_vals = np.zeros(len(all_cols), dtype=float)
             if np.any(non_const):
-                raw_f, _ = fn(arr[:, non_const], y_arr)
-                f_vals[non_const] = np.nan_to_num(raw_f, nan=0.0, posinf=0.0, neginf=0.0)
+                varied = arr[:, non_const]
+                varied = varied / np.max(np.abs(varied), axis=0)
+                varied -= varied.min(axis=0)
+                varied /= varied.max(axis=0)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    if self.task == "classification":
+                        raw_f, _ = f_classif(varied, y_arr)
+                        classes = np.unique(y_arr)
+                        if 1 < len(classes) < len(y_arr):
+                            separated = np.logical_and.reduce([np.ptp(varied[y_arr == label], axis=0) == 0 for label in classes])
+                            raw_f[separated] = np.inf
+                    else:
+                        raw_f, _ = f_regression(varied, y_arr, force_finite=False)
+                f_vals[non_const] = np.where(np.isnan(raw_f) | (raw_f < 0), 0.0, raw_f)
             scores = {c: float(s) for c, s in zip(all_cols, f_vals, strict=False)}
             selected = [c for c, _ in sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:k]]
         elif self.method == "l1":

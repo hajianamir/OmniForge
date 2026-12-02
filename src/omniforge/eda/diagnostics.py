@@ -17,6 +17,7 @@ from omniforge.core.tail_risk import empirical_tail_risk
 from omniforge.core.task_inference import infer_supervised_task
 from omniforge.core.types import TaskType
 from omniforge.data.quality import DataQualityProfiler
+from omniforge.data.temporal import resolve_temporal_axis
 from omniforge.eda.statistics import HypothesisTestResult, MultipleTestingMethod, NormalityMethod, StatisticalAnalyzer
 from omniforge.evaluation.paired_comparison import paired_score_interval
 from omniforge.features.inference import WorkbenchInputPreprocessor, nonconstant_predictors
@@ -34,7 +35,7 @@ DIAGNOSTIC_TEST_CATALOG: dict[str, str] = {
     "normality_distribution": "Normality, Distribution Shape & Bootstrap Confidence Intervals",
     "outlier_anomaly_scan": "Outlier & Extreme Value Scan (IQR / Z-Score / Modified Z-Score)",
     "correlation_association": "Correlation & Categorical Association Significance Tests",
-    "group_difference_tests": "Group & Target Difference Hypothesis Tests (T-test / Welch / Mann-Whitney / ANOVA / Kruskal / Levene)",
+    "group_difference_tests": "Group Comparison Screening (Welch t-test / Welch ANOVA / Mann–Whitney / Kruskal–Wallis / Levene)",
     "multicollinearity_vif": "Multicollinearity Diagnostics (Variance Inflation Factor - VIF)",
     "stationarity_autocorrelation": "Sequential Stationarity (ADF) & Autocorrelation (Ljung-Box) Tests",
 }
@@ -90,12 +91,14 @@ class UniversalDiagnosticsReport:
     columns_skipped: dict[str, list[str]] = field(default_factory=dict)
     scan_limits: dict[str, Any] = field(default_factory=dict)
     correction_family: dict[str, Any] | None = None
+    inference_scope: dict[str, Any] | None = None
     module_status: dict[str, str] = field(default_factory=dict)
     hypothesis_ledger: list[dict[str, Any]] = field(default_factory=list)
     quality_report: dict[str, Any] | None = None
     distribution_profiles: list[dict[str, Any]] = field(default_factory=list)
     outlier_profiles: list[dict[str, Any]] = field(default_factory=list)
     vif_scores: dict[str, float] = field(default_factory=dict)
+    vif_diagnostics: dict[str, dict[str, Any]] = field(default_factory=dict)
     baseline_benchmarks: dict[str, dict[str, dict[str, float]]] = field(default_factory=dict)
     baseline_evidence: dict[str, BaselineEvidence] = field(default_factory=dict)
     baseline_equations: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
@@ -225,6 +228,7 @@ class UniversalDiagnosticsSuite:
         baseline_partitions: tuple[pd.DataFrame, pd.DataFrame] | None = None,
         ignored_columns: list[str] | None = None,
         baseline_split_strategy: str | None = None,
+        sequential_clock: pd.Series | None = None,
     ) -> UniversalDiagnosticsReport:
         """Execute user-selected statistical tests, baseline benchmarks, and risk audits with exact criteria."""
         cfg = criteria or StatisticalCriteriaConfig()
@@ -267,7 +271,10 @@ class UniversalDiagnosticsSuite:
         df = work_df
 
         raw_ledger: list[dict[str, Any]] = []
-        normality_flags: dict[str, bool] = {}
+        group_parametric = cfg.parametric_mode != "non_parametric"
+        correlation_method: Literal["pearson", "spearman", "kendall"] = (
+            "pearson" if cfg.parametric_mode == "parametric" else "spearman"
+        ) if cfg.correlation_method == "auto" else cfg.correlation_method
 
         def _append_test(family: str, variable: str, res: HypothesisTestResult) -> None:
             raw_ledger.append(
@@ -285,7 +292,7 @@ class UniversalDiagnosticsSuite:
                     "ci_high": res.ci_high,
                     "decision": "Reject H0" if res.p_value < cfg.alpha else "Fail to Reject H0",
                     "interpretation": res.interpretation,
-                    **{key: res.details[key] for key in ("n_scanned", "sampled_from", "effect_size_scan", "ci_method", "effect_size_variant", "p_value_method", "backend") if key in res.details},
+                    **{key: res.details[key] for key in ("n_scanned", "sampled_from", "effect_size_scan", "ci_method", "effect_size_variant", "p_value_method", "backend", "n_groups", "n_total", "group_sizes", "n_a", "n_b") if key in res.details},
                 }
             )
 
@@ -299,32 +306,33 @@ class UniversalDiagnosticsSuite:
                 )
 
         # 2. Normality, Shape & Bootstrap CIs
-        if "normality_distribution" in modules or "group_difference_tests" in modules or "correlation_association" in modules:
+        if "normality_distribution" in modules:
             for col in bounded_columns("normality_distribution", num_cols, 30):
                 vals = pd.to_numeric(df[col], errors="coerce").dropna().to_numpy(dtype=float)
                 n_res = StatisticalAnalyzer.normality_test(df[col], alpha=cfg.alpha, method=cfg.normality_method)
-                normality_flags[col] = not n_res.reject_null
-                if "normality_distribution" in modules:
-                    _append_test("Normality", col, n_res)
-                    ci_l, ci_h = self._bootstrap_mean_ci(vals, cfg.confidence_level, cfg.bootstrap_samples)
-                    skew_v = float(stats.skew(vals)) if len(vals) >= 3 and np.std(vals) > 1e-12 else 0.0
-                    kurt_v = float(stats.kurtosis(vals)) if len(vals) >= 4 and np.std(vals) > 1e-12 else 0.0
-                    report.distribution_profiles.append(
-                        {
-                            "Column": col,
-                            "N": len(vals),
-                            "Mean": round(float(np.mean(vals)), 4) if len(vals) else 0.0,
-                            "Median": round(float(np.median(vals)), 4) if len(vals) else 0.0,
-                            "Std": round(float(np.std(vals, ddof=1)), 4) if len(vals) > 1 else 0.0,
-                            "Skewness": round(skew_v, 3),
-                            "Excess Kurtosis": round(kurt_v, 3),
-                            f"CI Low ({int(cfg.confidence_level * 100)}%)": round(ci_l, 4),
-                            f"CI High ({int(cfg.confidence_level * 100)}%)": round(ci_h, 4),
-                            "Normality Test": n_res.test_name,
-                            "Normality p-value": n_res.p_value,
-                            "Normal?": "Yes" if not n_res.reject_null else "No",
-                        }
-                    )
+                _append_test("Normality", col, n_res)
+                ci_l, ci_h = self._bootstrap_mean_ci(vals, cfg.confidence_level, cfg.bootstrap_samples)
+                skew_v = float(stats.skew(vals)) if len(vals) >= 3 and np.std(vals) > 1e-12 else 0.0
+                kurt_v = float(stats.kurtosis(vals)) if len(vals) >= 4 and np.std(vals) > 1e-12 else 0.0
+                report.distribution_profiles.append(
+                    {
+                        "Column": col,
+                        "N": len(vals),
+                        "Mean": round(float(np.mean(vals)), 4) if len(vals) else 0.0,
+                        "Median": round(float(np.median(vals)), 4) if len(vals) else 0.0,
+                        "Std": round(float(np.std(vals, ddof=1)), 4) if len(vals) > 1 else 0.0,
+                        "Skewness": round(skew_v, 3),
+                        "Excess Kurtosis": round(kurt_v, 3),
+                        f"CI Low ({int(cfg.confidence_level * 100)}%)": round(ci_l, 4),
+                        f"CI High ({int(cfg.confidence_level * 100)}%)": round(ci_h, 4),
+                        "Normality Test": n_res.test_name,
+                        "Normality p-value": n_res.p_value,
+                        "Normality evidence": (
+                            "Not evaluable" if not np.isfinite(n_res.p_value)
+                            else "Departure detected" if n_res.reject_null else "No departure detected"
+                        ),
+                    }
+                )
 
         # 3. Outlier & Extreme Value Scan
         if "outlier_anomaly_scan" in modules:
@@ -376,16 +384,7 @@ class UniversalDiagnosticsSuite:
                 "all_possible_pairs": len(num_cols) * (len(num_cols) - 1) // 2,
             }
             for c1, c2 in selected_num_pairs:
-                if cfg.correlation_method == "auto":
-                    both_normal = normality_flags.get(c1, False) and normality_flags.get(c2, False)
-                    corr_m: Literal["pearson", "spearman", "kendall"] = (
-                        "pearson"
-                        if (cfg.parametric_mode == "parametric" or (cfg.parametric_mode == "auto" and both_normal))
-                        else "spearman"
-                    )
-                else:
-                    corr_m = cfg.correlation_method
-                c_res = StatisticalAnalyzer.correlation_test(df[c1], df[c2], method=corr_m, alpha=cfg.alpha)
+                c_res = StatisticalAnalyzer.correlation_test(df[c1], df[c2], method=correlation_method, alpha=cfg.alpha)
                 _append_test("Correlation", f"{c1} vs {c2}", c_res)
 
             # Categorical independence tests (Chi-Square / Fisher Exact + Cramér's V)
@@ -419,12 +418,6 @@ class UniversalDiagnosticsSuite:
                     lev = StatisticalAnalyzer.levene_variance_test(df, v_col, g_col, alpha=cfg.alpha)
                     _append_test("Variance Homogeneity", f"{v_col} by {g_col}", lev)
 
-                    is_normal = normality_flags.get(v_col, False)
-                    use_parametric = (
-                        True
-                        if cfg.parametric_mode == "parametric"
-                        else (False if cfg.parametric_mode == "non_parametric" else is_normal)
-                    )
                     if n_grps == 2:
                         uniq = [u for u in df[g_col].dropna().unique()]
                         g_a = df.loc[df[g_col] == uniq[0], v_col]
@@ -432,8 +425,8 @@ class UniversalDiagnosticsSuite:
                         res = StatisticalAnalyzer.two_sample_test(
                             g_a,
                             g_b,
-                            parametric=use_parametric,
-                            equal_var=not lev.reject_null,
+                            parametric=group_parametric,
+                            equal_var=False,
                             alternative=cfg.alternative,
                             alpha=cfg.alpha,
                         )
@@ -442,16 +435,22 @@ class UniversalDiagnosticsSuite:
                             df,
                             v_col,
                             g_col,
-                            parametric=use_parametric,
+                            parametric=group_parametric,
+                            equal_var=False,
                             alpha=cfg.alpha,
                         )
                     _append_test("Group Comparison", f"{v_col} by {g_col}", res)
 
         # 6. Multicollinearity (VIF)
-        if "multicollinearity_vif" in modules and len(num_cols) >= 2:
-            pred_num_df = df[[c for c in num_cols if c not in targets]] if len([c for c in num_cols if c not in targets]) >= 2 else df[num_cols]
-            report.vif_scores = StatisticalAnalyzer.compute_vif(pred_num_df)
-            high_vif = [k for k, v in report.vif_scores.items() if v >= cfg.vif_threshold]
+        if "multicollinearity_vif" in modules:
+            vif_columns = [c for c in num_cols if c not in targets and c not in set(ignored_columns or ())]
+            report.vif_diagnostics = StatisticalAnalyzer.compute_vif_diagnostics(df[vif_columns])
+            report.vif_scores = {
+                name: float("inf") if row["status"] == "perfect_collinearity"
+                else float("nan") if row["value"] is None else float(row["value"])
+                for name, row in report.vif_diagnostics.items()
+            }
+            high_vif = [name for name, score in report.vif_scores.items() if score >= cfg.vif_threshold]
             if high_vif:
                 report.recommendations.append(
                     f"Multicollinearity alert (VIF >= {cfg.vif_threshold:.1f}) in {', '.join(high_vif[:5])}; consider regularized models or feature pruning."
@@ -459,18 +458,62 @@ class UniversalDiagnosticsSuite:
 
         # 7. Sequential Stationarity (ADF) & Autocorrelation (Ljung-Box)
         if "stationarity_autocorrelation" in modules and num_cols:
-            seq_cols = [t for t in targets if t in num_cols] + [c for c in num_cols if c not in targets]
+            clock = sequential_clock
+            if clock is None:
+                candidates = [c for c in full_df if pd.api.types.is_datetime64_any_dtype(full_df[c])
+                              or str(c).lower() in {"date", "datetime", "timestamp", "time", "ds", "period", "step", "event_time"}]
+                if len(candidates) == 1:
+                    clock = full_df[candidates[0]]
+            reason: str | None = None
+            order = np.array([], dtype=int)
+            cadence = None
+            if clock is None or not clock.index.equals(full_df.index):
+                reason = "Select an unambiguous time column aligned with the study records."
+            else:
+                try:
+                    axis = resolve_temporal_axis(clock.to_frame("clock"), "clock")
+                except DataValidationError as exc:
+                    reason = str(exc)
+                else:
+                    order = axis.order[:25_000]
+                    cadence = axis.cadence
+                    if not axis.regular_edges[:max(0, len(order) - 1)].all():
+                        reason = "The selected chronological window has irregular or missing time steps."
+            clock_name = str(clock.name) if clock is not None else None
+            seq_cols = [t for t in targets if t in num_cols and t != clock_name] + [
+                c for c in num_cols if c not in targets and c != clock_name
+            ]
             for col in bounded_columns("stationarity_autocorrelation", seq_cols, 8):
-                adf_res = StatisticalAnalyzer.stationarity_test(df[col], alpha=cfg.alpha)
-                lb_res = StatisticalAnalyzer.ljung_box_autocorrelation_test(df[col], alpha=cfg.alpha)
-                _append_test("Stationarity", col, adf_res)
-                _append_test("Autocorrelation", col, lb_res)
+                series = full_df[col].iloc[order]
+                for sequence_family, method, label in (
+                    ("Stationarity", StatisticalAnalyzer.stationarity_test, "adf_stationarity"),
+                    ("Autocorrelation", StatisticalAnalyzer.ljung_box_autocorrelation_test, "ljung_box_autocorrelation"),
+                ):
+                    result = method(series, alpha=cfg.alpha) if reason is None else HypothesisTestResult(
+                        test_name=label, statistic=float("nan"), p_value=float("nan"), alpha=cfg.alpha,
+                        reject_null=False, interpretation=reason,
+                    )
+                    _append_test(sequence_family, col, result)
+            report.scan_limits["stationarity_autocorrelation"].update(
+                time_column=clock_name, cadence=cadence, source_rows=len(full_df), window_rows=len(order),
+                cap=25_000, selection="first_contiguous_chronological_window", clock_issue=reason,
+            )
 
         # Apply user-selected multiple-testing correction across the complete hypothesis ledger
         if raw_ledger:
             raw_ps = [float(r["p_value"]) for r in raw_ledger]
             adj_ps = StatisticalAnalyzer.adjust_p_values(raw_ps, method=cfg.multiple_testing_correction)
             family = "studio03_global_evaluable_ledger" if cfg.multiple_testing_correction != "none" else None
+            report.inference_scope = {
+                "purpose": "exploratory_screening",
+                "population": "active_study",
+                "group_comparison_policy": "welch_t_or_welch_anova" if group_parametric else "mann_whitney_or_kruskal_wallis",
+                "correlation_method": correlation_method,
+                "description": (
+                    "The ledger is an exploratory screen across the active study. Group tests assume independent observations. "
+                    "Use a prespecified cohort, method and test family for confirmatory conclusions."
+                ),
+            }
             report.correction_family = {
                 "id": family, "method": cfg.multiple_testing_correction,
                 "n_evaluable": int(np.isfinite(adj_ps).sum()),
@@ -484,6 +527,7 @@ class UniversalDiagnosticsSuite:
                     row["decision"] = "Not evaluable"
                 else:
                     row["decision"] = "Reject H0" if adj_p < cfg.alpha else "Fail to Reject H0"
+                    row["interpretation"] = f"Unadjusted test: {row['interpretation']}"
             report.hypothesis_ledger = raw_ledger
 
         # 8. Quantitative Baseline Benchmarks + Explicit Mathematical Baseline Equations (per selected target)
@@ -578,7 +622,7 @@ class UniversalDiagnosticsSuite:
                     primary_metric = "f1_weighted" if is_clf else "r2"
                     higher_is_better = True
                     criterion_label = (
-                        "Holdout F1-Weighted (Higher is Better · Tie-Break: Accuracy & Log-Loss)"
+                        "Holdout weighted F1 (tie-break by accuracy)"
                         if is_clf
                         else "Holdout R² & RMSE (Higher R² / Lower RMSE is Better)"
                     )
@@ -776,11 +820,11 @@ class UniversalDiagnosticsSuite:
         tested_families = {row["family"] for row in raw_ledger if row["decision"] != "Not evaluable"}
         evidence = {
             "data_quality_integrity": bool(report.quality_report),
-            "normality_distribution": bool(report.distribution_profiles),
+            "normality_distribution": "Normality" in tested_families,
             "outlier_anomaly_scan": bool(report.outlier_profiles),
             "correlation_association": bool({"Correlation", "Categorical Association"} & tested_families),
             "group_difference_tests": "Group Comparison" in tested_families,
-            "multicollinearity_vif": bool(report.vif_scores),
+            "multicollinearity_vif": any(row["status"] != "unavailable" for row in report.vif_diagnostics.values()),
             "stationarity_autocorrelation": bool({"Stationarity", "Autocorrelation"} & tested_families),
             "baseline_benchmark": any(report.baseline_benchmarks.values()),
             "risk_uncertainty_audit": report.risk_assessment is not None,
@@ -844,7 +888,7 @@ class UniversalDiagnosticsSuite:
             )
         )
         vif_map = report.vif_scores or (StatisticalAnalyzer.compute_vif(df[num_cols]) if len(num_cols) >= 2 else {})
-        max_vif = float(max(vif_map.values())) if vif_map else 1.0
+        max_vif = max((float(value) for value in vif_map.values() if not np.isnan(value)), default=1.0)
         sample_to_feat = float(len(df) / max(df.shape[1], 1))
 
         risk_components = {

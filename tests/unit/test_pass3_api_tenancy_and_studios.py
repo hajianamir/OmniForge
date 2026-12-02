@@ -293,7 +293,7 @@ def test_studios_s04_s08_s12_s14_regressions(monkeypatch: pytest.MonkeyPatch, tm
     # Studio 08 forecast populates uap_forecast_report and Studio 12 catalog/compile picks it up
     r_fc = client.post(
         "/api/workbench/s08/forecast",
-        json={"target_col": "target", "horizon": 5, "deep_arch": "mlp_lag" if False else "nbeats", "epochs": 5},
+        json={"target_col": "target", "order": "row_order", "horizon": 5, "deep_arch": "nbeats", "epochs": 5},
         headers=hdrs,
     )
     assert r_fc.status_code == 200

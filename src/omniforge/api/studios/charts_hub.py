@@ -90,6 +90,7 @@ def charts_export_single(
             feature_x=req.feature_x or None,
             feature_y=req.feature_y or None,
             group_col=req.group_col or None,
+            full_table=req.format == "xlsx" and req.chart_id == "cusum_sequential_control",
         )
         file_bytes, media_type, filename = export_live_chart_artifact(
             payload,

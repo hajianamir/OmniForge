@@ -97,6 +97,7 @@ export interface NumberParsePreview {
 }
 
 export interface CleaningReport {
+  outlier_policy?: { method: string; action: string; parameters: Record<string, number> };
   rows_before?: number;
   rows_after?: number;
   cols_before?: number;
@@ -171,6 +172,23 @@ export interface ClusteringResponse extends StateEnvelope {
   scored_test_rows?: number;
   unscored_rows?: number;
   metrics?: Record<string, number | null>;
+  validation_evidence?: {
+    fit_rows: number;
+    assigned_rows: number;
+    assigned_coverage: number;
+    silhouette_rows: number;
+    rank_eligible: boolean;
+    unavailable_reason?: string | null;
+  };
+  geometry?: {
+    numeric_scaler: string;
+    categorical_features: string[];
+    feature_weights: Record<string, number>;
+  };
+  ranking?: {
+    cohort: 'locked_training_rows' | 'full_fit_rows';
+    status: 'ranked_preview' | 'unranked_preview';
+  };
   cluster_choices?: ClusterChoice[];
   cluster_profiles?: JsonRow[];
   algorithm_benchmark?: ClusterAlgorithmScore[];
@@ -240,8 +258,16 @@ export interface MiningResponse extends StateEnvelope {
   target?: string | null;
   tasks_executed?: string[];
   association_rules?: { rules?: JsonRow[] } | null;
-  subgroups?: { subgroups?: JsonRow[] } | null;
+  subgroups?: SubgroupEvidence & { subgroups?: JsonRow[] } | null;
   manifold?: ManifoldPayload | null;
+}
+
+interface SubgroupEvidence {
+  status?: 'available' | 'unavailable';
+  reason?: string | null;
+  metric_label?: string | null;
+  eligible_target_rows?: number;
+  source_rows?: number;
 }
 
 export interface AdvancedMiningResult {
@@ -250,6 +276,7 @@ export interface AdvancedMiningResult {
   cluster_stability_ari?: unknown;
   hopkins_clustering_tendency?: unknown;
   distance_correlation?: unknown;
+  analysis_scope?: { beam_search?: SubgroupEvidence };
 }
 
 export interface AdvancedMiningResponse extends AdvancedMiningResult, StateEnvelope {}
@@ -277,6 +304,8 @@ export interface MarginalFeatureScreen {
 export interface DiagnosticsReport {
   criteria?: { vif_threshold?: number };
   vif_scores?: Record<string, number | null>;
+  vif_diagnostics?: Record<string, { status: string; value: number | null; reason: string | null; n_complete: number }>;
+  inference_scope?: { purpose: string; description: string } | null;
   n_scanned?: number;
   sampled_from?: number;
   columns_skipped?: Record<string, string[]>;
@@ -351,7 +380,9 @@ export interface EngineerResponse extends StateEnvelope {
 
 export interface FeatureRanking extends JsonRow {
   feature: string;
-  score: number;
+  score: number | null;
+  normalized_score?: number;
+  score_status?: 'perfect_separation' | 'finite';
   selected?: boolean;
 }
 
@@ -439,6 +470,19 @@ export interface NonParametricResponse extends StateEnvelope {
 }
 
 export interface DeepLearningResponse extends StateEnvelope {
+  metric?: string;
+  evaluation?: { n_test?: number };
+  selection?: {
+    leaderboard_partition: string;
+    n_fit: number;
+    n_validation: number;
+    n_gap: number;
+    selected_model: string | null;
+    reference_model: string | null;
+    holdout_score: number | null;
+    reference_holdout_score: number | null;
+    holdout_lift: number | null;
+  };
   results?: JsonRow[];
   feature_importances?: Record<string, { feature: string; importance: number }[]>;
   [key: string]: unknown;
@@ -446,7 +490,10 @@ export interface DeepLearningResponse extends StateEnvelope {
 
 export interface SinglePredictionResponse {
   model?: string;
-  prediction?: number | string | null;
+  prediction?: number | string | boolean | null;
+  probabilities?: number[] | null;
+  probability_classes?: (number | string | boolean)[] | null;
+  probability_error?: string | null;
   [key: string]: unknown;
 }
 
@@ -461,14 +508,24 @@ export interface BatchPredictionResponse {
 // ---------------------------------------------------------------------------
 
 export interface ExplainResponse {
-  global_importance?: Record<string, number | { importance_mean?: number | null; importance_std?: number | null }>;
+  global_importance?: Record<string, number | { importance_mean?: number | null; importance_std?: number | null }> | null;
+  global_importance_metric?: 'accuracy' | 'r2';
+  global_importance_error?: string | null;
   local_explanation?: JsonRow | JsonRow[] | null;
   pdp?: { feature?: string; grid?: number[]; pdp_mean?: number[]; pdp_std?: number[]; [key: string]: unknown } | JsonRow[] | null;
   pdp_feature?: string | null;
+  explanation_error?: string | null;
+  explanation_response?: 'class_probability' | 'numeric_prediction';
+  explanation_class?: number | string | boolean | null;
+  row_index?: number;
+  heldout_rows?: number;
   [key: string]: unknown;
 }
 
 export interface FairnessReportPayload {
+  assessed_row_count?: number | null;
+  invalid_prediction_count?: number;
+  invalid_label_count?: number;
   sensitive_column?: string;
   protected_attribute?: string;
   demographic_parity_diff?: number;
@@ -510,10 +567,39 @@ export interface ForecastHistoryPoint {
   [key: string]: unknown;
 }
 
+interface ForecastSummaryMetrics {
+  mae: number | null;
+  coverage: number | null;
+  mean_width: number | null;
+}
+
+interface ForecastPairedMetrics {
+  paired_observed_outcomes: number;
+  paired_interval_outcomes: number;
+  classical: ForecastSummaryMetrics;
+  deep: ForecastSummaryMetrics;
+}
+
 export interface ForecastResponse extends StateEnvelope {
   history?: ForecastHistoryPoint[];
   deep_arch?: string;
   deep_forecast?: ForecastPoint[];
+  deep_execution?: { requested_architecture: string; executed_architecture: string; backend: string; fallback_reason: string | null };
+  deep_intervals?: {
+    nominal_level: number;
+    quantile_levels: number[] | null;
+    model_refit_after_calibration: boolean;
+    by_lead: Array<{ lead: number; method: string; calibration_outcomes: number; required_rank: number; calibration_status: string }>;
+  };
+  time_axis?: { kind: string; column: string | null; cadence: string | null; rows_available: number; rows_used: number };
+  comparison?: Partial<ForecastPairedMetrics> & {
+    status: string;
+    selection_end_position: number;
+    evaluation_start_position: number | null;
+    requested_origins: number;
+    scored_origins: number;
+    by_lead?: Array<ForecastPairedMetrics & { lead: number }>;
+  };
   classical_summary?: {
     champion_model?: string;
     forecast?: ForecastPoint[];
@@ -546,14 +632,64 @@ export interface ForecastResponse extends StateEnvelope {
 }
 
 export interface CausalPayload {
+  study_design?: {
+    scope: string;
+    method: string;
+    roles: Record<string, string>;
+    adjustment: 'explicit' | 'explicit_empty' | 'not_applicable';
+    adjustment_columns: string[];
+  };
+  sample_accounting?: {
+    n_input: number;
+    n_complete: number;
+    n_excluded_missing: number;
+  };
+  identification_assumptions?: string[];
+  details?: {
+    sample_accounting?: CausalPayload['sample_accounting'];
+    identification_assumptions?: string[];
+    nuisance_fit_scope?: 'cross_fitted_complete_cases' | 'in_sample_complete_cases';
+    treatment_contract?: {
+      estimated_propensity_overlap?: { status: string; n_outside_common_support?: number } | null;
+    };
+  };
   [key: string]: unknown;
 }
 
 export interface OptimizationPayload {
+  return_estimation?: {
+    asset_columns: string[];
+    input_mode: 'prices' | 'returns';
+    input_return_unit: 'fraction' | 'percent' | null;
+    n_intervals: number;
+    n_candidate_intervals: number;
+    n_invalid_intervals: number;
+    n_irregular_intervals: number;
+    time_column: string | null;
+    cadence: string | null;
+    used_time_start: string | number | null;
+    used_time_end: string | number | null;
+    covariance_method: string;
+  };
   [key: string]: unknown;
 }
 
 export interface SimulationPayload {
+  n_simulations?: number;
+  var_95?: number;
+  cvar_95?: number;
+  scenario?: {
+    target_column: string;
+    horizon_steps: number;
+    seed: number;
+    n_used_rows: number;
+    n_source_rows: number;
+    base_mean: number;
+    base_std: number;
+    drift_std: number;
+    sampling: string;
+    tail_interpretation: string;
+  };
   [key: string]: unknown;
 }
 
@@ -577,6 +713,8 @@ export interface SimulateResponse extends StateEnvelope {
 // ---------------------------------------------------------------------------
 
 export interface NLPResponse extends StateEnvelope {
+  input_scope?: { source: string; observed_documents: number; document_limit: number; excluded_by_limit: number };
+  task_evidence?: Record<string, { status: string; reason: string | null; executed_backends: string[]; pretrained_weights_loaded: boolean }>;
   [key: string]: unknown;
 }
 
@@ -609,6 +747,9 @@ export interface GraphStructure {
 }
 
 export interface LinkPredictionPayload {
+  reason?: string;
+  evaluation_scope?: { split: string; positive_holdout: number; negative_holdout: number; holdout_start?: string };
+  candidate_scope?: { candidates_scored: number; total_non_edges: number };
   metrics?: { roc_auc?: number; [key: string]: unknown };
   top_predictions?: JsonRow[];
   [key: string]: unknown;
@@ -621,6 +762,7 @@ export interface GraphVisualization {
 }
 
 export interface GraphResponse extends StateEnvelope {
+  topological_candidate_scope?: { candidates_scored: number; total_non_edges: number };
   structure?: GraphStructure | null;
   visualization?: GraphVisualization | null;
   topological_links?: JsonRow[];
@@ -632,6 +774,7 @@ export interface GraphResponse extends StateEnvelope {
 }
 
 export interface RecommendResponse extends StateEnvelope {
+  evidence?: { source: string; status: string; reason: string | null };
   recommendations?: JsonRow[];
   [key: string]: unknown;
 }
@@ -668,6 +811,8 @@ export interface RegisteredModel extends JsonRow {
 }
 
 export interface DriftReport {
+  cohorts?: { method: string; input_rows: number; excluded_nonfinite_rows: number;
+    reference_rows: number; current_rows: number; predictors: string[]; outcomes: string[] };
   [key: string]: unknown;
 }
 
@@ -772,7 +917,9 @@ export interface SupervisoryKPIs extends JsonRow {
   mae?: number;
   rmse?: number;
   baseline_mae?: number;
-  mape_pct?: number;
+  mape_pct?: number | null;
+  mape_eligible_rows?: number;
+  mape_omitted_rows?: number;
   breach_count?: number;
   warning_count?: number;
   unavailable_count?: number;
@@ -868,6 +1015,21 @@ export interface SupervisoryAlarm {
 }
 
 export interface SupervisoryEvaluation {
+  evaluation_id?: string;
+  input_scope?: {
+    required_columns: string[];
+    rows_without_observed_inputs: number;
+    observed_outcome_column?: string | null;
+    outcome_rows: number;
+  };
+  row_counts?: {
+    input_rows: number;
+    scored_rows: number;
+    metric_evaluable_rows: number;
+    compliance_evaluable_rows: number;
+    telemetry_preview_rows: number;
+    export_rows: number;
+  };
   timestamp_utc?: string;
   champion_equation?: EquationPayload | null;
   baseline_equation?: EquationPayload | null;
@@ -932,10 +1094,19 @@ export interface RootCauseReport {
   attribution_method?: string;
   attribution_scope?: string;
   summary_narrative?: string;
-  mean_actual_vs_baseline_delta?: number;
-  mean_actual_vs_baseline_pct?: number;
+  mean_actual_vs_baseline_delta?: number | null;
+  mean_actual_vs_baseline_pct?: number | null;
   mean_champion_vs_baseline_delta?: number;
-  mean_unexplained_residual?: number;
+  mean_unexplained_residual?: number | null;
+  attribution_bridge?: {
+    cohort_rows?: number;
+    features_available?: number;
+    features_attempted?: number;
+    unavailable_features?: string[];
+    operational_reference_columns?: string[];
+    unattributed_change?: number;
+    response_class?: string | number | boolean | null;
+  } | null;
   increase_drivers?: RootCauseDriver[];
   decrease_drivers?: RootCauseDriver[];
   all_factor_attributions?: RootCauseDriver[];

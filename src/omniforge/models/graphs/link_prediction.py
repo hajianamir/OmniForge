@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from itertools import accumulate
 from typing import Any
 
 import networkx as nx
@@ -13,6 +15,67 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from omniforge.core.exceptions import ModelError
 from omniforge.models.deep.gnn import GraphAutoencoderLinkModel
 from omniforge.models.graphs.analytics import GraphAnalyticsEngine
+
+
+class _NonEdgeSampler:
+    """Index the complement using adjacency lists and sample without constructing it."""
+
+    def __init__(self, graph: nx.Graph) -> None:
+        self.nodes = list(graph)
+        positions = {node: i for i, node in enumerate(self.nodes)}
+        self.blocked = [sorted(positions[v] for v in graph[u] if positions[v] > i) for i, u in enumerate(self.nodes)]
+        self.offsets = list(accumulate(
+            (len(self.nodes) - i - 1 - len(blocked) for i, blocked in enumerate(self.blocked)), initial=0
+        ))
+        self.size = self.offsets[-1]
+
+    def sample(self, limit: int, rng: np.random.Generator) -> list[tuple[Any, Any]]:
+        ranks = rng.choice(self.size, size=min(limit, self.size), replace=False, shuffle=False)
+        pairs = []
+        for rank in ranks:
+            i = bisect_right(self.offsets, int(rank)) - 1
+            ordinal = int(rank) - self.offsets[i]
+            lo, hi = i + 1, len(self.nodes) - 1
+            blocked = self.blocked[i]
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if mid - i - bisect_right(blocked, mid) <= ordinal:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            pairs.append((self.nodes[i], self.nodes[lo]))
+        return pairs
+
+    def scope(self, limit: int, seed: int) -> dict[str, Any]:
+        return {
+            "total_non_edges": self.size, "candidate_limit": limit, "candidates_scored": min(limit, self.size),
+            "sampling": "uniform_without_replacement" if self.size > limit else "exhaustive",
+            "random_seed": seed, "score_basis": "ranking_score",
+        }
+
+
+def _edge_holdout(
+    graph: nx.Graph, rng: np.random.Generator, size: int, *, chronological: bool,
+) -> tuple[list[tuple[Any, Any]], list[tuple[Any, Any]], dict[str, Any]]:
+    edges = list(graph.edges())
+    if chronological:
+        edge_times = {pair: graph.edges[pair].get("link_time") for pair in edges}
+        if any(value is None for value in edge_times.values()):
+            raise ModelError("Chronological link validation requires a timestamp on every edge.")
+        cutoff = sorted(edge_times.values())[-size]
+        train = [pair for pair in edges if edge_times[pair] < cutoff]
+        test = [pair for pair in edges if edge_times[pair] >= cutoff]
+        if len(train) < 2:
+            raise ModelError("Chronological link validation needs earlier training edges and a later timestamp block.")
+        return train, test, {"split": "chronological_first_observed_edge", "holdout_start": str(cutoff)}
+    forest = {frozenset(pair) for pair in nx.minimum_spanning_edges(graph, data=False)}
+    removable = [pair for pair in edges if frozenset(pair) not in forest]
+    preserves_forest = len(removable) >= size
+    pool = removable if preserves_forest else edges
+    test = [pool[int(i)] for i in rng.choice(len(pool), size=size, replace=False)]
+    test_keys = {frozenset(pair) for pair in test}
+    train = [pair for pair in edges if frozenset(pair) not in test_keys]
+    return train, test, {"split": "random_edge_holdout", "spanning_forest_preserved": preserves_forest}
 
 
 class GraphLinkPredictionSuite(GraphAnalyticsEngine):
@@ -59,11 +122,9 @@ class GraphLinkPredictionSuite(GraphAnalyticsEngine):
         n = len(nodes)
         if n < 2:
             return []
-        non_edges: list[tuple[Any, Any]] = []
-        for idx, pair in enumerate(nx.non_edges(undir)):
-            non_edges.append(pair)
-            if idx + 1 >= candidate_limit:
-                break
+        if method.lower() not in self.TOPOLOGICAL_METHODS or candidate_limit < 1 or top_k < 1:
+            raise ModelError("Choose a supported ranking method and positive limits.")
+        non_edges = _NonEdgeSampler(undir).sample(candidate_limit, np.random.default_rng(self.random_seed))
         if not non_edges:
             return []
 
@@ -128,6 +189,9 @@ class GraphLinkPredictionSuite(GraphAnalyticsEngine):
         ordered = sorted(smap.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
         return [{"source": u, "target": v, "score": round(float(sc), 6), "method": m} for (u, v), sc in ordered]
 
+    def topological_candidate_scope(self, graph: nx.Graph, limit: int = 5000) -> dict[str, Any]:
+        return _NonEdgeSampler(graph.to_undirected()).scope(limit, self.random_seed)
+
     @staticmethod
     def _edge_operator(emb_u: np.ndarray, emb_v: np.ndarray, op: str) -> np.ndarray:
         if op == "l1":
@@ -147,6 +211,7 @@ class GraphLinkPredictionSuite(GraphAnalyticsEngine):
         classifier: str = "rf",
         embedding_dim: int = 16,
         top_k: int = 15,
+        chronological: bool = False,
     ) -> dict[str, Any]:
         """Spanning-tree-safe Supervised Link Prediction with NetMF embeddings, topological pair features & ROC-AUC/AP evaluation."""
         undir = graph.to_undirected()
@@ -155,36 +220,24 @@ class GraphLinkPredictionSuite(GraphAnalyticsEngine):
             raise ModelError("Graph requires at least 6 edges for supervised train/test link prediction.")
         rng = np.random.default_rng(self.random_seed)
 
-        # Preserve a spanning forest in training edges so graph connectivity is maintained
-        mst_edges = set(tuple(sorted((u, v), key=str)) for u, v in nx.minimum_spanning_edges(undir, data=False))
-        removable = [e for e in edges if tuple(sorted((e[0], e[1]), key=str)) not in mst_edges]
-        n_test = max(2, min(len(removable), int(len(edges) * test_ratio)))
-        if len(removable) < 2:
-            # Fallback for tree-like graphs: hold out random subset of edges
-            perm_idx = rng.permutation(len(edges))
-            n_test = max(2, int(len(edges) * test_ratio))
-            pos_test = [edges[int(i)] for i in perm_idx[:n_test]]
-            pos_train = [edges[int(i)] for i in perm_idx[n_test:]]
-        else:
-            perm_idx = rng.permutation(len(removable))
-            pos_test = [removable[int(i)] for i in perm_idx[:n_test]]
-            test_set = {tuple(sorted((u, v), key=str)) for u, v in pos_test}
-            pos_train = [e for e in edges if tuple(sorted((e[0], e[1]), key=str)) not in test_set]
-
+        if not 0 < test_ratio < 1 or edge_operator not in {"hadamard", "average", "l1", "l2"}:
+            raise ModelError("Choose a supported edge operator and a test ratio between zero and one.")
+        if classifier.lower() not in {"rf", "hgb", "logistic"}:
+            raise ModelError("Choose a supported link classifier.")
+        size = min(len(edges) - 2, max(2, int(len(edges) * test_ratio)))
+        pos_train, pos_test, evaluation = _edge_holdout(undir, rng, size, chronological=chronological)
         train_g = nx.Graph()
         train_g.add_nodes_from(undir.nodes())
         train_g.add_edges_from(pos_train)
 
-        # Sample negative non-edges (balanced)
-        all_non_edges = list(nx.non_edges(undir))
-        if len(all_non_edges) < len(pos_train) + len(pos_test):
-            neg_pool = all_non_edges
-        else:
-            pick = rng.choice(len(all_non_edges), size=len(pos_train) + len(pos_test), replace=False)
-            neg_pool = [all_non_edges[int(i)] for i in pick]
-        split_neg = max(1, min(len(neg_pool) - 1, len(pos_train)))
+        sampler = _NonEdgeSampler(undir)
+        if sampler.size < 2:
+            raise ModelError("Supervised validation requires two distinct non-edges for training and holdout.")
+        neg_pool = sampler.sample(min(len(edges), 10000), rng)
+        rng.shuffle(neg_pool)
+        split_neg = min(len(pos_train), len(neg_pool) - 1)
         neg_train = neg_pool[:split_neg]
-        neg_test = neg_pool[split_neg : split_neg + len(pos_test)] or neg_pool[-max(1, len(pos_test)) :]
+        neg_test = neg_pool[split_neg : split_neg + len(pos_test)]
 
         # Compute NetMF spectral embeddings strictly on train_g (zero test-edge leakage!)
         emb_map = self.compute_node_embeddings(train_g, embedding_dim=embedding_dim)
@@ -217,8 +270,8 @@ class GraphLinkPredictionSuite(GraphAnalyticsEngine):
             clf = RandomForestClassifier(n_estimators=120, random_state=self.random_seed, n_jobs=-1)
         clf.fit(X_tr, y_tr)
         te_probs = clf.predict_proba(X_te)[:, 1]
-        roc_auc = float(roc_auc_score(y_te, te_probs)) if len(np.unique(y_te)) == 2 else 0.5
-        ap = float(average_precision_score(y_te, te_probs)) if len(np.unique(y_te)) == 2 else 0.5
+        roc_auc = float(roc_auc_score(y_te, te_probs))
+        ap = float(average_precision_score(y_te, te_probs))
 
         # Score candidate unseen non-edges on full graph by refitting classifier on full-graph embedding basis
         # (prevents SVD sign/rotation mismatch between train_g embeddings and undir embeddings)
@@ -238,17 +291,13 @@ class GraphLinkPredictionSuite(GraphAnalyticsEngine):
                 rows_f.append(np.concatenate([op_vec, [cn, du * dv, aa, jac]]))
             return np.vstack(rows_f) if rows_f else np.zeros((0, full_dim + 4))
 
-        if len(all_non_edges) <= 2500:
-            cand_edges = all_non_edges
-        else:
-            cand_pick = rng.choice(len(all_non_edges), size=2500, replace=False)
-            cand_edges = [all_non_edges[int(i)] for i in cand_pick]
-
+        candidate_limit = 2500
+        full_negative_count = min(len(edges), 10000, max(1, sampler.size - candidate_limit))
+        ranking_pool = sampler.sample(candidate_limit + full_negative_count, rng)
+        rng.shuffle(ranking_pool)
+        neg_full, cand_edges = ranking_pool[:full_negative_count], ranking_pool[full_negative_count:]
         top_preds: list[dict[str, Any]] = []
         if cand_edges:
-            neg_full_n = min(len(all_non_edges), len(edges))
-            neg_full_pick = rng.choice(len(all_non_edges), size=neg_full_n, replace=False)
-            neg_full = [all_non_edges[int(i)] for i in neg_full_pick]
             X_full_tr = _full_pair_features([*edges, *neg_full])
             y_full_tr = np.array([1] * len(edges) + [0] * len(neg_full), dtype=int)
             if clf_k == "hgb":
@@ -261,7 +310,7 @@ class GraphLinkPredictionSuite(GraphAnalyticsEngine):
             cand_probs = clf_full.predict_proba(_full_pair_features(cand_edges))[:, 1]
             order = np.argsort(cand_probs)[::-1][:top_k]
             top_preds = [
-                {"source": cand_edges[int(i)][0], "target": cand_edges[int(i)][1], "probability": round(float(cand_probs[int(i)]), 5), "method": f"supervised_{clf_k}_{edge_operator}"}
+                {"source": cand_edges[int(i)][0], "target": cand_edges[int(i)][1], "score": round(float(cand_probs[int(i)]), 5), "method": f"supervised_{clf_k}_{edge_operator}"}
                 for i in order
             ]
 
@@ -274,6 +323,17 @@ class GraphLinkPredictionSuite(GraphAnalyticsEngine):
                 "edge_operator": edge_operator,
                 "classifier": clf_k,
             },
+            "evaluation_scope": {
+                **evaluation, "positive_train": len(pos_train), "positive_holdout": len(pos_test),
+                "negative_train": len(neg_train), "negative_holdout": len(neg_test),
+                "negative_sampling": "disjoint_uniform_non_edges", "basis": "sampled_edge_classification",
+                "evaluation_node_scope": "all_observed_nodes",
+            },
+            "candidate_scope": {
+                **sampler.scope(candidate_limit, self.random_seed),
+                "candidates_scored": len(cand_edges), "sampling": "uniform_disjoint_from_refit_negatives",
+                "refit_negative_pairs": len(neg_full),
+            },
             "top_predictions": top_preds,
         }
 
@@ -285,6 +345,7 @@ class GraphLinkPredictionSuite(GraphAnalyticsEngine):
         embedding_dim: int = 16,
         epochs: int = 60,
         top_k: int = 15,
+        chronological: bool = False,
     ) -> dict[str, Any]:
         """Train Neural Graph Autoencoder (GAE/VGAE) for link prediction with held-out ROC-AUC & top predictions."""
         undir = graph.to_undirected()
@@ -295,19 +356,8 @@ class GraphLinkPredictionSuite(GraphAnalyticsEngine):
         node_to_idx = {nd: i for i, nd in enumerate(nodes)}
         raw_edges = list(undir.edges())
         rng = np.random.default_rng(self.random_seed)
-        # Preserve spanning forest connectivity during held-out edge split
-        mst_edges = {tuple(sorted((u, v), key=str)) for u, v in nx.minimum_spanning_edges(undir, data=False)}
-        removable = [e for e in raw_edges if tuple(sorted((e[0], e[1]), key=str)) not in mst_edges]
         n_test = max(1, int(len(raw_edges) * 0.2))
-        if len(removable) >= n_test:
-            perm = rng.permutation(len(removable))
-            pos_test_raw = [removable[int(i)] for i in perm[:n_test]]
-            test_key = {tuple(sorted((u, v), key=str)) for u, v in pos_test_raw}
-            pos_train_raw = [e for e in raw_edges if tuple(sorted((e[0], e[1]), key=str)) not in test_key]
-        else:
-            perm = rng.permutation(len(raw_edges))
-            pos_test_raw = [raw_edges[int(i)] for i in perm[:n_test]]
-            pos_train_raw = [raw_edges[int(i)] for i in perm[n_test:]]
+        pos_train_raw, pos_test_raw, evaluation = _edge_holdout(undir, rng, n_test, chronological=chronological)
 
         pos_test = [(node_to_idx[u], node_to_idx[v]) for u, v in pos_test_raw]
         pos_train = [(node_to_idx[u], node_to_idx[v]) for u, v in pos_train_raw]
@@ -317,29 +367,31 @@ class GraphLinkPredictionSuite(GraphAnalyticsEngine):
             train_adj[u, v] = 1.0
             train_adj[v, u] = 1.0
         full_adj = nx.to_numpy_array(undir, nodelist=nodes, dtype=float)
-        all_non_edges_idx = [(node_to_idx[u], node_to_idx[v]) for u, v in nx.non_edges(undir)]
-        # Sample held-out negatives UNIFORMLY at random across all non-edges (not lexicographical node-0 slice!)
-        if len(all_non_edges_idx) > len(pos_test):
-            neg_pick = rng.choice(len(all_non_edges_idx), size=len(pos_test), replace=False)
-            neg_test = [all_non_edges_idx[int(i)] for i in neg_pick]
-        else:
-            neg_test = list(all_non_edges_idx)
-        if len(all_non_edges_idx) > 2000:
-            cand_pick = rng.choice(len(all_non_edges_idx), size=2000, replace=False)
-            non_edges_idx = [all_non_edges_idx[int(i)] for i in cand_pick]
-        else:
-            non_edges_idx = all_non_edges_idx
+        sampler = _NonEdgeSampler(undir)
+        candidate_limit = 2000
+        neg_test = [(node_to_idx[u], node_to_idx[v]) for u, v in sampler.sample(min(len(pos_test), 10000), rng)]
+        non_edges_idx = [(node_to_idx[u], node_to_idx[v]) for u, v in sampler.sample(candidate_limit, rng)]
 
         gae = GraphAutoencoderLinkModel(embedding_dim=embedding_dim, variational=variational, epochs=epochs, random_seed=self.random_seed)
-        eval_metrics = gae.evaluate_link_split(train_adj, pos_test, neg_test) if neg_test else {"roc_auc": 0.5, "average_precision": 0.5}
+        eval_metrics = gae.evaluate_link_split(train_adj, pos_test, neg_test) if neg_test else {"roc_auc": None, "average_precision": None}
         gae.fit_embeddings(full_adj)
         probs = gae.score_pairs(non_edges_idx) if non_edges_idx else np.array([])
         order = np.argsort(probs)[::-1][:top_k]
         top_preds = [
-            {"source": nodes[non_edges_idx[int(i)][0]], "target": nodes[non_edges_idx[int(i)][1]], "probability": round(float(probs[int(i)]), 5), "method": "neural_vgae" if variational else "neural_gae"}
+            {"source": nodes[non_edges_idx[int(i)][0]], "target": nodes[non_edges_idx[int(i)][1]], "score": round(float(probs[int(i)]), 5), "method": "neural_vgae" if variational else "neural_gae"}
             for i in order
         ]
-        return {"metrics": eval_metrics, "top_predictions": top_preds}
+        return {
+            "metrics": eval_metrics, "top_predictions": top_preds,
+            "evaluation_scope": {
+                **evaluation, "positive_train": len(pos_train), "positive_holdout": len(pos_test),
+                "negative_holdout": len(neg_test), "negative_sampling": "uniform_non_edges",
+                "basis": "sampled_edge_classification", "evaluation_node_scope": "all_observed_nodes",
+                "status": "available" if neg_test else "unavailable",
+                "reason": None if neg_test else "The graph contains no non-edges.",
+            },
+            "candidate_scope": sampler.scope(candidate_limit, self.random_seed),
+        }
 
     @staticmethod
     def analyze_structure_and_influence(graph: nx.Graph, *, top_influencers: int = 5) -> dict[str, Any]:

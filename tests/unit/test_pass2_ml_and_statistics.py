@@ -71,13 +71,13 @@ def test_anderson_darling_test_interpolated_pvalue_and_zero_scipy_warnings() -> 
     assert res_extreme.reject_null is True
     assert res_extreme.p_value == 0.0
 
-    # Constant (zero-variance) arrays must reject normality cleanly without NaNs or RuntimeWarnings
+    # A constant sample cannot identify a normality statistic or its p-value.
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
         const_ad = StatisticalAnalyzer.anderson_darling_test(np.ones(25))
         const_jb = StatisticalAnalyzer.jarque_bera_test(np.ones(25))
-    assert const_ad.reject_null is True and const_ad.p_value == 0.0
-    assert const_jb.reject_null is True and const_jb.p_value == 0.0
+    assert const_ad.reject_null is False and np.isnan(const_ad.p_value)
+    assert const_jb.reject_null is False and np.isnan(const_jb.p_value)
 
 
 def test_mcnemar_test_edwards_continuity_correction_when_discordant_counts_equal() -> None:

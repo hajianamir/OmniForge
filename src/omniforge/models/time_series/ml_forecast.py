@@ -77,11 +77,15 @@ class MLForecaster:
 
     def fit(self, y: pd.Series | np.ndarray, exog: pd.DataFrame | None = None) -> MLForecaster:
         """Fit a recursive regressor and estimate the base width of its heuristic native band."""
-        s_y = pd.to_numeric(pd.Series(y), errors="coerce")
-        if not s_y.notna().any():
-            raise ForecastingError("MLForecaster target series contains no valid numeric values.")
-        arr = s_y.ffill().fillna(float(s_y.dropna().iloc[0])).to_numpy(dtype=float).ravel()
-        exog_arr = self._exog_values(exog, len(arr)) if exog is not None else None
+        s_y = pd.to_numeric(pd.Series(y), errors="coerce").replace([np.inf, -np.inf], np.nan)
+        observed = np.flatnonzero(s_y.notna().to_numpy())
+        if not len(observed):
+            raise ForecastingError("MLForecaster target series contains no finite numeric values.")
+        first = int(observed[0])
+        arr = s_y.iloc[first:].ffill().to_numpy(dtype=float)
+        if exog is not None and (not isinstance(exog, pd.DataFrame) or len(exog) != len(s_y)):
+            raise ForecastingError(f"Exogenous regressors must supply exactly {len(s_y)} rows.")
+        exog_arr = self._exog_values(exog.iloc[first:], len(arr)) if exog is not None else None
         self._max_lag = min(max(self.lags), max(1, len(arr) // 3))
         self.lags = [lag for lag in self.lags if lag <= self._max_lag] or [1]
         if len(arr) <= self._max_lag + 4:

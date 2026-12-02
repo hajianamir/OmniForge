@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal, get_args
 
 import numpy as np
 import pandas as pd
@@ -15,20 +15,24 @@ from omniforge.models._torch_state import TorchStateMixin
 from omniforge.models.deep.mlp import MLPModel
 from omniforge.models.deep.rnn_lstm import RecurrentSequenceModel
 
+type DeepForecastArchitecture = Literal["nbeats", "patchtst", "tft", "nbeats_mlp", "lstm", "gru", "rnn"]
+_DIRECT_ARCHITECTURES = ("nbeats", "patchtst", "tft")
 
-def _causal_series_to_array(y: pd.Series | np.ndarray) -> np.ndarray:
-    """Convert raw series to float array via strictly causal past-only forward-fill (never bfill)."""
-    s = pd.to_numeric(pd.Series(y), errors="coerce")
-    if not s.notna().any():
-        raise ForecastingError("Input time series contains no valid numeric observations.")
-    first_valid = float(s.dropna().iloc[0])
-    return np.asarray(s.ffill().fillna(first_valid).to_numpy(dtype=float).ravel(), dtype=float)
+
+def _causal_series(y: pd.Series | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Trim the unobserved prefix, retain raw outcomes, and fill from past observations."""
+    s = pd.to_numeric(pd.Series(y), errors="coerce").replace([np.inf, -np.inf], np.nan)
+    observed = np.flatnonzero(s.notna().to_numpy())
+    if not len(observed):
+        raise ForecastingError("Input time series contains no finite numeric observations.")
+    region = s.iloc[observed[0] :]
+    return region.ffill().to_numpy(dtype=float), region.to_numpy(dtype=float, na_value=np.nan)
 
 
 class DeepForecaster(TorchStateMixin):
     """Windowed deep sequence forecaster supporting N-BEATS, PatchTST, TFT, LSTM/GRU & Residual MLP with split conformal calibration."""
 
-    SUPPORTED_ARCHITECTURES: tuple[str, ...] = ("nbeats", "patchtst", "tft", "nbeats_mlp", "lstm", "gru")
+    SUPPORTED_ARCHITECTURES: tuple[str, ...] = get_args(DeepForecastArchitecture.__value__)
 
     def __init__(
         self,
@@ -40,7 +44,14 @@ class DeepForecaster(TorchStateMixin):
         confidence_level: float = 0.95,
         random_seed: int = 42,
     ) -> None:
-        self.architecture = architecture.lower()
+        self.architecture = architecture.strip().lower()
+        if self.architecture not in self.SUPPORTED_ARCHITECTURES:
+            raise ForecastingError(
+                "Unsupported deep forecast architecture.",
+                suggestions=["Choose one of " + ", ".join(self.SUPPORTED_ARCHITECTURES) + "."],
+            )
+        if not 0 < confidence_level < 1:
+            raise ForecastingError("The deep forecast interval level must lie strictly between zero and one.")
         self.context_length = max(6, int(context_length))
         self.horizon_train = max(1, int(horizon_train))
         self.epochs = int(epochs)
@@ -52,7 +63,11 @@ class DeepForecaster(TorchStateMixin):
         self._mean: float = 0.0
         self._std: float = 1.0
         self._residual_q: float = 1.0
-        self._tft_cqr_q: float = 0.0
+        self._lead_adjustments: list[float | None] = []
+        self._calibration_counts: list[int] = []
+        self.executed_architecture_: str | None = None
+        self.backend_: str | None = None
+        self.fallback_reason_: str | None = None
         self._eff_context: int = self.context_length
         self._eff_horizon: int = self.horizon_train
 
@@ -132,7 +147,7 @@ class DeepForecaster(TorchStateMixin):
                 return out_p
 
         class _TFTNet(nn.Module):
-            """Lim et al. (2021) Temporal Fusion Transformer: Gated Residual Network + Self-Attention + Quantile Head (P10/P50/P90)."""
+            """Lim et al. (2021) Temporal Fusion Transformer: Gated Residual Network + Self-Attention + Quantile head at the configured interval level."""
 
             def __init__(self) -> None:
                 super().__init__()
@@ -155,9 +170,21 @@ class DeepForecaster(TorchStateMixin):
                 return out_q
         return _NBEATSNet() if arch == "nbeats" else (_PatchTSTNet() if arch == "patchtst" else _TFTNet())
 
-    def _fit_paper_torch_forecaster(self, arr: np.ndarray) -> bool:
-        """Train genuine PyTorch N-BEATS / PatchTST / TFT multi-horizon forecaster."""
-        if not is_package_available("torch") or self.architecture not in ("nbeats", "patchtst", "tft"):
+    def _lead_calibration(self, scores: np.ndarray) -> None:
+        """Record only achievable order statistics for the genuinely observed leads."""
+        from omniforge.evaluation.robustness import split_conformal_quantile
+
+        for lead in scores.T:
+            finite = lead[np.isfinite(lead)]
+            self._calibration_counts.append(len(finite))
+            adjustment, attainable = split_conformal_quantile(finite, 1 - self.confidence_level) if len(finite) else (0.0, False)
+            self._lead_adjustments.append(adjustment if attainable else None)
+
+    def _fit_paper_torch_forecaster(self, arr: np.ndarray, observed: np.ndarray) -> bool:
+        if self.architecture not in _DIRECT_ARCHITECTURES:
+            return False
+        if not is_package_available("torch"):
+            self.fallback_reason_ = "torch_unavailable"
             return False
 
         import torch
@@ -166,187 +193,180 @@ class DeepForecaster(TorchStateMixin):
         L = self._eff_context
         H = min(self.horizon_train, max(1, (len(arr) - L) // 3))
         if len(arr) <= L + H + 4:
+            self.fallback_reason_ = "insufficient_direct_training_windows"
             return False
         self._eff_horizon = H
-        alpha = float(np.clip(1.0 - self.confidence_level, 1e-4, 0.5))
-
-        # Determine chronological train / calibration split BEFORE scaling to prevent calibration leakage
+        alpha = 1.0 - self.confidence_level
         n_windows = len(arr) - L - H + 1
         cal_n = max(2, int(n_windows * 0.2))
         has_holdout = n_windows > cal_n + H + 3
-        if has_holdout:
-            # Last training window starts at (n_windows - cal_n - H) so its H-step target never overlaps calibration targets
-            train_end_win = max(2, n_windows - cal_n - (H - 1))
-            scaler_end_idx = min(len(arr), L + train_end_win + H - 1)
-        else:
-            train_end_win = n_windows
-            scaler_end_idx = len(arr)
-
-        self._mean = float(np.mean(arr[:scaler_end_idx]))
-        self._std = max(float(np.std(arr[:scaler_end_idx])), 1e-6)
-        norm_arr = (arr - self._mean) / self._std
-
-        X_win = np.array([norm_arr[i - L : i] for i in range(L, len(norm_arr) - H + 1)], dtype=np.float32)
-        Y_win = np.array([norm_arr[i : i + H] for i in range(L, len(norm_arr) - H + 1)], dtype=np.float32)
+        train_end = n_windows - cal_n - H + 1 if has_holdout else n_windows
+        scaler_end = L + train_end + H - 1
+        self._mean = float(np.mean(arr[:scaler_end]))
+        self._std = float(np.std(arr[:scaler_end])) or 1.0
+        normalized = (arr - self._mean) / self._std
+        windows = np.lib.stride_tricks.sliding_window_view(normalized, L + H)
+        X = torch.tensor(windows[:, :L].copy(), dtype=torch.float32)
+        y = torch.tensor(windows[:, L:].copy(), dtype=torch.float32)
 
         arch = self.architecture
         self._torch_build_config = {"L": L, "H": H}
         net = self._build_torch_net(**self._torch_build_config)
         opt = torch.optim.AdamW(net.parameters(), lr=5e-3, weight_decay=1e-4)
-        Xt = torch.tensor(X_win)
-        Yt = torch.tensor(Y_win)
-
-        # Chronological split conformal / CQR calibration (non-overlapping targets when series is long enough)
-        X_tr, Y_tr = (Xt[:train_end_win], Yt[:train_end_win]) if has_holdout else (Xt, Yt)
-        X_ca, Y_ca = (Xt[-cal_n:], Yt[-cal_n:]) if has_holdout else (Xt, Yt)
-
-        # Match TFT quantile levels to requested confidence_level: [alpha/2, 0.5, 1 - alpha/2]
-        q_lo_level = float(np.clip(alpha / 2.0, 0.005, 0.45))
-        q_hi_level = float(np.clip(1.0 - alpha / 2.0, 0.55, 0.995))
-        quantiles = torch.tensor([q_lo_level, 0.5, q_hi_level], dtype=torch.float32)
+        quantiles = torch.tensor([alpha / 2.0, 0.5, 1.0 - alpha / 2.0], dtype=torch.float32)
         net.train()
         for _ in range(self.epochs):
             opt.zero_grad()
-            out = net(X_tr)
+            out = net(X[:train_end])
             if arch == "tft":
-                err = Y_tr.unsqueeze(-1) - out
-                loss = torch.mean(torch.maximum(quantiles * err, (quantiles - 1.0) * err))
+                error = y[:train_end].unsqueeze(-1) - out
+                loss = torch.mean(torch.maximum(quantiles * error, (quantiles - 1.0) * error))
             else:
-                loss = torch.nn.functional.mse_loss(out, Y_tr)
+                loss = torch.nn.functional.mse_loss(out, y[:train_end])
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
             opt.step()
-
         net.eval()
-        with torch.no_grad():
-            pred_ca = net(X_ca)
+        if has_holdout:
+            start = n_windows - cal_n
+            actual = np.lib.stride_tricks.sliding_window_view(observed, H)[L + start :: H]
+            with torch.no_grad():
+                predicted = net(X[start::H]).cpu().numpy() * self._std + self._mean
             if arch == "tft":
-                # Conformalized Quantile Regression (Romano, Patterson & Candès 2019):
-                # E_i = max(q_lo(X_i) - Y_i, Y_i - q_hi(X_i))
-                ca_raw = pred_ca[:, 0, :].cpu().numpy() * self._std + self._mean
-                y_true_ca = Y_ca[:, 0].cpu().numpy() * self._std + self._mean
-                lo_ca = np.minimum(ca_raw[:, 0], ca_raw[:, 2])
-                hi_ca = np.maximum(ca_raw[:, 0], ca_raw[:, 2])
-                cqr_scores = np.maximum(lo_ca - y_true_ca, y_true_ca - hi_ca)
-                n_ca = len(cqr_scores)
-                k_ca = min(max(int(np.ceil((n_ca + 1) * (1.0 - alpha))), 1), n_ca)
-                self._tft_cqr_q = float(np.partition(cqr_scores, k_ca - 1)[k_ca - 1])
-                res = np.abs(y_true_ca - ca_raw[:, 1])
-                self._residual_q = max(float(np.partition(res, k_ca - 1)[k_ca - 1]), 1e-6)
+                ordered = np.sort(predicted, axis=-1)
+                scores = np.maximum(ordered[..., 0] - actual, actual - ordered[..., 2])
             else:
-                res = torch.abs(Y_ca[:, 0] - pred_ca[:, 0]).cpu().numpy() * self._std
-                n_ca = len(res)
-                k_ca = min(max(int(np.ceil((n_ca + 1) * (1.0 - alpha))), 1), n_ca)
-                self._residual_q = max(float(np.partition(res, k_ca - 1)[k_ca - 1]), 1e-6)
+                scores = np.abs(predicted - actual)
+            self._lead_calibration(scores)
         self._torch_net = net
+        self.executed_architecture_ = arch
+        self.backend_ = "pytorch"
         return True
 
+    @staticmethod
+    def _recursive_points(model: Any, history: np.ndarray, context: int, horizon: int) -> np.ndarray:
+        buffer = list(history[-context:])
+        result = np.empty(horizon, dtype=float)
+        for lead in range(horizon):
+            window = np.asarray(buffer[-context:], dtype=float).reshape(1, -1)
+            result[lead] = float(window[0, -1]) + float(model.predict(window)[0])
+            buffer.append(result[lead])
+        return result
+
     def fit(self, y: pd.Series | np.ndarray) -> DeepForecaster:
-        """Train windowed deep sequence forecaster with chronological split conformal residual calibration."""
-        arr = _causal_series_to_array(y)
+        """Fit a deep point forecaster and optionally estimate held-out lead adjustments."""
+        arr, observed = _causal_series(y)
         self._eff_context = min(self.context_length, max(6, len(arr) // 3))
         if len(arr) <= self._eff_context + 4:
             raise ForecastingError("Series too short for DeepForecaster context window.")
         self._history = arr.copy()
-
-        if self._fit_paper_torch_forecaster(arr):
+        self._model = self._torch_net = None
+        self._lead_adjustments = []
+        self._calibration_counts = []
+        self.fallback_reason_ = None
+        self.executed_architecture_ = self.backend_ = None
+        alpha = 1.0 - self.confidence_level
+        if self._fit_paper_torch_forecaster(arr, observed):
+            increments = np.diff(arr[:len(arr) - max(2, int((len(arr) - self._eff_context - self._eff_horizon + 1) * 0.2))])
+            self._residual_q = float(np.std(increments, ddof=1) * stats.norm.isf(alpha / 2.0))
             return self
 
-        X_win = np.array(
-            [arr[i - self._eff_context : i] for i in range(self._eff_context, len(arr))],
-            dtype=float,
-        )
-        last_level = X_win[:, -1]
-        y_delta = arr[self._eff_context :] - last_level
-
-        alpha = float(np.clip(1.0 - self.confidence_level, 1e-4, 0.5))
-        cal_n = max(4, int(len(X_win) * 0.2))
-        if len(X_win) > cal_n + 8:
+        context = self._eff_context
+        windows = np.lib.stride_tricks.sliding_window_view(arr, context + 1)
+        X, y_delta = windows[:, :-1], windows[:, -1] - windows[:, -2]
+        self._eff_horizon = min(self.horizon_train, max(1, len(X) // 5))
+        cal_size = max(4, int(len(X) * 0.2))
+        train_end = len(X) - cal_size
+        increments = y_delta[:train_end] if train_end > 8 else y_delta
+        self._residual_q = float(np.std(increments, ddof=1) * stats.norm.isf(alpha / 2.0))
+        if train_end > 8:
             cal_model = self._build_backbone()
-            cal_model.fit(X_win[:-cal_n], y_delta[:-cal_n])
-            cal_pred = last_level[-cal_n:] + cal_model.predict(X_win[-cal_n:])
-            residuals = np.abs(arr[self._eff_context :][-cal_n:] - cal_pred)
-            n_ca = len(residuals)
-            k_ca = min(max(int(np.ceil((n_ca + 1) * (1.0 - alpha))), 1), n_ca)
-            self._residual_q = float(np.partition(residuals, k_ca - 1)[k_ca - 1])
-        else:
-            z_crit = float(stats.norm.ppf(1.0 - alpha / 2.0))
-            self._residual_q = float(np.std(y_delta, ddof=1)) * z_crit if len(y_delta) > 1 else 1.0
-
+            cal_model.fit(X[:train_end], y_delta[:train_end])
+            expected = self._eff_horizon
+            positions = range(context + train_end, len(arr) - expected + 1, expected)
+            scores = [
+                np.abs(observed[pos : pos + expected] - self._recursive_points(cal_model, arr[:pos], context, expected))
+                for pos in positions
+            ]
+            if scores:
+                self._lead_calibration(np.stack(scores))
         self._model = self._build_backbone()
-        self._model.fit(X_win, y_delta)
+        self._model.fit(X, y_delta)
+        self.executed_architecture_ = self.architecture if self.architecture in ("lstm", "gru", "rnn") else "nbeats_mlp"
+        self.backend_ = self._model.framework
         return self
 
+    def _torch_predictions(self, horizon: int) -> tuple[np.ndarray, np.ndarray | None]:
+        import torch
+
+        buffer = list((self._history - self._mean) / self._std)
+        predictions: list[float] = []
+        bands: list[np.ndarray] = []
+        self._torch_net.eval()
+        with torch.no_grad():
+            while len(predictions) < horizon:
+                window = torch.tensor(np.asarray(buffer[-self._eff_context :], dtype=np.float32).reshape(1, -1))
+                direct = np.asarray(self._torch_net(window).cpu().numpy()[0], dtype=float)[:horizon - len(predictions)]
+                if self.architecture == "tft":
+                    ordered = np.sort(direct, axis=-1)
+                    bands.extend(ordered * self._std + self._mean)
+                    direct = ordered[:, 1]
+                predictions.extend(direct * self._std + self._mean)
+                buffer.extend(direct)
+        return np.asarray(predictions), np.asarray(bands) if bands else None
+
     def predict(self, horizon: int) -> pd.DataFrame:
-        """Roll out deep neural multi-step probabilistic forecasts (including P10/P50/P90 quantiles for TFT)."""
+        """Return future points, intervals, and executable backend and interval provenance."""
         h = max(1, int(horizon))
         if self._torch_net is not None:
-            import torch
-
-            buf = list((self._history - self._mean) / self._std)
-            preds: list[float] = []
-            q10_list: list[float] = []
-            q90_list: list[float] = []
-            self._torch_net.eval()
-            with torch.no_grad():
-                while len(preds) < h:
-                    win = torch.tensor(np.asarray(buf[-self._eff_context :], dtype=np.float32).reshape(1, -1))
-                    out = self._torch_net(win).cpu().numpy()[0]
-                    if self.architecture == "tft":
-                        p_lo = out[:, 0] * self._std + self._mean
-                        p50 = out[:, 1] * self._std + self._mean
-                        p_hi = out[:, 2] * self._std + self._mean
-                        for a, m, b in zip(p_lo, p50, p_hi, strict=False):
-                            if len(preds) >= h:
-                                break
-                            lo_raw, mid_v, hi_raw = sorted([float(a), float(m), float(b)])
-                            # Apply CQR finite-sample conformal margin (scaled mildly with horizon)
-                            h_scale = float(np.sqrt(len(preds) + 1))
-                            cqr_adj = self._tft_cqr_q * h_scale if self._tft_cqr_q >= 0.0 else self._tft_cqr_q
-                            lo_v = min(mid_v, lo_raw - cqr_adj)
-                            hi_v = max(mid_v, hi_raw + cqr_adj)
-                            preds.append(mid_v)
-                            q10_list.append(lo_v)
-                            q90_list.append(hi_v)
-                            buf.append((mid_v - self._mean) / self._std)
-                    else:
-                        step_vals = out * self._std + self._mean
-                        for v in step_vals:
-                            if len(preds) >= h:
-                                break
-                            preds.append(float(v))
-                            buf.append((float(v) - self._mean) / self._std)
-            pred_arr = np.asarray(preds, dtype=float)
-            growth = np.sqrt(np.arange(1, h + 1, dtype=float))
-            half_w = self._residual_q * growth
-            out_df = pd.DataFrame(
-                {
-                    "step": np.arange(1, h + 1),
-                    "yhat": pred_arr,
-                    "yhat_lower": np.asarray(q10_list, dtype=float) if q10_list else (pred_arr - half_w),
-                    "yhat_upper": np.asarray(q90_list, dtype=float) if q90_list else (pred_arr + half_w),
-                }
-            )
-            return out_df
-
-        if self._model is None:
+            point, native = self._torch_predictions(h)
+        elif self._model is not None:
+            point, native = self._recursive_points(self._model, self._history, self._eff_context, h), None
+        else:
             raise ForecastingError("DeepForecaster must be fitted before predict().")
-        buf = list(self._history)
-        preds_arr = np.empty(h, dtype=float)
-        for step in range(h):
-            window = np.asarray(buf[-self._eff_context :], dtype=float).reshape(1, -1)
-            delta = float(self._model.predict(window)[0])
-            yhat = float(window[0, -1]) + delta
-            preds_arr[step] = yhat
-            buf.append(yhat)
 
-        growth = np.sqrt(np.arange(1, h + 1, dtype=float))
-        half_w = self._residual_q * growth
-        return pd.DataFrame(
-            {
-                "step": np.arange(1, h + 1),
-                "yhat": preds_arr,
-                "yhat_lower": preds_arr - half_w,
-                "yhat_upper": preds_arr + half_w,
-            }
-        )
+        widths = self._residual_q * np.sqrt(np.arange(1, h + 1, dtype=float))
+        low, high = (point - widths, point + widths) if native is None else (native[:, 0].copy(), native[:, 2].copy())
+        intervals = []
+        alpha = 1.0 - self.confidence_level
+        counts = getattr(self, "_calibration_counts", [])
+        adjustments = getattr(self, "_lead_adjustments", [])
+        for i in range(h):
+            n = counts[i] if i < len(counts) else 0
+            adjustment = adjustments[i] if i < len(adjustments) else None
+            if adjustment is not None:
+                if native is not None:
+                    low[i], high[i] = min(point[i], low[i] - adjustment), max(point[i], high[i] + adjustment)
+                    method = "heldout_leadwise_quantile_residual"
+                else:
+                    low[i], high[i] = point[i] - adjustment, point[i] + adjustment
+                    method = "heldout_leadwise_absolute_error"
+            elif native is not None:
+                method = "native_quantile_head" if i < self._eff_horizon else "recursive_native_quantile_head"
+            else:
+                method = "analytical_increment_scale_sqrt_lead"
+            intervals.append({
+                "lead": i + 1, "method": method, "calibration_outcomes": n,
+                "required_rank": int(np.ceil((n + 1) * self.confidence_level)),
+                "calibration_status": "applied" if adjustment is not None else "rank_unavailable" if n else "no_observed_calibration_outcomes",
+            })
+        output = pd.DataFrame({
+            "step": np.arange(1, h + 1), "yhat": point, "yhat_lower": low, "yhat_upper": high,
+        })
+        output.attrs["execution"] = {
+            "requested_architecture": self.architecture,
+            "executed_architecture": getattr(self, "executed_architecture_", self.architecture if self._torch_net is not None else "nbeats_mlp"),
+            "backend": getattr(self, "backend_", "pytorch" if self._torch_net is not None else self._model.framework),
+            "fallback_reason": getattr(self, "fallback_reason_", None),
+            "context_length": self._eff_context,
+            "direct_forecast_horizon": self._eff_horizon if self._torch_net is not None else 1,
+        }
+        output.attrs["native_interval"] = {
+            "method": "deep_leadwise_bands",
+            "nominal_level": self.confidence_level,
+            "coverage_guaranteed": False,
+            "quantile_levels": [alpha / 2.0, 0.5, 1.0 - alpha / 2.0] if native is not None else None,
+            "model_refit_after_calibration": self._torch_net is None and bool(counts),
+            "by_lead": intervals,
+        }
+        return output

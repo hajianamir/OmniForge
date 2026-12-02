@@ -14,6 +14,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 from omniforge.core.exceptions import ConfigurationError
+from omniforge.core.numeric_metrics import symmetric_mean_absolute_percentage_error
 from omniforge.core.types import TaskType
 from omniforge.models.base import BaseOmniForgeModel
 from omniforge.models.nonparametric import (
@@ -500,13 +501,12 @@ class BaselineBenchmarkSuite:
         for method in ("naive", "seasonal_naive", "drift", "moving_average"):
             bl = ForecastingBaseline(method=method, seasonal_period=seasonal_period).fit(y_train)
             preds = np.asarray(bl.predict(horizon + gap), dtype=float)[gap:][observed]
-            denom = (np.abs(y_observed) + np.abs(preds)) / 2.0 + 1e-9
-            smape = float(np.mean(np.abs(y_observed - preds) / denom) * 100.0)
+            smape = symmetric_mean_absolute_percentage_error(y_observed, preds)
             key = f"Baseline_{method}"
             results[key] = {
                 "rmse": round(float(root_mean_squared_error(y_observed, preds)), 6),
                 "mae": round(float(mean_absolute_error(y_observed, preds)), 6),
-                "smape": round(smape, 4),
+                "smape": smape,
             }
             fitted_models[key] = bl
         return results, fitted_models

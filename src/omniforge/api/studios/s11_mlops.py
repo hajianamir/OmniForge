@@ -144,12 +144,26 @@ def s11_rollback(req: RollbackModelReq, principal: Principal = Depends(require_p
 def s11_drift(req: DriftReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     state = _wb().get_session_state(_wb()._sid(x_session_id))
     df = _wb().get_analysis_dataframe(state, _wb()._require_df(state))
-    num_df = df.select_dtypes(include=[np.number]).dropna()
+    lock = state.get("uap_split_lock") or {}
+    controls = [lock.get(k) for k in ("group_col", "time_col", "row_id_col")]
+    numeric = df.drop(columns=[c for c in controls if c in df.columns]).select_dtypes(include=[np.number])
+    num_df = numeric.replace([np.inf, -np.inf], np.nan).dropna()
     if len(num_df) < 20 or num_df.shape[1] == 0:
         raise HTTPException(status_code=400, detail="Drift detection requires at least 20 numeric rows.")
     cut = max(5, min(len(num_df) - 5, int(len(num_df) * req.split_ratio)))
     report = DriftDetector().detect(num_df.iloc[:cut], num_df.iloc[cut:])
-    payload = to_json_object({"drift_report": report.model_dump()})
+    targets = set(_wb().get_selected_targets(state, df))
+    result = report.model_dump()
+    for feature in result["features"]:
+        feature["study_role"] = "outcome" if feature["column"] in targets else "predictor"
+    result["cohorts"] = {
+        "method": "retrospective_complete_rows_in_dataset_order",
+        "input_rows": len(df), "excluded_nonfinite_rows": len(df) - len(num_df),
+        "reference_rows": cut, "current_rows": len(num_df) - cut,
+        "predictors": [c for c in numeric.columns if c not in targets],
+        "outcomes": [c for c in numeric.columns if c in targets],
+    }
+    payload = to_json_object({"drift_report": result})
     _wb().save_studio_result(state, "s11_drift", payload)
     return payload
 

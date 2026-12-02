@@ -34,7 +34,8 @@ def s04_run_eda(x_session_id: str | None = Header(default="default")) -> dict[st
     sample_df, was_sampled = smart_sample_df(df, max_rows=25_000, stratify_col=target)
     eda = AutomatedEDA().run(sample_df, target_column=target, generate_figures=False)
 
-    work_num_df = sample_df.select_dtypes(include=[np.number]).iloc[:, :12]
+    numeric = sample_df.select_dtypes(include=[np.number])
+    work_num_df = numeric.iloc[:, :12]
     num_cols = list(work_num_df.columns)
     preserved = set(unresolved_number_columns(df))
     preserved.update(
@@ -70,8 +71,7 @@ def s04_run_eda(x_session_id: str | None = Header(default="default")) -> dict[st
             )
 
     categorical_distributions: list[dict[str, Any]] = []
-    num_set = set(num_cols)
-    cat_candidates = [c for c in sample_df.columns if c not in num_set][:6]
+    cat_candidates = sample_df.select_dtypes(exclude=[np.number]).columns[:6]
     for c in cat_candidates:
         ser = sample_df[c].dropna().astype(str).str.strip()
         ser = ser[ser != ""]
@@ -102,7 +102,7 @@ def s04_run_eda(x_session_id: str | None = Header(default="default")) -> dict[st
     ][:20]
     insights = [i.model_dump() if hasattr(i, "model_dump") else i for i in getattr(eda, "insights", [])]
     state["uap_eda_report"] = eda
-    _wb().record_lineage(state, "EDA", "Completed Automated EDA", f"Numeric={len(num_cols)} | Sampled={was_sampled}")
+    _wb().record_lineage(state, "EDA", "Completed Automated EDA", f"Numeric={numeric.shape[1]} | Sampled={was_sampled}")
     return wb_cache_and_respond(
         state,
         sid,
@@ -136,12 +136,9 @@ def _scope(available: int, used: int, cap: int, *, unit: str, selection: str) ->
 def _studio_shapiro_disclosure(
     series: pd.Series, details: dict[str, Any] | None = None, *, cap_applied: bool = False
 ) -> dict[str, Any]:
-    available = int(pd.to_numeric(series, errors="coerce").count())
-    # The existing route caps non-missing rows before the analyzer coerces numeric strings.
-    # Count cap omissions separately from invalid inputs and tests that could not run.
-    cap_omissions = (
-        int(pd.to_numeric(series.dropna().iloc[SHAPIRO_CAP:], errors="coerce").count()) if cap_applied else 0
-    )
+    numeric = pd.to_numeric(series, errors="coerce")
+    available = int(np.isfinite(numeric).sum())
+    cap_omissions = max(0, available - SHAPIRO_CAP) if cap_applied else 0
     tested = int((details or {}).get("n_scanned", 0))
     scope, note = shapiro_sample_disclosure(
         source_rows=len(series),
@@ -170,11 +167,12 @@ def _run_single_stat_test(
     t = test_type.lower()
     if t == "shapiro":
         series = df[col_a]
-        res = StatisticalAnalyzer.normality_test(series.dropna().iloc[:SHAPIRO_CAP], alpha=alpha, method="shapiro_wilk")
+        finite = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+        res = StatisticalAnalyzer.normality_test(finite.iloc[:SHAPIRO_CAP], alpha=alpha, method="shapiro_wilk")
         out = res.model_dump(exclude={"details"})
         return {**_studio_shapiro_disclosure(series, res.details, cap_applied=True), **out, "significant": bool(res.reject_null)}
     if t == "ks_normality":
-        series = df[col_a].dropna()
+        series = pd.to_numeric(df[col_a], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
         sample = series.iloc[:5000]
         res = StatisticalAnalyzer.normality_test(sample, alpha=alpha, method="kolmogorov_smirnov")
         return {
@@ -207,7 +205,8 @@ def _run_single_stat_test(
         vals = vals[np.isfinite(vals)]
         if len(vals) < 8:
             raise HTTPException(status_code=400, detail="D'Agostino-Pearson test requires at least 8 numeric observations.")
-        stat, pval = sp_stats.normaltest(vals[:5000])
+        normality = StatisticalAnalyzer.normality_test(pd.Series(vals[:5000]), alpha=alpha, method="dagostino_pearson")
+        stat, pval = normality.statistic, normality.p_value
         return {
             **_scope(len(vals), min(len(vals), 5000), 5000, unit="observations", selection="first finite numeric rows in study order"),
             "test_name": "D'Agostino-Pearson Omnibus K²",
@@ -392,10 +391,12 @@ def _evaluate_stat_test(
 ) -> dict[str, Any]:
     single_column = test.lower() in {"shapiro", "ks_normality", "anderson", "dagostino", "distribution_fit"}
     if single_column:
-        values = pd.to_numeric(df[col_a], errors="coerce").dropna()
+        values = pd.to_numeric(df[col_a], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+        cap_applied = values.nunique() > 1
+        values = values.iloc[:4000 if test.lower() == "distribution_fit" else SHAPIRO_CAP]
         if not values.empty and values.min() == values.max():
             return {
-                **(_studio_shapiro_disclosure(df[col_a]) if test.lower() == "shapiro" else {}),
+                **(_studio_shapiro_disclosure(df[col_a], cap_applied=cap_applied) if test.lower() == "shapiro" else {}),
                 "test_name": test,
                 "statistic": None,
                 "p_value": None,

@@ -65,7 +65,7 @@ def _state() -> dict[str, Any]:
                 "s07_explain": {"global_importance": {}},
                 "s08_forecast": {"history": []},
                 "s09_graph": {"visualization": {}},
-                "s09_nlp": {"text": "standalone"},
+                "s09_nlp": {"text_source": "provided_text", "text": "standalone"},
                 "s09_vision": {"label": "standalone"},
                 "s12_report": {"title": "old"},
                 "s14_supervisory": {"system_status": "NORMAL"},
@@ -105,7 +105,14 @@ def test_target_selection_including_an_excluded_column_invalidates_and_unlocks()
     assert state["uap_split_lock"] is None  # the old split was stratified for a different target
     assert state["uap_active_model"] is None
     assert "s04_eda" not in get_studio_results(state)
-    assert get_studio_results(state)["s09_nlp"] == {"text": "standalone"}
+    assert get_studio_results(state)["s09_nlp"] == {"text_source": "provided_text", "text": "standalone"}
+
+
+def test_legacy_text_result_without_source_requires_recalculation_after_exclusion() -> None:
+    state = _state()
+    state["uap_studio_results"]["s09_nlp"] = {"text": "unknown origin"}
+    set_excluded_columns(state, ["alpha"])
+    assert "s09_nlp" not in get_studio_results(state)
 
 
 def test_excluding_current_target_unlocks_old_split() -> None:

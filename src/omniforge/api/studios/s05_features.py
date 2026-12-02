@@ -183,11 +183,17 @@ def s05_select_features(
             )
             selector.fit(X_fit, y_fit)
             s_dict = dict(selector.scores_)
-            max_v = max((abs(float(v)) for v in s_dict.values()), default=1.0) or 1.0
-            for k, v in s_dict.items():
-                if k in consensus:
-                    consensus[k].append(abs(float(v)) / max_v)
-            method_breakdown.append({"method": selector.method, "top_5": list(selector.selected_features_)[:5]})
+            perfect = [key for key, value in s_dict.items() if np.isposinf(value)]
+            max_v = max((abs(value) for value in s_dict.values() if np.isfinite(value)), default=1.0) or 1.0
+            for key, value in s_dict.items():
+                if key in consensus:
+                    magnitude = abs(value)
+                    if perfect:
+                        normalized = 1.0 if key in perfect else magnitude / (1.0 + magnitude)
+                    else:
+                        normalized = magnitude / max_v
+                    consensus[key].append(normalized)
+            method_breakdown.append({"method": selector.method, "top_5": list(selector.selected_features_)[:5], "perfect_features": perfect})
             if not selected:
                 selected = list(selector.selected_features_)
                 scores = {k: float(v) for k, v in s_dict.items()}
@@ -207,11 +213,15 @@ def s05_select_features(
         scores = {k: round(float(np.mean(vs)), 6) if vs else 0.0 for k, vs in consensus.items()}
         selected = [k for k, _ in sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[: min(req.top_k, len(scores))]]
 
-    ranked = sorted(
-        [{"feature": k, "score": round(float(v), 6), "selected": k in selected} for k, v in scores.items()],
-        key=lambda r: float(str(r["score"])),
-        reverse=True,
-    )
+    ranked = [
+        {
+            "feature": key, "score": round(value, 6) if np.isfinite(value) else None,
+            "score_status": "perfect_separation" if np.isposinf(value) else "finite",
+            "normalized_score": float(np.mean(consensus[key])) if consensus[key] else 0.0,
+            "selected": key in selected,
+        }
+        for key, value in sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
+    ]
     selected_raw = list(dict.fromkeys(sources[feature] for feature in selected))
     if req.commit and selected_raw:
         keep_raw = protected | set(selected_raw) | set(_wb().get_audit_only_columns(state, full_df))

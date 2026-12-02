@@ -171,9 +171,21 @@ Risk uses `structural_risk_index`, `risk_band`, and `tail_risk_table`.
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/s08/forecast` | POST | Time-series forecasting tournament |
+| `/s08/forecast` | POST | Classical and deep forecasting with explicit `order: row_order` or a regular `time_col`; backend, interval method, and common later-window evidence |
 | `/s08/causal` | POST | Causal ATE (IPW/AIPW/PSM/DML/IV/DiD) |
-| `/s08/optimize` | POST | LP/MILP/Markowitz/CVRP optimization |
+| `/s08/optimize` | POST | Markowitz portfolio optimization from explicitly selected price or return series |
+
+**Portfolio inputs.** Supply at least two distinct `asset_cols` and choose `input_mode`
+as `prices` or `returns`. Set `order` to `time_column` with a valid `time_col`,
+or to `row_order` for a sequence whose positions already represent comparable periods.
+Supplied returns also require `input_return_unit` of `fraction` or `percent`.
+The price path uses adjacent, jointly observed positive prices and leaves missing
+rows in place so returns cannot bridge them. For an explicit clock it keeps
+transitions matching the inferred calendar frequency or modal observed spacing.
+Report estimates use fractions per observation period. The `return_estimation`
+object records selected assets, period policy, used range, interval counts and
+covariance method. `covariance_estimator` accepts `sample_covariance` (default)
+or `ledoit_wolf`. Use `optimize_portfolio_history` for the same SDK workflow.
 
 **Causal Methods:** `aipw` (default), `ipw`, `psm`, `t_learner`, `s_learner`, and `x_learner`
 require treatment coded 0 (control) and 1 (treated) and at least two complete observations per arm.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -86,6 +87,55 @@ class InterpretabilityEngine:
                 "importance_std": round(float(np.std(drops, ddof=1) if len(drops) > 1 else 0.0), 6),
             }
         return dict(sorted(results.items(), key=lambda kv: kv[1]["importance_mean"], reverse=True))
+
+    def local_feature_replacements(
+        self, model: Any, cohort: pd.DataFrame, *, row_index: int = 0, max_features: int = 16,
+    ) -> dict[str, Any]:
+        """Score observed and median/mode rows, then report unscaled single-feature changes."""
+        if not 0 <= row_index < len(cohort) or not cohort.columns.is_unique or cohort.shape[1] == 0 or max_features < 1:
+            raise EvaluationError("Select an observed row and uniquely named model features for attribution.")
+        observed = cohort.iloc[[row_index]].copy()
+        reference = observed.copy()
+        for name, column in cohort.items():
+            if pd.api.types.is_numeric_dtype(column) and not pd.api.types.is_bool_dtype(column):
+                values = column.replace([np.inf, -np.inf], np.nan).dropna()
+                if not values.empty:
+                    reference[name] = values.median()
+            else:
+                modes = column.mode()
+                if not modes.empty:
+                    reference[name] = modes.iloc[0]
+
+        prediction = float(self._predict_scalar(model, observed)[0])
+        anchor = float(self._predict_scalar(model, reference)[0])
+        deltas: dict[str, float] = {}
+        unavailable: list[str] = []
+        for name in cohort.columns[:max_features]:
+            perturbed = observed.copy()
+            perturbed[name] = reference[name]
+            try:
+                delta = prediction - float(self._predict_scalar(model, perturbed)[0])
+            except Exception:
+                unavailable.append(str(name))
+                continue
+            if math.isfinite(delta):
+                deltas[str(name)] = delta
+            else:
+                unavailable.append(str(name))
+
+        try:
+            remaining = math.fsum([prediction, -anchor, *(-delta for delta in deltas.values())])
+        except OverflowError as exc:
+            raise EvaluationError("The signed response change is too large to express numerically.") from exc
+        return {
+            "anchor": anchor,
+            "prediction": prediction,
+            "contributions": deltas,
+            "unattributed_change": remaining,
+            "features_available": cohort.shape[1],
+            "features_attempted": min(cohort.shape[1], max_features),
+            "unavailable_features": unavailable,
+        }
 
     def explain_shap_local(
         self,

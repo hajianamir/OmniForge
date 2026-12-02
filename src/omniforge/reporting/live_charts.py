@@ -31,6 +31,7 @@ from sklearn.metrics import (
 )
 
 from omniforge.core.exceptions import DataValidationError, EvaluationError, FeatureEngineeringError
+from omniforge.core.logging import get_logger
 from omniforge.core.task_inference import infer_supervised_task as _infer_task_type
 from omniforge.core.types import TaskType
 from omniforge.core.utils import model_supports_class_probabilities, to_json_object
@@ -38,7 +39,8 @@ from omniforge.data.number_parsing import unresolved_comma_numbers, unresolved_n
 from omniforge.data.quality import DataQualityProfiler
 from omniforge.eda.shapiro_scope import SHAPIRO_CAP, shapiro_sample_disclosure
 from omniforge.eda.statistics import CRAMERS_V_VARIANT, cramers_v_pearson
-from omniforge.evaluation.metrics import validate_class_probabilities
+from omniforge.evaluation.interpretability import InterpretabilityEngine
+from omniforge.evaluation.metrics import validate_class_probabilities, validate_predicted_labels
 from omniforge.mlops.supervisory_monitor import SupervisoryPredictionMonitor
 from omniforge.ui.state import (
     get_active_split_frames,
@@ -47,6 +49,8 @@ from omniforge.ui.state import (
     get_excluded_columns,
     get_selected_targets,
 )
+
+logger = get_logger(__name__)
 
 PALETTE: tuple[str, ...] = (
     "#38bdf8",
@@ -181,7 +185,7 @@ LIVE_CHART_SPECS: tuple[LiveChartSpec, ...] = (
         chart_type="waterfall",
         title="Prediction Driver Attribution Waterfall",
         category="Attribution, Effect Size & Pareto",
-        description="Signed additive feature attribution bridge from Baseline E[f(X)] to individual prediction f(x).",
+        description="Signed feature effects from a scored reference to the measured prediction, with unattributed change shown separately.",
         studios=("06", "07", "08", "12", "14"),
         requirement="model_any",
     ),
@@ -681,6 +685,10 @@ def _spec_readiness(
             return True, None
         return False, "Run a Supervisory Evaluation batch or simulation in Studio 14 first."
     if spec.requirement == "model_any":
+        if spec.id == "model_attribution_waterfall" and model_eval is None:
+            if _saved_local_attribution(state) is None and _supervisory_attribution(state) is None:
+                return False, model_error or "Run a model evaluation or an attribution analysis with a scored reference."
+            return True, None
         if model_eval is not None or (
             spec.id != "model_champion_gauge" and isinstance(state.get("uap_supervisory_result"), dict)
         ):
@@ -790,6 +798,7 @@ def generate_live_chart(
     feature_x: str | None = None,
     feature_y: str | None = None,
     group_col: str | None = None,
+    full_table: bool = False,
 ) -> dict[str, Any]:
     """Compute ONLY the single requested ``chart_id`` from live workspace data & model state."""
     spec = _SPEC_BY_ID.get(chart_id)
@@ -872,7 +881,7 @@ def generate_live_chart(
     elif chart_id == "pipeline_row_waterfall":
         payload = _build_pipeline_row_waterfall(state, raw_active, df)
     elif chart_id == "model_attribution_waterfall":
-        payload = _build_model_attribution_waterfall(state, model_eval)
+        payload = _build_model_attribution_waterfall(state, model_eval, studio_id=studio_id)
     elif chart_id == "feature_correlation_forest":
         ref_col = (
             feature_x
@@ -927,7 +936,7 @@ def generate_live_chart(
         payload = _build_bland_altman_agreement(state, model_eval)
     elif chart_id == "cusum_sequential_control":
         col_x = _pick_num_x(prefer_non_target=False) if studio_id != "14" else ""
-        payload = _build_cusum_sequential_control(state, num_df, col_x, _disp(col_x), studio_id)
+        payload = _build_cusum_sequential_control(state, num_df, col_x, _disp(col_x), studio_id, full_table=full_table)
     elif chart_id == "lorenz_gini_curve":
         col_x = _pick_num_x(prefer_non_target=False)
         payload = _build_lorenz_gini_curve(num_df[col_x], _disp(col_x))
@@ -1417,116 +1426,173 @@ def _build_pipeline_row_waterfall(state: dict[str, Any], raw_active: pd.DataFram
     }
 
 
-def _build_model_attribution_waterfall(state: dict[str, Any], model_eval: _ResolvedModelEval | None) -> dict[str, Any]:
-    # Prefer Studio 07 SHAP local explanation or Studio 14 root-cause drivers if available, else compute exact perturbation local attributions on model_eval[0]
-    shap_res = state.get("uap_shap_result")
-    sup_res = state.get("uap_supervisory_result")
+def _saved_local_attribution(state: dict[str, Any]) -> dict[str, Any] | None:
+    result = state.get("uap_shap_result")
+    if not isinstance(result, dict):
+        return None
+    fingerprint = result.get("holdout_fingerprint")
+    if fingerprint is not None and fingerprint != state.get("uap_active_holdout_fingerprint"):
+        return None
+    response_kind = result.get("explanation_response")
+    response_class = result.get("explanation_class")
+    if response_kind not in ("numeric_prediction", "class_probability"):
+        return None
+    local = result.get("local_explanation") or result.get("local")
+    if not isinstance(local, dict):
+        return None
+    attributions = local.get("attributions") or local.get("contributions") or local.get("shap_values")
+    anchor = _finite_float(local.get("expected_value", local.get("base_value")), math.nan)
+    prediction = _finite_float(local.get("prediction"), math.nan)
+    if not isinstance(attributions, dict) or not math.isfinite(anchor) or not math.isfinite(prediction):
+        return None
+    if response_kind == "class_probability" and (response_class is None or not 0.0 <= anchor <= 1.0 or not 0.0 <= prediction <= 1.0):
+        return None
+    contributions = {str(name): _finite_float(delta, math.nan) for name, delta in attributions.items()}
+    if not all(math.isfinite(value) for value in contributions.values()):
+        return None
+    row = result.get("row_index")
+    return {
+        "anchor": anchor,
+        "prediction": prediction,
+        "contributions": contributions,
+        "method": "Monte Carlo SHAP",
+        "source": "Studio 07",
+        "scope": f"Held-out row {row}" if row is not None else "Saved local observation",
+        "reference_label": "Mean background response",
+        "response_kind": response_kind,
+        "response_class": response_class,
+        "endpoint_label": "Predicted response",
+        "row_index": row,
+        "cohort_rows": result.get("heldout_rows"),
+        "features_available": len(contributions),
+        "features_attempted": len(contributions),
+        "unavailable_features": [],
+    }
 
-    contributions: list[tuple[str, float]] = []
-    base_val = 0.0
-    scope_desc = ""
 
-    local_shap = (shap_res.get("local_explanation") or shap_res.get("local")) if isinstance(shap_res, dict) else None
-    if local_shap:
-        loc = local_shap
-        if isinstance(loc, dict):
-            base_val = _finite_float(loc.get("base_value", loc.get("expected_value", 0.0)))
-            contribs_raw = loc.get("contributions") or loc.get("shap_values") or {}
-            if isinstance(contribs_raw, dict):
-                contributions = [(str(k), _finite_float(v)) for k, v in contribs_raw.items()]
-            elif isinstance(contribs_raw, list):
-                contributions = [
-                    (str(it.get("feature", f"f{i}")), _finite_float(it.get("shap_value", it.get("contribution", it.get("delta", 0.0)))))
-                    for i, it in enumerate(contribs_raw)
-                    if isinstance(it, dict)
-                ]
-            scope_desc = "Studio 07 Local SHAP Attribution (Observation #0)"
+def _supervisory_attribution(state: dict[str, Any]) -> dict[str, Any] | None:
+    supervisory = state.get("uap_supervisory_result")
+    result = supervisory.get("root_cause_analysis") if isinstance(supervisory, dict) else None
+    bridge = result.get("attribution_bridge") if isinstance(result, dict) else None
+    if not isinstance(bridge, dict):
+        return None
+    required = {
+        "anchor", "prediction", "contributions", "reference_label", "endpoint_label", "source",
+        "scope", "method", "response_kind", "features_available", "features_attempted",
+    }
+    contributions = bridge.get("contributions")
+    if not required.issubset(bridge) or not isinstance(contributions, dict):
+        return None
+    if not all(math.isfinite(_finite_float(value, math.nan)) for value in (bridge["anchor"], bridge["prediction"], *contributions.values())):
+        return None
+    return {**bridge, "contributions": {str(name): float(value) for name, value in contributions.items()}}
 
-    if not contributions and model_eval is not None and len(model_eval.X_eval) >= 2:
-        X_ev = model_eval.X_eval
-        x0 = X_ev.iloc[[0]].copy()
-        if model_eval.task_type in (TaskType.BINARY_CLASSIFICATION, TaskType.MULTICLASS_CLASSIFICATION) and model_eval.y_proba is not None:
-            pos_idx = min(1, model_eval.y_proba.shape[1] - 1)
-            base_val = float(np.mean(model_eval.y_proba[:, pos_idx]))
-            pred0 = float(model_eval.y_proba[0, pos_idx])
 
-            def _score_row(df_row: pd.DataFrame) -> float:
-                p = np.asarray(model_eval.estimator.predict_proba(df_row), dtype=float)
-                return float(p[0, pos_idx]) if p.ndim == 2 else float(p[0])
-        else:
-            preds_all = np.asarray(model_eval.y_pred, dtype=float)
-            base_val = float(np.mean(preds_all))
-            pred0 = float(preds_all[0])
+def _model_replacement_attribution(model_eval: _ResolvedModelEval | None) -> dict[str, Any] | None:
+    if model_eval is None or model_eval.X_eval.empty:
+        return None
+    class_label = None
+    try:
+        if model_eval.task_type in (TaskType.BINARY_CLASSIFICATION, TaskType.MULTICLASS_CLASSIFICATION):
+            class_label = validate_predicted_labels(
+                model_eval.y_pred[:1], expected_rows=1, classes=model_eval.classes,
+            )[0]
+        bridge = InterpretabilityEngine(class_label=class_label).local_feature_replacements(
+            model_eval.estimator, model_eval.X_eval,
+        )
+    except Exception as exc:
+        logger.debug("waterfall_attribution_unavailable", error_type=type(exc).__name__)
+        return None
+    return {
+        **bridge,
+        "method": "Single-feature replacement",
+        "source": model_eval.model_name,
+        "scope": f"{model_eval.eval_scope} · Row 0",
+        "reference_label": "Median/mode reference response",
+        "response_kind": "class_probability" if class_label is not None else "numeric_prediction",
+        "response_class": class_label,
+        "endpoint_label": "Predicted response",
+        "row_index": 0,
+        "cohort_rows": len(model_eval.X_eval),
+    }
 
-            def _score_row(df_row: pd.DataFrame) -> float:
-                return float(np.asarray(model_eval.estimator.predict(df_row), dtype=float)[0])
 
-        # Exact single-feature marginal ablation vs background median/mode, rescaled to sum to (pred0 - base_val)
-        ref_row = X_ev.iloc[[0]].copy()
-        for c in X_ev.columns:
-            if pd.api.types.is_numeric_dtype(X_ev[c]):
-                ref_row[c] = float(X_ev[c].median())
-            else:
-                modes = X_ev[c].mode()
-                ref_row[c] = modes.iloc[0] if not modes.empty else X_ev[c].iloc[0]
+def _build_model_attribution_waterfall(
+    state: dict[str, Any], model_eval: _ResolvedModelEval | None, *, studio_id: str = "all",
+) -> dict[str, Any]:
+    supervisory = _supervisory_attribution(state)
+    bridge = (supervisory if studio_id == "14" else None) or _saved_local_attribution(state)
+    if bridge is None:
+        bridge = _model_replacement_attribution(model_eval) or supervisory
+    if bridge is None:
+        raise LiveChartUnavailable("No verified prediction and reference response are available for this attribution chart.")
 
-        raw_deltas: list[tuple[str, float]] = []
-        for c in list(X_ev.columns)[:16]:
-            perturbed = x0.copy()
-            perturbed[c] = ref_row[c].iloc[0]
-            try:
-                d_c = pred0 - _score_row(perturbed)
-            except Exception:
-                d_c = 0.0
-            raw_deltas.append((str(c), _finite_float(d_c)))
-
-        total_gap = pred0 - base_val
-        raw_sum = sum(v for _, v in raw_deltas)
-        if abs(raw_sum) > 1e-9:
-            scale = total_gap / raw_sum
-            contributions = [(k, v * scale) for k, v in raw_deltas]
-        else:
-            contributions = raw_deltas
-        scope_desc = f"{model_eval.model_name} · Test Observation #0"
-
-    if not contributions and isinstance(sup_res, dict):
-        rc = sup_res.get("root_cause_analysis") or {}
-        drivers = rc.get("all_factor_attributions") or []
-        base_val = _finite_float(rc.get("mean_champion_vs_baseline_delta"), 0.0)
-        contributions = [(str(d.get("feature", "")), _finite_float(d.get("signed_impact"))) for d in drivers if isinstance(d, dict)]
-        scope_desc = "Studio 14 Supervisory Root-Cause Attribution"
-
-    if not contributions:
-        raise LiveChartUnavailable("Unable to extract local feature attributions; train a model in Studio 06 first.")
-
-    contributions.sort(key=lambda kv: abs(kv[1]), reverse=True)
-    top = contributions[:8]
-    tail = sum(v for _, v in contributions[8:])
-    if abs(tail) > 1e-6:
-        top.append(("Other Features", tail))
+    anchor = float(bridge["anchor"])
+    prediction = float(bridge["prediction"])
+    contributions = sorted(bridge["contributions"].items(), key=lambda item: abs(item[1]), reverse=True)
+    displayed = contributions[:8]
 
     bars: list[dict[str, Any]] = [
-        {"label": "Baseline E[f(X)]", "delta": round(base_val, 4), "start": 0.0, "end": round(base_val, 4), "kind": "start"}
+        {"label": bridge["reference_label"], "delta": anchor, "start": 0.0, "end": anchor, "kind": "start"}
     ]
-    run = base_val
-    for feat, delta in top:
-        nxt = run + delta
-        bars.append({"label": feat[:18], "delta": round(delta, 4), "start": round(run, 4), "end": round(nxt, 4), "kind": "delta"})
-        run = nxt
-    bars.append({"label": "Prediction f(x)", "delta": round(run, 4), "start": 0.0, "end": round(run, 4), "kind": "total"})
-
+    running = anchor
+    running_values = [anchor]
+    try:
+        if len(contributions) > 8:
+            displayed.append(("Other features", math.fsum(delta for _, delta in contributions[8:])))
+        for name, delta in displayed:
+            running_values.append(delta)
+            endpoint = math.fsum(running_values)
+            bars.append({"label": name, "delta": delta, "start": running, "end": endpoint, "kind": "delta"})
+            running = endpoint
+    except OverflowError as exc:
+        raise LiveChartUnavailable("The signed response change is too large to display numerically.") from exc
+    remainder = prediction - running
+    if not all(math.isfinite(bar["end"]) for bar in bars) or not math.isfinite(remainder):
+        raise LiveChartUnavailable("The signed response change is too large to display numerically.")
+    if remainder != 0.0:
+        bars.append({
+            "label": "Unattributed", "delta": remainder, "start": running, "end": prediction,
+            "kind": "delta", "role": "remainder",
+        })
+    bars.append({
+        "label": bridge["endpoint_label"], "delta": prediction, "start": 0.0, "end": prediction, "kind": "total",
+    })
+    change = prediction - anchor
+    if not math.isfinite(change):
+        raise LiveChartUnavailable("The signed response change is too large to display numerically.")
+    response = (
+        f"Probability of {bridge['response_class']}"
+        if bridge.get("response_class") is not None
+        else "Prediction" if bridge["response_kind"] == "numeric_prediction" else "Saved model response"
+    )
+    unavailable = bridge.get("unavailable_features") or []
+    shown = len(contributions)
+    subtitle = (
+        f"{response} · {bridge['source']} · {bridge['scope']} · {bridge['method']} · "
+        f"{shown}/{bridge['features_available']} features evaluated"
+    )
     return {
         "title": "Prediction Driver Attribution Waterfall",
-        "subtitle": f"{scope_desc} · E[f(X)] = {base_val:.4f} → f(x) = {run:.4f}",
+        "subtitle": subtitle,
         "kpis": {
-            "Baseline E[f(X)]": round(base_val, 4),
-            "Final Prediction f(x)": round(run, 4),
-            "Net Attribution Δ": round(run - base_val, 4),
-            "Top Driver": top[0][0] if top else "N/A",
+            "Reference response": anchor,
+            "Predicted response": prediction,
+            "Response change": change,
+            "Unattributed change": remainder,
+            "Response": response,
+            "Method": bridge["method"],
         },
-        "data": {"bars": bars, "net_change": round(run - base_val, 4)},
+        "analysis_scope": {
+            "source": bridge["source"], "scope": bridge["scope"], "row_index": bridge.get("row_index"),
+            "cohort_rows": bridge.get("cohort_rows"), "features_available": bridge["features_available"],
+            "features_attempted": bridge["features_attempted"], "features_evaluated": shown,
+            "unavailable_features": unavailable, "response_kind": bridge["response_kind"],
+            "response_class": bridge.get("response_class"), "reference_label": bridge["reference_label"],
+        },
+        "data": {"bars": bars, "net_change": change, "unattributed_change": remainder},
         "table_columns": ["Feature_Stage", "Kind", "Cumulative_Start", "Signed_Contribution", "Cumulative_End"],
-        "table_rows": [[b["label"], b["kind"], b["start"], b["delta"], b["end"]] for b in bars],
+        "table_rows": [[b["label"], b.get("role", b["kind"]), b["start"], b["delta"], b["end"]] for b in bars],
     }
 
 
@@ -2670,6 +2736,8 @@ def _build_cusum_sequential_control(
     col_x: str,
     disp_x: str,
     studio_id: str,
+    *,
+    full_table: bool = False,
 ) -> dict[str, Any]:
     if studio_id == "14":
         sup = state.get("uap_supervisory_result") or {}
@@ -2719,8 +2787,21 @@ def _build_cusum_sequential_control(
     n_alarms = int(np.sum(alarm_mask))
     first_alarm = int(np.argmax(alarm_mask)) + 1 if n_alarms > 0 else None
 
-    step = max(1, len(z) // 320)
-    idx = sorted(set(range(0, len(z), step)) | set(np.where(alarm_mask)[0].tolist()) | {len(z) - 1})[:420]
+    # Preserve the sequence endpoints and first alarm before sampling other points.
+    display_limit = 420
+    required = {0, len(z) - 1}
+    if first_alarm is not None:
+        required.add(first_alarm - 1)
+    transitions = np.flatnonzero(np.diff(alarm_mask)) + 1
+    transition_context = np.array(sorted((set(transitions) | set(transitions - 1)) - required), dtype=int)
+    room = display_limit - len(required)
+    if len(transition_context) > room:
+        transition_context = transition_context[np.linspace(0, len(transition_context) - 1, room, dtype=int)]
+    required.update(transition_context.tolist())
+    others = np.setdiff1d(np.arange(len(z)), np.array(sorted(required), dtype=int), assume_unique=True)
+    remaining = min(len(others), display_limit - len(required))
+    required.update(others[np.linspace(0, len(others) - 1, remaining, dtype=int)].tolist())
+    idx = sorted(required)
     pts = [
         {
             "step": int(i + 1),
@@ -2731,6 +2812,9 @@ def _build_cusum_sequential_control(
         for i in idx
     ]
 
+    if full_table and len(z) > 1_048_575:
+        raise LiveChartUnavailable("The full CUSUM table exceeds Excel's worksheet capacity.")
+    table_indices = range(len(z)) if full_table else idx
     return {
         "title": f"Tabular CUSUM (C+ / C-) Drift Control Chart — {src_name}",
         "subtitle": f"Slack k = {k_slack}σ, Decision Interval H = ±{h_limit}σ · {n_alarms} alarm points"
@@ -2741,10 +2825,12 @@ def _build_cusum_sequential_control(
             "Decision Limit H (σ)": h_limit,
             "Alarm Points": n_alarms,
             "First Change-Point": first_alarm if first_alarm is not None else "None",
+            "Computed Observations": len(z),
+            "Displayed Observations": len(idx),
         },
-        "data": {"points": pts, "h_limit": h_limit, "source_name": src_name},
+        "data": {"points": pts, "h_limit": h_limit, "source_name": src_name, "sequence_order": "input_row_order"},
         "table_columns": ["Observation_Index", "CUSUM_Upper_C_Plus", "CUSUM_Lower_C_Minus", "Exceeds_H_Limit"],
-        "table_rows": [[p["step"], p["c_plus"], p["c_minus"], p["alarm"]] for p in pts],
+        "table_rows": [[i + 1, float(c_plus[i]), float(c_minus[i]), bool(alarm_mask[i])] for i in table_indices],
     }
 
 

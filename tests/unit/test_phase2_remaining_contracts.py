@@ -168,7 +168,9 @@ def test_twin_input_validation_and_portfolio_return_provenance() -> None:
     study = pd.DataFrame({"first": [1., 2., 4., 8.], "second": [2., 3., 4., 6.]})
     load_new_dataset(state, study, "return data", "controlled fixture")
     with TestClient(create_app(), headers={"X-API-Key": get_api_key(), "X-Session-ID": sid}) as client:
-        response = client.post("/api/workbench/s08/optimize", json={"asset_cols": ["first", "second"]})
+        response = client.post("/api/workbench/s08/optimize", json={
+            "asset_cols": ["first", "second"], "input_mode": "prices", "order": "row_order",
+        })
         assert response.status_code == 200, response.text
         returns = response.json()["optimization"]["return_estimation"]
         assert returns["n_intervals"] == 3

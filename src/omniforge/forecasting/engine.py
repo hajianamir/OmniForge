@@ -11,9 +11,11 @@ from scipy import stats
 from sklearn.model_selection import TimeSeriesSplit
 
 from omniforge.core.carbon import CarbonTracker
-from omniforge.core.exceptions import ForecastingError
+from omniforge.core.exceptions import DataValidationError, ForecastingError
 from omniforge.core.logging import get_logger
+from omniforge.core.numeric_metrics import symmetric_mean_absolute_percentage_error
 from omniforge.core.types import CarbonReport
+from omniforge.data.temporal import resolve_temporal_axis
 from omniforge.evaluation.robustness import split_conformal_quantile
 from omniforge.models.baselines import BaselineBenchmarkSuite
 from omniforge.models.time_series.deep_forecast import DeepForecaster
@@ -59,9 +61,8 @@ def _forecast_metrics(
     yp = yp[observed]
     rmse = float(np.sqrt(np.mean((yt - yp) ** 2)))
     mae = float(np.mean(np.abs(yt - yp)))
-    denom = (np.abs(yt) + np.abs(yp)) / 2.0 + 1e-9
-    smape = float(np.mean(np.abs(yt - yp) / denom) * 100.0)
-    res: dict[str, float] = {"rmse": round(rmse, 6), "mae": round(mae, 6), "smape": round(smape, 4)}
+    smape = symmetric_mean_absolute_percentage_error(yt, yp)
+    res: dict[str, float] = {"rmse": round(rmse, 6), "mae": round(mae, 6), "smape": smape}
     if y_train_ref is not None and len(y_train_ref) > seasonal_period:
         naive_diffs = np.abs(y_train_ref[seasonal_period:] - y_train_ref[:-seasonal_period])
         scale = float(np.mean(naive_diffs)) if len(naive_diffs) > 0 else 0.0
@@ -305,6 +306,7 @@ class ForecastingReport:
     ensemble_forecast: pd.DataFrame | None = None
     carbon_report: CarbonReport | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    comparison_forecast: pd.DataFrame | None = None
 
 
 class ForecastingEngine:
@@ -340,18 +342,31 @@ class ForecastingEngine:
         interval_calibration_origins: int = 0,
         interval_evaluation_origins: int = 1,
         compare_rolling_intervals: bool = False,
+        max_history: int | None = None,
+        comparison_deep_architecture: str | None = None,
+        comparison_deep_epochs: int = 25,
     ) -> ForecastingReport:
         """Run a chronological tournament and optionally compare rolling widths in retrospective evaluation."""
         if target_col not in df.columns:
             raise ForecastingError(f"Target column '{target_col}' not found in DataFrame.")
-        work = (
-            df.sort_values(time_col, kind="mergesort").reset_index(drop=True)
-            if (time_col and time_col in df.columns)
-            else df.reset_index(drop=True)
-        )
-        all_history = pd.to_numeric(work[target_col], errors="coerce")
-        if len(all_history) < 20:
-            raise ForecastingError("ForecastingEngine requires at least 20 observations.")
+        if time_col == target_col:
+            raise ForecastingError("The target and time columns must be distinct.")
+        try:
+            axis = resolve_temporal_axis(df, time_col)
+        except DataValidationError as exc:
+            raise ForecastingError(exc.message) from exc
+        if time_col is not None and not axis.regular_edges.all():
+            raise ForecastingError(
+                "The time column has missing or irregular intervals.",
+                suggestions=["Use a regular numeric or calendar time axis, or select row-order steps explicitly."],
+            )
+        if max_history is not None and max_history < 20:
+            raise ForecastingError("The history cap must allow at least 20 observations.")
+        positions = axis.order if max_history is None else axis.order[-max_history:]
+        work = df.iloc[positions].reset_index(drop=True)
+        all_history = pd.to_numeric(work[target_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        if int(all_history.notna().sum()) < 20:
+            raise ForecastingError("ForecastingEngine requires at least 20 finite numeric observations.")
         if horizon < 1 or (validation_horizon is not None and validation_horizon < 1):
             raise ForecastingError("Forecast and validation horizons must be positive.")
         if not 0 <= interval_calibration_origins <= 40:
@@ -360,6 +375,10 @@ class ForecastingEngine:
             raise ForecastingError("Choose at least one interval evaluation origin.")
         if not 0 < self.confidence_level < 1:
             raise ForecastingError("The interval level must lie strictly between zero and one.")
+        deep = DeepForecaster(
+            comparison_deep_architecture, epochs=comparison_deep_epochs, confidence_level=self.confidence_level,
+            random_seed=self.random_seed,
+        ) if comparison_deep_architecture is not None else None
 
         reserve = (interval_calibration_origins + interval_evaluation_origins) * horizon + 2 * self.gap
         min_selection = max(20, (validation_horizon or 0) + self.gap + 2)
@@ -390,6 +409,18 @@ class ForecastingEngine:
                     calibration["selection_end_position"] = cut
                 else:
                     calibration["status"] = "insufficient_selection_outcomes"
+
+        comparison_start = len(all_history) - interval_evaluation_origins * horizon
+        if deep is not None and calibration_start is None:
+            candidate_end = comparison_start - self.gap
+            if candidate_end >= min_selection:
+                candidate = all_history.iloc[:candidate_end]
+                candidate_validation = validation_horizon or min(horizon, max(4, candidate_end // 5))
+                if (
+                    candidate.iloc[:candidate_end - candidate_validation - self.gap].notna().sum() >= 2
+                    and candidate.iloc[-candidate_validation:].notna().any()
+                ):
+                    raw_series = candidate
 
         val_h = validation_horizon if validation_horizon is not None else min(horizon, max(4, len(raw_series) // 5))
         train_end = len(raw_series) - val_h - self.gap
@@ -592,19 +623,32 @@ class ForecastingEngine:
                         ),
                     }
 
-            if time_col and time_col in work.columns and pd.api.types.is_datetime64_any_dtype(work[time_col]):
-                last_ts = pd.to_datetime(work[time_col].iloc[-1])
-                ts_idx = pd.DatetimeIndex(pd.to_datetime(work[time_col]))
-                try:
-                    with pd.option_context("future.infer_freq_returns_offset", True):
-                        inferred = ts_idx.inferred_freq
-                except Exception:
-                    inferred = ts_idx.inferred_freq
-                freq = getattr(inferred, "freqstr", inferred) or "D"
-                fut_dates = pd.date_range(start=last_ts, periods=horizon + 1, freq=freq)[1:]
-                future_fc[time_col] = fut_dates
+            deep_forecast = None
+            comparison = None
+            if deep is not None:
+                deep_forecast = deep.fit(all_history).predict(horizon)
+                comparison = self._evaluate_deep_comparison(
+                    all_history, champion_name, fitted_builders, deep_forecast.attrs["execution"],
+                    comparison_start, len(raw_series), interval_evaluation_origins, horizon,
+                    deep_architecture=deep.architecture, deep_epochs=comparison_deep_epochs, calibrated_widths=widths,
+                )
+            future_time = axis.future(horizon)
+            time_key = None
+            if time_col is not None and future_time:
+                time_key = time_col if time_col not in future_fc.columns else "forecast_time"
+                future_labels = pd.to_datetime(future_time, utc=True) if axis.kind == "datetime" else future_time
+                future_fc[time_key] = future_labels
                 if ensemble_fc is not None:
-                    ensemble_fc[time_col] = fut_dates
+                    ensemble_fc[time_key] = future_labels
+                if deep_forecast is not None:
+                    deep_forecast[time_key] = future_labels
+
+        display = axis.display[-len(work):]
+        history = [
+            {"step": i - len(all_history.tail(80)) + 1, "actual": None if pd.isna(value) else float(value),
+             **({"time": time_value} if time_col is not None else {})}
+            for i, (value, time_value) in enumerate(zip(all_history.tail(80), display[-80:], strict=True))
+        ] if deep_forecast is not None else None
 
         logger.info("forecasting_completed", champion=champion_name, horizon=horizon, causal_imputation=True)
         return ForecastingReport(
@@ -615,6 +659,7 @@ class ForecastingEngine:
             baseline_benchmarks=baseline_scores,
             ensemble_forecast=ensemble_fc,
             carbon_report=tracker.report,
+            comparison_forecast=deep_forecast,
             metadata={
                 "n_history": len(full_causal_series),
                 "validation_horizon": val_h,
@@ -628,8 +673,111 @@ class ForecastingEngine:
                 "champion_native_interval": future_fc.attrs.get("native_interval"),
                 "rolling_cv_results": rolling_cv_results,
                 "diebold_mariano_vs_runner_up": dm_summary,
+                "time_axis": {
+                    "kind": axis.kind, "column": time_col, "cadence": axis.cadence,
+                    "rows_available": len(df), "rows_used": len(work), "history_cap": max_history,
+                    "observed_outcomes": int(all_history.notna().sum()),
+                    "first": display[0], "last": display[-1], "future_label_key": time_key,
+                },
+                "selection_scope": {
+                    "training_end_position": train_end, "validation_start_position": len(raw_series) - val_h,
+                    "validation_end_position": len(raw_series), "observed_outcomes": n_observed,
+                },
+                "history": history,
+                "deep_comparison": comparison,
             },
         )
+
+    def _evaluate_deep_comparison(
+        self, history: pd.Series, champion: str, builders: dict[str, Any], execution: dict[str, Any],
+        start: int, selection_end: int, origins: int, horizon: int,
+        *, deep_architecture: str, deep_epochs: int, calibrated_widths: np.ndarray | None,
+    ) -> dict[str, Any]:
+        """Score both forecasts on the same observations after classical model selection."""
+        evidence: dict[str, Any] = {
+            "status": "insufficient_history",
+            "classical_model": champion,
+            "selection_end_position": selection_end,
+            "evaluation_start_position": start if start >= selection_end else None,
+            "requested_origins": origins,
+            "scored_origins": 0,
+        }
+        if start - self.gap < selection_end:
+            return evidence
+        actual = np.full((origins, horizon), np.nan)
+        point = np.full((2, origins, horizon), np.nan)
+        lower, upper = np.full_like(point, np.nan), np.full_like(point, np.nan)
+        by_origin: list[dict[str, Any]] = []
+        for batch in range(origins):
+            pos = start + batch * horizon
+            row: dict[str, Any] = {"start_position": pos, "end_position": pos + horizon}
+            by_origin.append(row)
+            train_raw = history.iloc[:pos - self.gap]
+            try:
+                causal, observed = _causal_impute_split(train_raw, history.iloc[pos:pos + horizon])
+                assert observed is not None
+                deep = DeepForecaster(
+                    deep_architecture, epochs=deep_epochs, confidence_level=self.confidence_level,
+                    random_seed=self.random_seed,
+                ).fit(train_raw).predict(horizon + self.gap).iloc[self.gap:]
+                fitted = deep.attrs["execution"]
+                row["deep_execution"] = fitted
+                if any(fitted[key] != execution[key] for key in ("executed_architecture", "backend")):
+                    row["status"] = "different_deep_backend"
+                    continue
+                primary = self._refit_and_predict(champion, builders, causal, horizon + self.gap).iloc[self.gap:]
+                if calibrated_widths is not None and self.gap == 0:
+                    primary = primary.assign(
+                        yhat_lower=primary["yhat"] - calibrated_widths, yhat_upper=primary["yhat"] + calibrated_widths,
+                    )
+                for k, estimate in enumerate((primary, deep)):
+                    point[k, batch] = estimate["yhat"].to_numpy(dtype=float)
+                    lower[k, batch] = estimate["yhat_lower"].to_numpy(dtype=float)
+                    upper[k, batch] = estimate["yhat_upper"].to_numpy(dtype=float)
+                actual[batch] = observed
+                paired = np.isfinite(observed) & np.isfinite(point[:, batch]).all(axis=0)
+                row["paired_observed_outcomes"] = int(paired.sum())
+                row["status"] = "scored" if paired.any() else "no_common_observed_outcomes"
+            except (ForecastingError, ValueError, RuntimeError) as exc:
+                logger.warning("deep_forecast_comparison_origin_unavailable", error_type=type(exc).__name__)
+                row["status"] = "forecast_unavailable"
+
+        common = np.isfinite(actual) & np.isfinite(point).all(axis=0)
+        common_bands = common & np.isfinite(lower).all(axis=0) & np.isfinite(upper).all(axis=0) & (lower <= upper).all(axis=0)
+        hits = (actual >= lower) & (actual <= upper)
+        absolute_errors = np.abs(actual - point)
+        widths = upper - lower
+
+        def summarize(indices: tuple[slice, int | slice]) -> dict[str, Any]:
+            included, paired_bands = common[indices], common_bands[indices]
+            return {
+                "paired_observed_outcomes": int(included.sum()),
+                "paired_interval_outcomes": int(paired_bands.sum()),
+                **{
+                    label: {
+                        "mae": float(absolute_errors[k][indices][included].mean()) if included.any() else None,
+                        "coverage": float(hits[k][indices][paired_bands].mean()) if paired_bands.any() else None,
+                        "mean_width": float(widths[k][indices][paired_bands].mean()) if paired_bands.any() else None,
+                    }
+                    for k, label in enumerate(("classical", "deep"))
+                },
+            }
+
+        return {
+            **evidence,
+            "status": "evaluated" if common.any() else "no_common_observed_outcomes",
+            "scored_origins": sum(row["status"] == "scored" for row in by_origin),
+            "classical_interval_method": (
+                "leadwise_calibrated" if calibrated_widths is not None and self.gap == 0 else "champion_native"
+            ),
+            "training_gap": self.gap,
+            **summarize((slice(None), slice(None))),
+            "by_lead": [
+                {"lead": j + 1, **summarize((slice(None), j))}
+                for j in range(horizon)
+            ],
+            "by_origin": by_origin,
+        }
 
     def _calibrate_intervals(
         self, history: pd.Series, champion: str, builders: dict[str, Any], start: int,

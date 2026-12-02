@@ -24,7 +24,7 @@ test('real charts survive navigation, reload and signed workspace restore, but n
 
   await page.locator('[data-studio="02"]').click();
   await page.getByRole('button', { name: /Run Clustering Preview/ }).click();
-  await expect(page.getByText('Clustering Preview — Winner:', { exact: false })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText(/^Clustering Preview ·/)).toBeVisible({ timeout: 60_000 });
   const original = page.locator('.inspect-body canvas');
   await expect(original).toBeVisible();
   await expect.poll(() => original.evaluate((canvas: HTMLCanvasElement) => {
@@ -69,7 +69,7 @@ test('real charts survive navigation, reload and signed workspace restore, but n
   await page.locator('.modal-backdrop').click({ position: { x: 5, y: 5 } });
   await expect(alphaChart).toHaveCount(0);
   await page.locator('[data-studio="02"]').click();
-  await expect(page.getByText('Clustering Preview — Winner:', { exact: false })).toHaveCount(0);
+  await expect(page.getByText(/^Clustering Preview ·/)).toHaveCount(0);
   await page.getByRole('button', { name: /3\. Data Mining Lab/ }).click();
   await expect(page.getByText('Advanced Mining Diagnostics', { exact: false })).toHaveCount(0);
 
@@ -78,7 +78,7 @@ test('real charts survive navigation, reload and signed workspace restore, but n
   await expect(page.getByText(/Restored OmniForge project/)).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText('Advanced Mining Diagnostics', { exact: false })).toBeVisible();
   await page.getByRole('button', { name: /1\. Clustering & Cluster Row Removal/ }).click();
-  await expect(page.getByText('Clustering Preview — Winner:', { exact: false })).toBeVisible();
+  await expect(page.getByText(/^Clustering Preview ·/)).toBeVisible();
   await page.locator('[data-studio="04"]').click();
   await expect(alphaChart).toBeVisible();
   await expect(page.getByRole('button', { name: 'Exclusions (0)' })).toBeVisible();
@@ -232,10 +232,10 @@ test('supervisory quick-train selects an outcome and score-only shows unavailabl
 test('real Studio 03 controls run diagnostics and chart the returned VIF map', async ({ page }) => {
   await page.addInitScript((key) => localStorage.setItem('omniforge_api_key', key), apiKey!);
   await page.goto('/');
-  const rows = ['feature_a,feature_b'];
+  const rows = ['feature_a,feature_b,target'];
   for (let i = 0; i < 120; i++) {
     const x = (i - 60) / 20;
-    rows.push(`${x},${0.92 * x + 0.2 * Math.sin(i)}`);
+    rows.push(`${x},${0.92 * x + 0.2 * Math.sin(i)},${i % 2}`);
   }
   await page.locator('input[accept=".csv,.tsv,.xlsx,.xls,.xlsm,.parquet,.json"]').setInputFiles({
     name: 'diagnostics-main-audit.csv', mimeType: 'text/csv', buffer: Buffer.from(rows.join('\n')),
@@ -260,6 +260,8 @@ test('real Studio 03 controls run diagnostics and chart the returned VIF map', a
   const { report } = await result.json();
   expect(report.correction_family.method).toBe('holm');
   expect(report.vif_scores.feature_a).toBeGreaterThan(5);
+  expect(report.vif_diagnostics.feature_a).toMatchObject({ status: 'finite', n_complete: 120 });
+  expect(report.vif_diagnostics.target).toBeUndefined();
   const chart = page.locator('.inspectable-box').filter({ hasText: /Variance Inflation Factor/ });
   await expect(chart.getByText('feature_a', { exact: true })).toBeVisible();
   await expect(chart.getByText(report.vif_scores.feature_a.toFixed(4), { exact: true }).first()).toBeVisible();

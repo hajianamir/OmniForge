@@ -46,6 +46,19 @@ CLUSTERING_ALGORITHM_LABELS: dict[str, str] = {
     "optics": "OPTICS (Variable-Density Reachability Clustering)",
     "birch": "BIRCH (Incremental CF-Tree Hierarchical Clustering)",
 }
+SILHOUETTE_SAMPLE_LIMIT = 4000
+
+
+def rank_clustering_rows(rows: list[dict[str, Any]]) -> None:
+    """Rank successful, evaluable candidates by conditional fit-cohort silhouette."""
+    rows.sort(key=lambda row: (row["silhouette"] is not None, row["silhouette"] or 0.0, row.get("assigned_coverage") or 0.0), reverse=True)
+    rank = 0
+    for row in rows:
+        if row["silhouette"] is not None:
+            rank += 1
+            row["rank"] = rank
+        else:
+            row["rank"] = None
 
 
 @dataclass
@@ -57,15 +70,24 @@ class ClusteringResult:
     noise_count: int
     noise_ratio: float
     labels: np.ndarray
-    metrics: dict[str, float]
+    metrics: dict[str, float | None]
     feature_columns: list[str]
     cluster_profiles: list[dict[str, Any]] = field(default_factory=list)
     feature_separation_tests: list[dict[str, Any]] = field(default_factory=list)
     pca_2d: pd.DataFrame | None = None
-    pca_explained_variance: tuple[float, float] = (0.0, 0.0)
+    pca_explained_variance: tuple[float | None, float | None] = (None, None)
     k_selection_curve: list[dict[str, Any]] = field(default_factory=list)
     algorithm_comparison: list[dict[str, Any]] = field(default_factory=list)
     probabilities: np.ndarray | None = None
+    validation_evidence: dict[str, Any] = field(default_factory=dict)
+    geometry: dict[str, Any] = field(default_factory=dict)
+
+    def benchmark_row(self) -> dict[str, Any]:
+        """Report internal metrics with their assigned population and eligibility."""
+        return {
+            "algorithm": self.algorithm, "clusters_found": self.n_clusters_found, "noise_points": self.noise_count,
+            **self.metrics, **self.validation_evidence,
+        }
 
 
 class ClusteringEngine(BaseOmniForgeModel):
@@ -93,6 +115,7 @@ class ClusteringEngine(BaseOmniForgeModel):
         eps: float | None = None,
         min_samples: int = 5,
         covariance_type: Literal["full", "tied", "diag", "spherical"] = "full",
+        feature_weights: dict[str, float] | None = None,
         random_seed: int = 42,
         **kwargs: Any,
     ) -> None:
@@ -113,9 +136,13 @@ class ClusteringEngine(BaseOmniForgeModel):
             eps=eps,
             min_samples=min_samples,
             covariance_type=covariance_type,
+            feature_weights=feature_weights,
             **kwargs,
         )
         self._constructor_params = {"algorithm": algorithm}
+        self.feature_weights = dict(feature_weights or {})
+        if any(not np.isfinite(value) or value <= 0 for value in self.feature_weights.values()):
+            raise DataValidationError("Clustering feature weights must be finite and positive.")
         self.algorithm = algo
         self.n_clusters = int(max(2, n_clusters))
         self.scaler_type = scaler
@@ -141,37 +168,73 @@ class ClusteringEngine(BaseOmniForgeModel):
             return MinMaxScaler()
         return None
 
+    def _prepare_feature_matrix(self, X: pd.DataFrame, *, fitting: bool) -> np.ndarray:
+        """Use one weight per original feature, independent of categorical level frequencies."""
+        X = X.rename(columns=str)
+        if not X.columns.is_unique:
+            raise ModelTrainingError("Clustering feature names must be unique after normalization.")
+        if fitting:
+            self._profile_input_columns_ = list(X.columns)
+            invalid = self.feature_weights.keys() - set(self._profile_input_columns_)
+            if invalid:
+                raise DataValidationError("Clustering weights must refer to feature columns in the fit frame.")
+            self._geometry_weights_ = {name: self.feature_weights.get(name, 1.0) for name in X.columns}
+            self._geometry_numeric_cols_ = list(X.select_dtypes(include=[np.number]).columns)
+            self._geometry_categories_: dict[str, list[str]] = {}
+            self._col_medians_ = {}
+            self._scaler = self._make_scaler()
+        work = X.reindex(columns=self._profile_input_columns_)
+        num_cols = self._geometry_numeric_cols_
+        blocks = []
+        if num_cols:
+            numbers = work[num_cols].apply(pd.to_numeric, errors="coerce").astype(float).replace([np.inf, -np.inf], np.nan)
+            if fitting:
+                self._col_medians_ = numbers.median().fillna(0.0).to_dict()
+            numeric = numbers.fillna(self._col_medians_).to_numpy(dtype=float)
+            if self._scaler is not None:
+                numeric = self._scaler.fit_transform(numeric) if fitting else self._scaler.transform(numeric)
+            blocks.append(numeric * np.sqrt([self._geometry_weights_[name] for name in num_cols]))
+        for name in self._profile_input_columns_:
+            if name in num_cols:
+                continue
+            values = work[name].astype("string")
+            if fitting:
+                self._geometry_categories_[name] = sorted(values.dropna().unique().tolist())
+            levels = self._geometry_categories_[name]
+            codes = pd.Index(levels).get_indexer(values)
+            # Missing and previously unseen levels occupy distinct bins.
+            codes[codes < 0] = len(levels) + values.notna().to_numpy()[codes < 0]
+            block = np.zeros((len(work), len(levels) + 2), dtype=float)
+            block[np.arange(len(work)), codes] = np.sqrt(self._geometry_weights_[name] / 2.0)
+            blocks.append(block)
+        if not blocks:
+            raise DataValidationError("Clustering requires at least one feature column.")
+        return np.column_stack(blocks)
+
     def _prepare_matrix(self, X: pd.DataFrame | np.ndarray, *, fit_scaler: bool) -> np.ndarray:
         if isinstance(X, pd.DataFrame):
+            if fit_scaler or hasattr(self, "_geometry_numeric_cols_"):
+                return self._prepare_feature_matrix(X, fitting=fit_scaler)
+            # Older signed artifacts retain their fitted one-hot scaler.
             X = X.rename(columns=str)
             if not X.columns.is_unique:
                 raise ModelTrainingError("Clustering feature names must be unique after normalization.")
-            if fit_scaler:
-                self._profile_input_columns_ = list(X.columns)
-                self._col_medians_ = {}
-                num_cols = list(X.select_dtypes(include=[np.number]).columns)
-            else:
-                num_cols = list(self._col_medians_)
+            num_cols = list(self._col_medians_)
             work = X.reindex(columns=self._profile_input_columns_).copy()
             cat_cols = [c for c in work.columns if c not in num_cols]
             for c in num_cols:
                 col_vals = pd.to_numeric(work[c], errors="coerce").astype(float).replace([np.inf, -np.inf], np.nan)
-                if fit_scaler:
-                    med = float(col_vals.median()) if col_vals.notna().any() else 0.0
-                    self._col_medians_[str(c)] = med
-                else:
-                    med = self._col_medians_[str(c)]
-                work[c] = col_vals.fillna(med)
+                work[c] = col_vals.fillna(self._col_medians_[str(c)])
             if cat_cols:
                 for c in cat_cols:
                     work[c] = work[c].astype("string").fillna("missing")
                 work = pd.get_dummies(work, columns=cat_cols, drop_first=False, dtype=float)
-            if fit_scaler:
-                self._encoded_cols_ = list(work.columns)
-            elif self._encoded_cols_:
+            if self._encoded_cols_:
                 work = work.reindex(columns=self._encoded_cols_, fill_value=0.0)
             arr = work.to_numpy(dtype=float)
         else:
+            if fit_scaler and getattr(self, "feature_weights", {}):
+                raise DataValidationError("Clustering feature weights require a named DataFrame input.")
             arr = np.asarray(X, dtype=float)
             if arr.ndim == 1:
                 arr = arr.reshape(-1, 1)
@@ -279,20 +342,41 @@ class ClusteringEngine(BaseOmniForgeModel):
         return est, np.asarray(labels, dtype=int)
 
     def _fit(self, X: np.ndarray, y: np.ndarray | None = None, **kwargs: Any) -> None:
-        _ = (y, kwargs)
-        X_s = self._prepare_matrix(X, fit_scaler=True)
+        _ = y
+        X_s = self._prepare_matrix(kwargs.get("_source_frame", X), fit_scaler=True)
         self._X_scaled_ = X_s
         self._estimator, self._labels_ = self._build_and_fit(X_s)
+
+    def fit(self, X: pd.DataFrame | np.ndarray, y: pd.Series | np.ndarray | None = None, **kwargs: Any) -> ClusteringEngine:
+        if isinstance(X, pd.DataFrame):
+            super().fit(X, y, _source_frame=X, **kwargs)
+        else:
+            super().fit(X, y, **kwargs)
+        return self
 
     def _predict(self, X: np.ndarray, **kwargs: Any) -> np.ndarray:
         _ = kwargs
         return self._predict_scaled(self._prepare_matrix(X, fit_scaler=False))
 
     def predict(self, X: pd.DataFrame | np.ndarray, **kwargs: Any) -> np.ndarray:
+        X = self._as_profile_frame(X)
         if isinstance(X, pd.DataFrame) and getattr(self, "_profile_input_columns_", []):
             self._check_is_fitted()
             return self._predict_scaled(self._prepare_matrix(X, fit_scaler=False))
         return super().predict(X, **kwargs)
+
+    def _as_profile_frame(self, X: pd.DataFrame | np.ndarray) -> pd.DataFrame | np.ndarray:
+        columns = getattr(self, "_profile_input_columns_", [])
+        if not columns or isinstance(X, pd.DataFrame):
+            return X
+        values = np.asarray(X)
+        if values.ndim == 1 and len(columns) == 1:
+            values = values.reshape(-1, 1)
+        if values.ndim == 2 and values.shape[1] == len(columns):
+            return pd.DataFrame(values, columns=columns)
+        if hasattr(self, "_geometry_numeric_cols_"):
+            raise DataValidationError("Clustering array width must match the fitted feature columns.")
+        return X
 
     def _predict_scaled(self, X_s: np.ndarray) -> np.ndarray:
         if hasattr(self._estimator, "predict"):
@@ -347,6 +431,7 @@ class ClusteringEngine(BaseOmniForgeModel):
     def predict_proba_clusters(self, X: pd.DataFrame | np.ndarray) -> np.ndarray | None:
         """Return soft cluster membership probabilities (exact for GMM, softmax distance for centroid models)."""
         self._check_is_fitted()
+        X = self._as_profile_frame(X)
         if not getattr(self, "_profile_input_columns_", []):
             X, _ = self._prepare_X(X, fitting=False)
         X_s = self._prepare_matrix(X, fit_scaler=False)
@@ -363,6 +448,7 @@ class ClusteringEngine(BaseOmniForgeModel):
         k_max: int = 9,
         algorithm: Literal["kmeans", "agglomerative", "gmm", "birch"] = "kmeans",
         scaler: Literal["standard", "robust", "minmax", "none"] = "standard",
+        feature_weights: dict[str, float] | None = None,
         random_seed: int = 42,
     ) -> dict[str, Any]:
         """Evaluate candidate K values using Silhouette, Calinski-Harabasz, Davies-Bouldin, Inertia/BIC."""
@@ -370,9 +456,11 @@ class ClusteringEngine(BaseOmniForgeModel):
         n_rows = len(X_in)
         upper_k = min(k_max, max(k_min, n_rows - 2))
         if n_rows < 5:
-            return {"best_k": 2, "best_silhouette": 0.0, "curve": []}
+            return {"best_k": None, "best_silhouette": None, "curve": []}
 
-        helper = ClusteringEngine(algorithm=algorithm, n_clusters=k_min, scaler=scaler, random_seed=random_seed)
+        helper = ClusteringEngine(
+            algorithm=algorithm, n_clusters=k_min, scaler=scaler, random_seed=random_seed, feature_weights=feature_weights,
+        )
         X_s = helper._prepare_matrix(X_in, fit_scaler=True)
 
         curve: list[dict[str, Any]] = []
@@ -393,12 +481,13 @@ class ClusteringEngine(BaseOmniForgeModel):
                 row["aic"] = round(float(est.aic(X_s)), 4)
             curve.append(row)
 
-        if not curve:
-            return {"best_k": k_min, "best_silhouette": 0.0, "curve": []}
-        if algorithm == "gmm" and "bic" in curve[0]:
-            best_row = min(curve, key=lambda r: float(r["bic"]))
+        eligible = [row for row in curve if row["silhouette"] is not None]
+        if not eligible:
+            return {"best_k": None, "best_silhouette": None, "curve": curve}
+        if algorithm == "gmm" and "bic" in eligible[0]:
+            best_row = min(eligible, key=lambda r: float(r["bic"]))
         else:
-            best_row = max(curve, key=lambda r: float(r["silhouette"]))
+            best_row = max(eligible, key=lambda r: float(r["silhouette"]))
         return {
             "best_k": int(best_row["k"]),
             "best_silhouette": round(float(best_row["silhouette"]), 4),
@@ -484,12 +573,11 @@ class ClusteringEngine(BaseOmniForgeModel):
         scaler: Literal["standard", "robust", "minmax", "none"] = "standard",
         eps: float = 0.7,
         min_samples: int = 5,
+        feature_weights: dict[str, float] | None = None,
         random_seed: int = 42,
     ) -> pd.DataFrame:
         """Benchmark KMeans, Agglomerative (Ward), GMM, BIRCH, and DBSCAN on internal validity metrics."""
-        cols = feature_cols or list(df.select_dtypes(include=[np.number]).columns)
-        if not cols:
-            cols = list(df.columns)
+        cols = feature_cols or list(df.columns)
         rows: list[dict[str, Any]] = []
         for algo in ("kmeans", "agglomerative", "gmm", "birch", "dbscan"):
             try:
@@ -500,21 +588,16 @@ class ClusteringEngine(BaseOmniForgeModel):
                     eps=eps,
                     min_samples=min_samples,
                     random_seed=random_seed,
+                    feature_weights=feature_weights,
                 )
                 res = eng.fit_predict_with_profile(df, feature_cols=cols, run_auto_k=False)
-                rows.append(
-                    {
-                        "algorithm": algo,
-                        "n_clusters_found": res.n_clusters_found,
-                        "noise_pct": round(res.noise_ratio * 100.0, 2),
-                        "silhouette": res.metrics.get("silhouette", 0.0),
-                        "calinski_harabasz": res.metrics.get("calinski_harabasz", 0.0),
-                        "davies_bouldin": res.metrics.get("davies_bouldin", 0.0),
-                    }
-                )
+                rows.append({
+                    **res.benchmark_row(), "n_clusters_found": res.n_clusters_found,
+                    "noise_pct": round(res.noise_ratio * 100.0, 2),
+                })
             except Exception:
                 continue
-        rows.sort(key=lambda r: float(r["silhouette"]), reverse=True)
+        rank_clustering_rows(rows)
         return pd.DataFrame(rows)
 
     def fit_predict_with_profile(
@@ -543,9 +626,11 @@ class ClusteringEngine(BaseOmniForgeModel):
                 k_max=k_max,
                 algorithm=auto_algo,
                 scaler=self.scaler_type,
+                feature_weights=self.feature_weights,
                 random_seed=self.random_seed,
             )
-            self.n_clusters = int(auto_res["best_k"])
+            if auto_res["best_k"] is not None:
+                self.n_clusters = int(auto_res["best_k"])
             k_curve = list(auto_res["curve"])
 
         X_sub = df[cols].copy()
@@ -555,12 +640,7 @@ class ClusteringEngine(BaseOmniForgeModel):
         self._labels_ = labels
         self.is_fitted_ = True
 
-        # Internal validity metrics computed on non-noise points when noise exists
-        non_noise_mask = labels != -1
-        if int(np.sum(non_noise_mask)) >= 3 and len(np.unique(labels[non_noise_mask])) >= 2:
-            metrics = MetricsEvaluator.clustering_metrics(X_s[non_noise_mask], labels[non_noise_mask])
-        else:
-            metrics = MetricsEvaluator.clustering_metrics(X_s, labels)
+        metrics = MetricsEvaluator.clustering_metrics(X_s, labels, max_silhouette_samples=SILHOUETTE_SAMPLE_LIMIT)
 
         if hasattr(self._estimator, "inertia_"):
             metrics["inertia"] = round(float(self._estimator.inertia_), 4)
@@ -573,8 +653,12 @@ class ClusteringEngine(BaseOmniForgeModel):
         unique_clusters = sorted(int(c) for c in np.unique(labels) if c != -1)
         n_found = len(unique_clusters)
 
-        # 2D PCA projection for visualization
-        if X_s.shape[1] >= 2 and len(X_s) >= 2:
+        # 2D PCA is a display projection, not the validity-metric geometry.
+        exp_var: tuple[float | None, float | None]
+        if not np.any(np.ptp(X_s, axis=0) > 0):
+            coords = np.zeros((len(X_s), 2))
+            exp_var = (None, None)
+        elif X_s.shape[1] >= 2 and len(X_s) >= 2:
             pca = PCA(n_components=2, random_state=self.random_seed)
             coords = pca.fit_transform(X_s)
             exp_var = (round(float(pca.explained_variance_ratio_[0]) * 100.0, 2), round(float(pca.explained_variance_ratio_[1]) * 100.0, 2))
@@ -626,11 +710,13 @@ class ClusteringEngine(BaseOmniForgeModel):
                 grps = [g for g in grps if len(g) >= 2]
                 if len(grps) >= 2:
                     f_stat, p_val = stats.f_oneway(*grps)
+                    if not np.isfinite(f_stat) or not np.isfinite(p_val):
+                        continue
                     sep_tests.append(
                         {
                             "Feature": c,
-                            "ANOVA F-Statistic": round(float(np.nan_to_num(f_stat, nan=0.0)), 4),
-                            "p-value (Sig)": round(float(np.nan_to_num(p_val, nan=1.0)), 6),
+                            "ANOVA F-Statistic": round(float(f_stat), 4),
+                            "p-value (Sig)": round(float(p_val), 6),
                             "Separates Clusters?": "Yes (p < 0.05)" if float(p_val) < 0.05 else "No",
                         }
                     )
@@ -652,6 +738,22 @@ class ClusteringEngine(BaseOmniForgeModel):
             pca_explained_variance=exp_var,
             k_selection_curve=k_curve,
             probabilities=probs,
+            validation_evidence={
+                "fit_rows": len(labels), "assigned_rows": len(labels) - noise_count,
+                "assigned_coverage": (len(labels) - noise_count) / len(labels),
+                "silhouette_rows": min(len(labels) - noise_count, SILHOUETTE_SAMPLE_LIMIT) if metrics["silhouette"] is not None else 0,
+                "rank_eligible": metrics["silhouette"] is not None,
+                "unavailable_reason": None if metrics["silhouette"] is not None else "Assigned rows require metric variation and between two and n−1 clusters.",
+            },
+            geometry={
+                "distance": "euclidean", "numeric_scaler": self.scaler_type,
+                "categorical_encoding": "equal_weight_level_mismatch",
+                "categorical_features": list(self._geometry_categories_),
+                "feature_weights": self._geometry_weights_,
+                "missing_numeric": "training_median_or_zero_if_unobserved",
+                "missing_categorical": "separate_level",
+                "unseen_categorical": "shared_unseen_level",
+            },
         )
 
     @staticmethod

@@ -2,12 +2,13 @@
 
 Offline-first implementation: every route works without network access or GPU.
 Optional deep backends (transformers / sentence-transformers / torch / open_clip / timm)
-are probed and used only when installed; otherwise calibrated native fallbacks run.
+are probed and used only when installed; otherwise native statistical or heuristic fallbacks run.
 """
 
 from __future__ import annotations
 
 import io
+from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
@@ -18,7 +19,7 @@ from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Uploa
 
 from omniforge.api.auth import require_permission
 from omniforge.api.studios.schemas import GraphReq, NLPReq, RecommendReq, SurvivalReq, TwinControlReq
-from omniforge.core.exceptions import DataValidationError
+from omniforge.core.exceptions import DataValidationError, ModelError
 from omniforge.simulation import ClosedLoopMPCController, build_default_twin
 
 router: APIRouter = APIRouter(tags=["workbench-s09"])
@@ -188,17 +189,20 @@ def s09_nlp(req: NLPReq, x_session_id: str | None = Header(default="default")) -
     state = wb.get_session_state(sid)
 
     text_source = "provided_text" if any(text.strip() for text in req.custom_texts) else "example"
+    observed_count = sum(bool(text.strip()) for text in req.custom_texts) or len(_DEFAULT_NLP_TEXTS)
     if req.text_col is not None:
         active = wb.get_analysis_dataframe(state, wb._require_df(state))
         if req.text_col not in active:
             raise HTTPException(status_code=400, detail="The selected text column is outside the active study columns.")
         observed = active[req.text_col].dropna().astype(str).str.strip()
-        texts = observed.loc[observed.ne("")].head(500).tolist()
+        observed = observed.loc[observed.ne("")]
+        observed_count = len(observed)
+        texts = observed.head(500).tolist()
         if not texts:
             raise HTTPException(status_code=400, detail="The selected text column has no observed text.")
         text_source = "active_dataset"
     else:
-        texts = _clean_texts(req.custom_texts)
+        texts = _clean_texts(req.custom_texts)[:500]
     labels = _clean_labels(req.candidate_labels)
     question = (req.question or "").strip() or _DEFAULT_QUESTION
     query = (req.query or "").strip() or question
@@ -216,7 +220,7 @@ def s09_nlp(req: NLPReq, x_session_id: str | None = Header(default="default")) -
         return suite.semantic_search(query, texts)
 
     def _emotions() -> Any:
-        return suite.detect_emotions_and_aspects(texts)
+        return suite.detect_emotions_and_aspects(texts, aspects=req.aspects or None)
 
     def _pii() -> Any:
         return suite.screen_toxicity_and_pii(texts)
@@ -235,37 +239,50 @@ def s09_nlp(req: NLPReq, x_session_id: str | None = Header(default="default")) -
         "text_source": text_source,
         "text_column": req.text_col,
         "backends": _nlp_backends(),
+        "input_scope": {
+            "source": text_source, "observed_documents": observed_count, "document_limit": 500,
+            "excluded_by_limit": observed_count - len(texts),
+            "qa_context_source": "provided_context" if req.context.strip() else text_source,
+        },
+        "pretrained_requested": req.use_pretrained,
     }
 
-    if task == "overview":
-        # Every sub-analysis is isolated: one failure must not take down the suite.
-        result["zero_shot"] = _safe("zero_shot", _zero_shot, [])
-        result["qa"] = _safe("qa", _qa, {})
-        result["semantic_search"] = _safe("semantic_search", _search, [])
-        result["emotions"] = _safe("emotions", _emotions, [])
-        result["pii_toxicity"] = _safe("pii_toxicity", _pii, [])
-        result["topics"] = _safe("topics", _topics, [])
-        result["cluster"] = _safe("cluster", _cluster, {})
-        result["language"] = _safe("language", lambda: suite.detect_language(texts), [])
-    elif task == "zero_shot":
-        result["zero_shot"] = _safe("zero_shot", _zero_shot, [])
-    elif task == "qa":
-        result["qa"] = _safe("qa", _qa, {})
-    elif task == "semantic_search":
-        result["semantic_search"] = _safe("semantic_search", _search, [])
-    elif task == "emotions":
-        result["emotions"] = _safe("emotions", _emotions, [])
-    elif task == "pii_toxicity":
-        result["pii_toxicity"] = _safe("pii_toxicity", _pii, [])
-    elif task == "topics":
-        result["topics"] = _safe("topics", _topics, [])
-    elif task == "cluster":
-        result["cluster"] = _safe("cluster", _cluster, {})
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unknown NLP task '{task}'. Expected one of: overview, zero_shot, qa, semantic_search, emotions, pii_toxicity, topics, cluster.",
+    tasks: dict[str, tuple[Callable[[], Any], list[Any] | dict[str, Any], str | None]] = {
+        "zero_shot": (_zero_shot, [], None),
+        "qa": (_qa, {}, None),
+        "semantic_search": (_search, [], None),
+        "emotions": (_emotions, [], "native_emotion_lexicon"),
+        "pii_toxicity": (_pii, [], "native_regex_and_toxicity_lexicon"),
+        "topics": (_topics, [], "sklearn_lda"),
+        "cluster": (_cluster, {}, None),
+        "language": (lambda: suite.detect_language(texts), [], "native_script_and_stopword_heuristic"),
+    }
+    if task != "overview" and task not in tasks:
+        raise HTTPException(status_code=400, detail=f"Unknown NLP task '{task}'. Expected one of: overview, {', '.join(tasks)}.")
+    evidence = {}
+    for section in tasks if task == "overview" else [task]:
+        fn, empty, static_backend = tasks[section]
+        output = _safe(section, fn, empty)
+        if isinstance(output, dict) and "error" in output:
+            reason = "This analysis could not be evaluated."
+            output = empty
+        else:
+            reason = "No supported result was produced."
+        result[section] = output
+        rows = output if isinstance(output, list) else [output]
+        active_backends = sorted({row["backend"] for row in rows if isinstance(row, dict) and row.get("backend") not in (None, "none")})
+        if output and static_backend:
+            active_backends = [static_backend]
+        available = bool(active_backends) and any(
+            isinstance(row, dict) and row.get("status") != "unavailable" for row in rows
         )
+        pretrained = any(name.startswith(("transformers_", "sentence_transformers")) for name in active_backends)
+        evidence[section] = {
+            "status": "available" if available else "unavailable", "reason": None if available else reason,
+            "executed_backends": active_backends, "pretrained_weights_loaded": pretrained,
+            "score_basis": "pretrained_model_score" if pretrained else "heuristic_or_statistical_score" if available else None,
+        }
+    result["task_evidence"] = evidence
 
     wb.record_lineage(state, "Studio 09 NLP", f"Ran NLP task '{task}' on {len(texts)} document(s)", "Backends: native/optional probed")
     payload: dict[str, Any] = wb._cache_and_respond(state, sid, "s09_nlp", result)
@@ -494,7 +511,35 @@ def s09_graph(req: GraphReq, x_session_id: str | None = Header(default="default"
     df = wb.get_analysis_dataframe(state, wb._require_df(state))
 
     suite = _graph_suite()
+    method = req.link_method.strip().lower()
+    operator = req.edge_operator.strip().lower()
+    if method not in suite.TOPOLOGICAL_METHODS or operator not in {"hadamard", "average", "l1", "l2"}:
+        raise HTTPException(status_code=400, detail="Choose a supported link method and edge operator.")
+    clock = req.link_time_col
+    if clock is not None and (clock not in df or not req.source_col or not req.target_col or clock in {req.source_col, req.target_col}):
+        raise HTTPException(status_code=400, detail="Select explicit edge columns and a distinct active link timestamp column.")
     graph, graph_meta = _build_graph(df, req.source_col, req.target_col)
+    if graph.number_of_nodes() > 1000:
+        raise HTTPException(status_code=400, detail="Graph analysis supports at most 1000 nodes because the models use dense matrices.")
+    if clock is not None:
+        edge_rows = df[[req.source_col, req.target_col, clock]].dropna(subset=[req.source_col, req.target_col])
+        numeric = pd.to_numeric(edge_rows[clock], errors="coerce")
+        if pd.api.types.is_datetime64_any_dtype(edge_rows[clock]):
+            times = pd.to_datetime(edge_rows[clock], utc=True)
+        elif np.isfinite(numeric).all():
+            times = numeric
+        elif not numeric.notna().any():
+            times = pd.to_datetime(edge_rows[clock], format="mixed", errors="coerce", utc=True)
+        else:
+            raise HTTPException(status_code=400, detail="Link timestamps must use a single numeric or calendar format.")
+        for (u, v), timestamp in zip(edge_rows.iloc[:, :2].itertuples(index=False, name=None), times, strict=True):
+            u, v = str(u).strip(), str(v).strip()
+            if not graph.has_edge(u, v):
+                continue
+            if pd.isna(timestamp) or isinstance(timestamp, (bool, np.bool_)):
+                raise HTTPException(status_code=400, detail="Every usable edge row needs a valid link timestamp.")
+            graph.edges[u, v]["link_time"] = min(graph.edges[u, v].get("link_time", timestamp), timestamp)
+        graph_meta["link_time_column"] = clock
     undir = graph.to_undirected()
     undir.remove_edges_from(nx.selfloop_edges(undir))
 
@@ -518,18 +563,17 @@ def s09_graph(req: GraphReq, x_session_id: str | None = Header(default="default"
 
     visualization = _graph_visualization(undir, communities)
 
-    method = (req.link_method or "ensemble_rrf").strip().lower()
     topological_links = suite.predict_links_advanced(undir, method=method, top_k=req.top_k)
 
     supervised: dict[str, Any]
     if req.run_supervised:
         try:
-            supervised = suite.train_supervised_link_predictor(undir, edge_operator=(req.edge_operator or "hadamard").lower(), classifier="rf", top_k=req.top_k)
+            supervised = suite.train_supervised_link_predictor(undir, edge_operator=operator, classifier="rf", top_k=req.top_k, chronological=clock is not None)
             supervised["available"] = True
         except Exception as exc:
             supervised = {
                 "available": False,
-                "reason": f"Model fitting could not be completed ({type(exc).__name__}).",
+                "reason": str(exc) if isinstance(exc, ModelError) else f"Model fitting could not be completed ({type(exc).__name__}).",
                 "metrics": {"roc_auc": None, "average_precision": None, "edge_operator": (req.edge_operator or "hadamard").lower(), "classifier": "rf"},
                 "top_predictions": [],
             }
@@ -539,12 +583,14 @@ def s09_graph(req: GraphReq, x_session_id: str | None = Header(default="default"
     neural: dict[str, Any]
     if req.run_neural_gae:
         try:
-            neural = suite.predict_links_neural_gae(undir, variational=True, embedding_dim=16, epochs=40, top_k=req.top_k)
-            neural["available"] = True
+            neural = suite.predict_links_neural_gae(undir, variational=True, embedding_dim=16, epochs=40, top_k=req.top_k, chronological=clock is not None)
+            neural["available"] = neural["metrics"]["roc_auc"] is not None
+            if not neural["available"]:
+                neural["reason"] = neural["evaluation_scope"]["reason"]
         except Exception as exc:
             neural = {
                 "available": False,
-                "reason": f"Model fitting could not be completed ({type(exc).__name__}).",
+                "reason": str(exc) if isinstance(exc, ModelError) else f"Model fitting could not be completed ({type(exc).__name__}).",
                 "metrics": {"roc_auc": None, "average_precision": None},
                 "top_predictions": [],
             }
@@ -556,12 +602,13 @@ def s09_graph(req: GraphReq, x_session_id: str | None = Header(default="default"
         "structure": structure,
         "visualization": visualization,
         "topological_links": topological_links,
+        "topological_candidate_scope": suite.topological_candidate_scope(undir),
         "supervised_link_prediction": supervised,
         "neural_gae_link_prediction": neural,
         "centrality": centrality,
         "community": community_payload,
         "link_method": method,
-        "edge_operator": (req.edge_operator or "hadamard").lower(),
+        "edge_operator": operator,
         "n_topological_links": len(topological_links),
     }
     wb.record_lineage(state, "Studio 09 Graph", f"Graph link prediction ({method}) on {undir.number_of_nodes()} nodes / {undir.number_of_edges()} edges", f"Strategy={graph_meta.get('strategy')}")
@@ -708,12 +755,20 @@ def s09_recommend(req: RecommendReq, x_session_id: str | None = Header(default="
             "strategy": "fitted_item_recommender",
             "n_rows": len(interactions),
             "n_features": len(keys),
+            "evidence": {
+                "source": "active_analysis_frame", "score_basis": "item_affinity" if item_results else None,
+                "status": "available" if item_results else "unavailable",
+                "reason": None if item_results else "No unseen items were available for this user.",
+            },
             "recommendations": [
                 {"item": row["item_id"], "category": "catalog_item", "score": row["score"], "reason": row["strategy"], "rank": index}
                 for index, row in enumerate(item_results, start=1)
             ],
         })
         return item_payload
+    has_source_df = isinstance(df, pd.DataFrame) and not df.empty
+    if isinstance(df, pd.DataFrame):
+        df = wb.get_analysis_dataframe(state, df)
     has_df = isinstance(df, pd.DataFrame) and not df.empty
     target = None
     if has_df:
@@ -729,8 +784,8 @@ def s09_recommend(req: RecommendReq, x_session_id: str | None = Header(default="
         n_rows, n_features = int(df.shape[0]), int(df.shape[1])
     else:
         profile = {"n_rows": 0, "n_cols": 0, "n_numeric": 0, "n_categorical": 0, "task_type": None}
-        recommendations = _algorithm_catalog({**profile, "n_rows": 500, "n_cols": 12})
-        strategy = "hybrid_rules_prior_no_dataset"
+        recommendations = [] if has_source_df else _algorithm_catalog({**profile, "n_rows": 500, "n_cols": 12})
+        strategy = "unavailable_empty_analysis_scope" if has_source_df else "hybrid_rules_prior_no_dataset"
         n_rows, n_features = 0, 0
 
     recommendations.sort(key=lambda r: float(r["score"]), reverse=True)
@@ -742,6 +797,12 @@ def s09_recommend(req: RecommendReq, x_session_id: str | None = Header(default="
         "recommendations": recommendations,
         "strategy": strategy,
         "task_type": profile.get("task_type"),
+        "evidence": {
+            "source": "active_analysis_frame" if has_source_df else "example_profile",
+            "score_basis": "heuristic_suitability_or_feature_association" if recommendations else None,
+            "status": "available" if recommendations else "unavailable",
+            "reason": None if recommendations else "No study columns are available for algorithm guidance.",
+        },
         "n_rows": n_rows,
         "n_features": n_features,
         "target": target,

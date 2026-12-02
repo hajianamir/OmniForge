@@ -147,7 +147,9 @@ def test_causal_and_portfolio_integrity_reaches_rest_and_workbench() -> None:
         csv = pd.DataFrame(records).to_csv(index=False)
         upload = client.post("/api/workbench/s01/upload", files={"file": ("causal.csv", csv, "text/csv")})
         assert upload.status_code == 200, upload.text
-        causal = client.post("/api/workbench/s08/causal", json={"treatment_col": "t", "outcome_col": "y", "method": "ipw"})
+        causal = client.post(
+            "/api/workbench/s08/causal", json={"treatment_col": "t", "outcome_col": "y", "method": "ipw", "confounders": []},
+        )
         assert causal.status_code == 400, causal.text
         assert causal.json()["error_code"] == "OmniForge-CAUS-001"
 
@@ -159,7 +161,9 @@ def test_causal_and_portfolio_integrity_reaches_rest_and_workbench() -> None:
         prices = b"asset_a,asset_b\n1,4\n2,8\n4,16\n8,32\n"
         upload = client.post("/api/workbench/s01/upload", files={"file": ("prices.csv", prices, "text/csv")})
         assert upload.status_code == 200, upload.text
-        response = client.post("/api/workbench/s08/optimize", json={"asset_cols": ["asset_a", "asset_b"]})
+        response = client.post("/api/workbench/s08/optimize", json={
+            "asset_cols": ["asset_a", "asset_b"], "input_mode": "prices", "order": "row_order",
+        })
         assert response.status_code == 200, response.text
         portfolio = response.json()["optimization"]
         assert portfolio["details"]["volatility"] == 0.0

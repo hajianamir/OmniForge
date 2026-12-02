@@ -451,7 +451,9 @@ def test_messy_excel_workbook_produces_charts_across_studios() -> None:
     assert len(d04["correlation_matrix"]["columns"]) >= 3
 
     # Studio 08: optimize & simulate cache keys + histogram
-    r08_opt = client.post("/api/workbench/s08/optimize", headers=headers, json={})
+    r08_opt = client.post("/api/workbench/s08/optimize", headers=headers, json={
+        "asset_cols": ["Revenue_USD", "Operating_Cost"], "input_mode": "prices", "order": "row_order",
+    })
     assert r08_opt.status_code == 200, r08_opt.text
     assert "s08_optimize" in r08_opt.json()["state"]["cached_result_keys"]
     assert r08_opt.json()["optimization"]["solution"]

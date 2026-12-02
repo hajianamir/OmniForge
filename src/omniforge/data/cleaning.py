@@ -1181,24 +1181,27 @@ def cleaning_distortion_audit(raw_df: pd.DataFrame, cleaned_df: pd.DataFrame) ->
         for c in raw_df.select_dtypes(include=[np.number]).columns
         if c in cleaned_df.columns and pd.api.types.is_numeric_dtype(cleaned_df[c])
     ]
-    per_col: dict[str, dict[str, float]] = {}
+    per_col: dict[str, dict[str, Any]] = {}
     for col in shared_num:
-        r = pd.to_numeric(raw_df[col], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
-        c = pd.to_numeric(cleaned_df[col], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
-        if len(r) < 5 or len(c) < 5:
-            continue
-        ks = stats.ks_2samp(r, c)
-        w_dist = float(stats.wasserstein_distance(r, c))
-        per_col[col] = {
-            "ks_stat": round(float(ks.statistic), 6),
-            "ks_pvalue": round(float(ks.pvalue), 6),
-            "wasserstein": round(w_dist, 6),
-            "median_shift": round(float(np.median(c) - np.median(r)), 6),
-        }
+        r = raw_df[col].to_numpy(dtype=float, na_value=np.nan)
+        c = cleaned_df[col].to_numpy(dtype=float, na_value=np.nan)
+        r, c = np.sort(r[np.isfinite(r)]), np.sort(c[np.isfinite(c)])
+        result: dict[str, Any] = {"raw_finite_rows": len(r), "cleaned_finite_rows": len(c)}
+        if len(r) and len(c):
+            points = np.union1d(r, c)
+            distance = np.max(np.abs(r.searchsorted(points, side="right") / len(r)
+                                    - c.searchsorted(points, side="right") / len(c)))
+            result.update(ks_stat=float(distance), wasserstein=float(stats.wasserstein_distance(r, c)),
+                          median_shift=float(np.median(c) - np.median(r)))
+        else:
+            result.update(ks_stat=None, wasserstein=None, median_shift=None)
+        per_col[col] = result
     return {
-        "columns_audited": len(per_col),
+        "columns_audited": sum(row["ks_stat"] is not None for row in per_col.values()),
         "per_column": per_col,
-        "high_distortion_columns": [k for k, v in per_col.items() if v["ks_pvalue"] < 0.01],
+        "interpretation": "Descriptive marginal changes between the source and cleaned cohorts. "
+                          "Wasserstein distance and median shift use the supplied column units.",
+        "raw_rows": len(raw_df), "cleaned_rows": len(cleaned_df),
     }
 
 

@@ -49,6 +49,7 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
   const [linkMethod, setLinkMethod] = useState('ensemble_rrf');
   const [graphSource, setGraphSource] = useState('');
   const [graphTarget, setGraphTarget] = useState('');
+  const [graphClock, setGraphClock] = useState('');
   const [edgeOp, setEdgeOp] = useState('hadamard');
   const graphRes = studioCache.s09_graph ?? null;
 
@@ -109,6 +110,7 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
       setStudioResult('s09_graph', await apiPost<GraphResponse>('/api/workbench/s09/graph', {
         source_col: source || null,
         target_col: target || null,
+        link_time_col: source && target && graphClock !== source && graphClock !== target && studyColumns.includes(graphClock) ? graphClock : null,
         link_method: linkMethod,
         edge_operator: edgeOp,
         run_supervised: true,
@@ -144,7 +146,7 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
         <div className="card">
           <div className="row" style={{ marginBottom: 10 }}>
             {(backends?.nlp || []).map((b) => (
-              <span key={b.id} className={`badge ${b.available ? 'badge-green' : ''}`}>{b.id}: {b.available ? (b.version || 'ON') : 'optional'}</span>
+              <span key={b.id} className={`badge ${b.available ? 'badge-green' : ''}`}>{b.id}: {b.available ? (b.version || 'installed') : 'unavailable'}</span>
             ))}
           </div>
           <div className="row" style={{ marginBottom: 10 }}>
@@ -177,6 +179,11 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
           {nlpRes && (
             <div style={{ marginTop: 12 }}>
               {nlpRes.text_source === 'example' && <p>Results use the built-in example documents.</p>}
+              {Boolean(nlpRes.input_scope?.excluded_by_limit) && <p>Analyzed the first {nlpRes.input_scope?.document_limit} observed documents.</p>}
+              {nlpRes.task_evidence && <SimpleTable rows={Object.entries(nlpRes.task_evidence).map(([task, evidence]) => ({
+                task, status: evidence.status, backend: evidence.executed_backends.join(', '),
+                pretrained_weights: evidence.pretrained_weights_loaded ? 'Loaded' : 'None', reason: evidence.reason,
+              }))} />}
               {(() => {
                 const zsRows = Array.isArray(nlpRes.zero_shot) ? (nlpRes.zero_shot as Array<Record<string, unknown>>) : [];
                 const firstScores = zsRows[0]?.scores;
@@ -188,7 +195,7 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
                     : [];
                 return zsItems.length > 0 ? (
                   <div style={{ marginBottom: 12 }}>
-                    <BarChartSVG title="Zero-Shot Topic / Intent Confidence (Doc #1)" horizontal items={zsItems} />
+                    <BarChartSVG title="Zero-Shot Label Scores (Doc #1)" horizontal items={zsItems} />
                   </div>
                 ) : null;
               })()}
@@ -249,6 +256,12 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
                 {studyColumns.map((col) => <option key={col} disabled={col === source}>{col}</option>)}
               </select>
             </label>
+            {source && target && <label className="field">Link timestamp
+              <select value={graphClock === source || graphClock === target || !studyColumns.includes(graphClock) ? '' : graphClock} onChange={(e) => setGraphClock(e.target.value)}>
+                <option value="">Random edge validation</option>
+                {studyColumns.filter((col) => col !== source && col !== target).map((col) => <option key={col}>{col}</option>)}
+              </select>
+            </label>}
             <label className="field">Topological Link Scorer
               <select value={linkMethod} onChange={(e) => setLinkMethod(e.target.value)}>
                 <option value="ensemble_rrf">RRF Multi-Method Ensemble</option>
@@ -283,6 +296,13 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
                 <div className="kpi-card"><div className="kpi-label">Neural VGAE ROC-AUC</div><div className="kpi-value">{graphRes.neural_gae_link_prediction?.metrics?.roc_auc?.toFixed(4) ?? 'Unavailable'}</div></div>
                 <div className="kpi-card"><div className="kpi-label">Max K-Core / Bridges</div><div className="kpi-value">{graphRes.structure?.max_k_core} / {graphRes.structure?.n_bridges}</div></div>
               </div>
+              <p>Link scores rank candidate non-edges. ROC-AUC uses held-out edges and sampled non-edges.</p>
+              {graphRes.topological_candidate_scope && <p>Topological scores cover {graphRes.topological_candidate_scope.candidates_scored} of {graphRes.topological_candidate_scope.total_non_edges} non-edges.</p>}
+              {([['Supervised', graphRes.supervised_link_prediction], ['Neural', graphRes.neural_gae_link_prediction]] as const).map(([label, analysis]) => {
+                const scope = analysis?.evaluation_scope;
+                return scope ? <p key={label}>{label} validation used {scope.positive_holdout} edges and {scope.negative_holdout} non-edges. {scope.holdout_start ? `Chronological holdout starts at ${scope.holdout_start}.` : 'Random edge holdout.'}</p>
+                  : analysis?.reason ? <p key={label}>{label} validation unavailable. {analysis.reason}</p> : null;
+              })}
               <NetworkGraphSVG
                 nodes={graphRes.visualization?.nodes || []}
                 edges={graphRes.visualization?.edges || []}
@@ -344,6 +364,8 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
           }}>{recMode === 'items' ? 'Recommend Items' : 'Show Algorithm Guidance'}</button>
           {recRes && (
             <div style={{ marginTop: 12 }}>
+              {recRes.evidence?.source === 'example_profile' && <p>Algorithm guidance uses a built-in example profile.</p>}
+              {recRes.evidence?.reason && <p role="status">{recRes.evidence.reason}</p>}
               {(recRes.recommendations?.length ?? 0) > 0 && (
                 <div style={{ marginBottom: 12 }}>
                   <BarChartSVG
@@ -575,6 +597,9 @@ export const Studio11MLOps: React.FC<StudioProps> = ({ ws, studioCache, setStudi
           }}>Run Drift Detection</button>
           {driftRes && (
             <div style={{ marginTop: 12 }}>
+              {driftRes.cohorts && (
+                <p>Retrospective comparison in dataset order. The first {driftRes.cohorts.reference_rows} complete rows form the reference and the next {driftRes.cohorts.current_rows} form the comparison. Excluded rows with missing or nonfinite values: {driftRes.cohorts.excluded_nonfinite_rows}. Predictors: {driftRes.cohorts.predictors.join(', ') || 'none'}. Outcomes: {driftRes.cohorts.outcomes.join(', ') || 'none'}.</p>
+              )}
               {Array.isArray(driftRes.features) && driftRes.features.length > 0 && (
                 <div style={{ marginBottom: 12 }}>
                   <BarChartSVG

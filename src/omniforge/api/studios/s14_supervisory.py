@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import io
 import math
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Response, UploadFile
+from fastapi.responses import StreamingResponse
 
 from omniforge.api.auth import require_permission
 from omniforge.api.studios.root_cause import analyze_study_cohorts
@@ -102,7 +104,7 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
     scope_targets = tuple(targets)
     scope_exclusions = tuple(_wb().get_excluded_columns(state, active_df))
     target = req.target if req.target is not None else (targets[0] if len(targets) == 1 else None)
-    if target is None or target not in df.columns:
+    if target is None or target not in targets or target not in df.columns:
         raise HTTPException(status_code=400, detail="Select one target from the active study before training.")
     train_df, test_df, lock = _wb().get_active_split_frames(state, active_df)
     train_df = train_df.loc[:, df.columns].dropna(subset=[target])
@@ -113,6 +115,8 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
         raise HTTPException(status_code=400, detail="Supervisory quick-train requires four training rows and two test rows.")
     task = _wb()._infer_task(train_df[target])
     is_clf = task in (TaskType.BINARY_CLASSIFICATION, TaskType.MULTICLASS_CLASSIFICATION)
+    if req.method == "logistic" and not is_clf:
+        raise HTTPException(status_code=422, detail="Logistic quick training requires a classification outcome.")
     split_source = "split_lock"
     if test_df is None:
         from sklearn.model_selection import train_test_split
@@ -155,23 +159,23 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
     from sklearn.metrics import f1_score, r2_score
     from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
-    m_key = req.method.lower()
-    if m_key == "ridge":
+    m_key = req.method
+    if m_key in ("ridge", "logistic"):
         model = LogisticRegression(max_iter=600) if is_clf else Ridge(alpha=1.0)
         label = "Linear Baseline (Logistic)" if is_clf else "Linear Baseline (Ridge)"
         family = "Baseline"
     elif m_key == "decision_stump":
-        model = DecisionTreeClassifier(max_depth=4, random_state=42) if is_clf else DecisionTreeRegressor(max_depth=4, random_state=42)
-        label = "Decision Tree Baseline"
+        model = DecisionTreeClassifier(max_depth=1, random_state=42) if is_clf else DecisionTreeRegressor(max_depth=1, random_state=42)
+        label = "Decision Stump Baseline"
         family = "Baseline"
     elif m_key == "random_forest":
         model = RandomForestClassifier(n_estimators=80, random_state=42) if is_clf else RandomForestRegressor(n_estimators=80, random_state=42)
         label = "Random Forest"
-        family = "AutoML"
+        family = "Tree Ensemble"
     elif m_key == "gradient_boosting":
         model = GradientBoostingClassifier(random_state=42) if is_clf else GradientBoostingRegressor(random_state=42)
         label = "Gradient Boosting"
-        family = "AutoML"
+        family = "Tree Ensemble"
     elif m_key == "gam_spline":
         model = PenalizedSplineGAMModel(task_type=task)
         label = "Penalized B-Spline GAM (Non-Parametric)"
@@ -192,10 +196,12 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
         model = FTTransformerModel(d_model=24, n_heads=4, n_layers=2, epochs=req.epochs, task_type=task, track_carbon=False)
         label = "FT-Transformer Neural Network"
         family = "Deep Learning"
-    else:
+    elif m_key == "mlp":
         model = MLPModel(hidden_dims=(64, 32), epochs=req.epochs, task_type=task, track_carbon=False)
         label = "MLP Neural Network"
         family = "Deep Learning"
+    else:
+        raise HTTPException(status_code=422, detail="Select a supported quick-training method.")
 
     model.fit(X_tr, y_tr)
     preds = model.predict(X_te)
@@ -252,6 +258,8 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
     return to_json_object(
         {
             "trained_model": label,
+            "method": m_key,
+            "training_mode": "single_model_quick_fit",
             "family": family,
             "metric": metric_name,
             "score": round(score, 4),
@@ -482,6 +490,8 @@ def s14_evaluate_single(req: SupervisorySingleReq, x_session_id: str | None = He
     sid = _wb()._sid(x_session_id)
     state = get_session_state(sid)
     rec = dict(req.record)
+    if any(not pd.api.types.is_scalar(value) for value in rec.values()) or not pd.api.types.is_scalar(req.actual_value):
+        raise HTTPException(status_code=422, detail="Operational inputs and the observed outcome must be scalar.")
     actual_col = req.actual_col
     if req.actual_value is not None:
         actual_col = actual_col or "__actual__"
@@ -518,24 +528,48 @@ def s14_root_cause(
 
 
 @router.get("/s14/export/{fmt}", dependencies=[Depends(require_permission("report:generate"))])
-def s14_export_results(fmt: str, x_session_id: str | None = Header(default="default")) -> Response:
+def s14_export_results(
+    fmt: str, x_session_id: str | None = Header(default="default"), evaluation_id: str | None = None,
+) -> Response:
+    fmt = fmt.lower()
+    if fmt not in {"csv", "xlsx"}:
+        raise HTTPException(status_code=400, detail="Select CSV or XLSX for a supervisory export.")
     state = get_session_state(_wb()._sid(x_session_id))
     res_df = state.get("uap_supervisory_scored_df")
     if not isinstance(res_df, pd.DataFrame) or res_df.empty:
         raise HTTPException(status_code=400, detail="Run a supervisory evaluation first before exporting.")
-    res_df = sanitize_spreadsheet_frame(res_df)
-    if fmt.lower() == "xlsx":
+    result = state.get("uap_supervisory_result") or {}
+    current_id = result.get("evaluation_id")
+    row_counts = result.get("row_counts") or {}
+    if not current_id or current_id != res_df.attrs.get("evaluation_id") or row_counts.get("export_rows") != len(res_df):
+        raise HTTPException(status_code=409, detail="Run a new supervisory evaluation to export the full scored batch.")
+    if evaluation_id is not None and evaluation_id != current_id:
+        raise HTTPException(status_code=409, detail="The displayed evaluation has changed. Refresh the result before exporting.")
+    headers = {
+        "Content-Disposition": f'attachment; filename="omniforge_supervisory_evaluation.{fmt}"',
+        "X-OmniForge-Evaluation-ID": current_id,
+        "X-OmniForge-Export-Rows": str(len(res_df)),
+    }
+    if fmt == "xlsx":
         buf = io.BytesIO()
-        res_df.to_excel(buf, index=False)
+        # Keep one header row in each sheet and carry all rows across sheet boundaries.
+        sheet_rows = 1_048_575
+        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+            for sheet_index, start in enumerate(range(0, len(res_df), sheet_rows), start=1):
+                sheet = sanitize_spreadsheet_frame(res_df.iloc[start:start + sheet_rows])
+                sheet.to_excel(writer, index=False, sheet_name=f"Scored {sheet_index}")
         return Response(
             content=buf.getvalue(),
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": 'attachment; filename="omniforge_supervisory_evaluation.xlsx"'},
+            headers=headers,
         )
-    return Response(
-        content=res_df.to_csv(index=False).encode("utf-8"),
-        media_type="text/csv",
-        headers={"Content-Disposition": 'attachment; filename="omniforge_supervisory_evaluation.csv"'},
-    )
+
+    def csv_chunks() -> Iterator[str]:
+        chunk_rows = 10_000
+        for start in range(0, len(res_df), chunk_rows):
+            chunk = sanitize_spreadsheet_frame(res_df.iloc[start:start + chunk_rows])
+            yield chunk.to_csv(index=False, header=start == 0)
+
+    return StreamingResponse(csv_chunks(), media_type="text/csv", headers=headers)
 
 

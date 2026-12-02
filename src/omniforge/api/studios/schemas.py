@@ -9,6 +9,7 @@ from pydantic_core import PydanticCustomError
 
 from omniforge.eda.diagnostics import EXECUTABLE_MODULES, CorrelationMethod, OutlierMethod, ParametricMode
 from omniforge.eda.statistics import MultipleTestingMethod, NormalityMethod
+from omniforge.models.time_series.deep_forecast import DeepForecastArchitecture
 
 
 class LoadSampleReq(BaseModel):
@@ -92,6 +93,7 @@ class ClusterReq(BaseModel):
     scaler: str = "standard"
     linkage: str = "ward"
     features: list[str] | None = None
+    feature_weights: dict[str, float] = Field(default_factory=dict)
 
 
 class ClusterCommitReq(BaseModel):
@@ -123,9 +125,15 @@ class MiningReq(BaseModel):
     min_lift: float = Field(default=1.1, ge=0.5, le=20.0)
     color_col: str | None = None
     target: str | None = None
+    positive_category: str | int | float | bool | None = None
+
+
+class AdvancedMiningReq(BaseModel):
+    positive_category: str | int | float | bool | None = None
 
 
 class DiagnosticsReq(BaseModel):
+    time_col: str | None = None
     baseline_significant_only: bool = False
     ignored_columns: list[str] = Field(default_factory=list)
     mode: Literal["all", "complete", "auto", "custom"] = "all"
@@ -156,11 +164,11 @@ class DiagnosticsReq(BaseModel):
 
 
 class HypothesisReq(BaseModel):
-    mode: str = "custom"  # custom | auto | complete
+    mode: Literal["custom", "auto", "complete"] = "custom"
     test_type: str = "welch_t"
     col_a: str | None = None
     col_b: str | None = None
-    alpha: float = 0.05
+    alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
 
 
 class FeatureEngReq(BaseModel):
@@ -231,17 +239,25 @@ class FairnessReq(BaseModel):
 class ForecastReq(BaseModel):
     target_col: str
     time_col: str | None = None
+    order: Literal["row_order", "time_column"] | None = None
     horizon: int = Field(default=14, ge=3, le=120)
-    deep_arch: str = "nbeats"  # nbeats | patchtst | tft | lstm
+    deep_arch: DeepForecastArchitecture = "nbeats"
     epochs: int = Field(default=30, ge=5, le=120)
+    confidence_level: float = Field(default=0.95, gt=0, lt=1)
     interval_calibration_origins: int = Field(default=0, ge=0, le=40)
     interval_evaluation_origins: int = Field(default=1, ge=1, le=12)
+
+    @model_validator(mode="after")
+    def validate_clock(self) -> Self:
+        if (not self.time_col and self.order != "row_order") or (self.time_col and self.order == "row_order"):
+            raise PydanticCustomError("invalid_forecast_clock", "Select a time column or explicitly choose row order.")
+        return self
 
 
 class CausalReq(BaseModel):
     treatment_col: str
     outcome_col: str
-    confounders: list[str] = Field(default_factory=list)
+    confounders: list[str] | None = None
     method: str = "aipw"
     instrument_col: str | None = None
     post_col: str | None = None
@@ -249,14 +265,20 @@ class CausalReq(BaseModel):
 
 
 class OptimizeReq(BaseModel):
-    asset_cols: list[str] = Field(default_factory=list)
-    risk_aversion: float = 2.0
+    asset_cols: list[str] = Field(min_length=2)
+    input_mode: Literal["prices", "returns"]
+    order: Literal["row_order", "time_column"]
+    time_col: str | None = None
+    input_return_unit: Literal["fraction", "percent"] | None = None
+    covariance_estimator: Literal["sample_covariance", "ledoit_wolf"] = "sample_covariance"
+    risk_aversion: float = Field(default=2.0, ge=0.0, allow_inf_nan=False)
 
 
 class SimulateReq(BaseModel):
     target_col: str
     n_simulations: int = Field(default=2000, ge=200, le=25000)
     horizon_steps: int = Field(default=12, ge=1, le=120)
+    seed: int = Field(default=42, ge=0, le=4294967295)
 
 
 class NLPReq(BaseModel):
@@ -274,6 +296,7 @@ class NLPReq(BaseModel):
 
 
 class GraphReq(BaseModel):
+    link_time_col: str | None = None
     source_col: str | None = None
     target_col: str | None = None
     link_method: str = "ensemble_rrf"
@@ -340,9 +363,19 @@ class ReportCompileReq(BaseModel):
 
 
 class SupervisoryQuickTrainReq(BaseModel):
-    method: str = "ridge"  # ridge | logistic | decision_stump | random_forest | gradient_boosting | tabnet | resnet_tabular | ft_transformer | mlp
+    method: Literal[
+        "ridge", "logistic", "decision_stump", "random_forest", "gradient_boosting", "gam_spline",
+        "nadaraya_watson", "tabnet", "resnet_tabular", "ft_transformer", "mlp",
+    ] = "ridge"
     target: str | None = None
     epochs: int = Field(default=15, ge=5, le=100)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_method(cls, values: Any) -> Any:
+        if isinstance(values, dict) and isinstance(values.get("method"), str):
+            return {**values, "method": values["method"].strip().lower()}
+        return values
 
 
 class SupervisoryTolBase(BaseModel):

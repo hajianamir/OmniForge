@@ -168,6 +168,8 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
         cleaning_report=state.get("uap_clean_report"),
         diagnostics_report=state.get("uap_diag_report"),
         decision_summary=state.get("uap_risk_report"),
+        optimization_result=state.get("uap_opt_result"),
+        simulation_result=state.get("uap_sim_result"),
         clustering_result=state.get("uap_clustering_result"),
         anomaly_meta=state.get("uap_anomaly_meta"),
         eda_report=state.get("uap_eda_report"),
@@ -286,14 +288,51 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
             raw_cl if isinstance(raw_cl, dict) else (to_json_object(raw_cl) if raw_cl is not None else fcr)
         )
         deep_fc = fcr.get("deep_forecast") or fcr.get("forecast") or []
+        execution = fcr.get("deep_execution") or {}
+        intervals = fcr.get("deep_intervals") or {}
+        comparison = fcr.get("comparison") or {}
+        time_axis = fcr.get("time_axis") or {}
         if req.include_tables and isinstance(deep_fc, list) and deep_fc:
-            tables["Deep Time-Series Forecast"] = deep_fc[: req.max_table_rows]
-        if not any(s.get("section_id") in ("decision_intelligence", "forecasting_causal") for s in sections):
-            fc_title = "Time-Series Forecasting Tournament"
-            fc_body = (
-                f"Executed classical + deep ({str(fcr.get('deep_arch', 'nbeats')).upper()}) forecasting tournament "
-                f"(champion: {cl_sum.get('champion_model', 'Ensemble')}, horizon={cl_sum.get('horizon', len(deep_fc))})."
+            interval_by_lead = {row["lead"]: row for row in intervals.get("by_lead", [])}
+            tables["Deep Time-Series Forecast"] = [
+                {**row, **interval_by_lead.get(row.get("step"), {})} for row in deep_fc[: req.max_table_rows]
+            ]
+            if comparison.get("by_lead"):
+                tables["Forecast Comparison by Lead"] = [
+                    {
+                        "lead": row["lead"], "paired_outcomes": row["paired_observed_outcomes"],
+                        "paired_intervals": row["paired_interval_outcomes"],
+                        **{f"{model}_{metric}": value for model in ("classical", "deep") for metric, value in row[model].items()},
+                    }
+                    for row in comparison["by_lead"][: req.max_table_rows]
+                ]
+        fc_title = "Time-Series Forecasts"
+        fc_body = (
+            f"The classical selection model was {cl_sum.get('champion_model', 'unrecorded')}. "
+            f"The executed deep architecture was {execution.get('executed_architecture', 'unrecorded')} "
+            f"using backend {execution.get('backend', 'unrecorded')}."
+        )
+        bullets = [
+            f"Forecast horizon {cl_sum.get('horizon', len(deep_fc))} steps",
+            f"Requested deep architecture {execution.get('requested_architecture', fcr.get('deep_arch', 'unrecorded'))}",
+        ]
+        if execution.get("fallback_reason"):
+            bullets.append(f"Fallback reason {execution['fallback_reason'].replace('_', ' ')}")
+        if time_axis:
+            bullets.append(f"Time basis {time_axis.get('column') or 'study row order'} · cadence {time_axis.get('cadence')}")
+        if intervals.get("quantile_levels"):
+            bullets.append(f"Deep quantile levels {', '.join(str(level) for level in intervals['quantile_levels'])}")
+        if comparison.get("status") == "evaluated":
+            bullets.append(
+                f"Common later evaluation used {comparison['scored_origins']} windows and "
+                f"{comparison['paired_observed_outcomes']} paired outcomes."
             )
+        elif comparison:
+            bullets.append(f"Common later evaluation unavailable ({comparison['status'].replace('_', ' ')}).")
+        decision = next((s for s in sections if s.get("section_id") in ("decision_intelligence", "forecasting_causal")), None)
+        if decision is not None:
+            decision["bullets"] = [*decision.get("bullets", []), fc_body, *bullets]
+        else:
             sections.append(
                 {
                     "section_id": "decision_intelligence",
@@ -302,10 +341,7 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
                     "category": "Decision Science",
                     "body": fc_body,
                     "narrative": fc_body,
-                    "bullets": [
-                        f"Classical Champion: {cl_sum.get('champion_model', 'N/A')}",
-                        f"Deep Architecture: {str(fcr.get('deep_arch', 'N/A')).upper()}",
-                    ],
+                    "bullets": bullets,
                 }
             )
 
@@ -385,6 +421,7 @@ def s12_compile_report(req: ReportCompileReq, x_session_id: str | None = Header(
             "table_previews": table_previews,
             "n_charts": len(payload.get("charts") or []),
             "chart_previews": chart_previews,
+            **({"decision_results": payload["decision_results"]} if "decision_results" in payload else {}),
             "study_scope": payload["study_scope"],
         },
     )

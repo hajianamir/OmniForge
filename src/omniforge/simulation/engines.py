@@ -96,7 +96,10 @@ class MonteCarloSimulator:
             dist = str(spec.get("dist", "normal")).lower()
             u = u_draws[:, j]
             if dist == "normal":
-                samples[name] = stats.norm.ppf(u, loc=float(spec.get("mean", 0.0)), scale=max(float(spec.get("std", 1.0)), 1e-12))
+                mean, std = float(spec.get("mean", 0.0)), float(spec.get("std", 1.0))
+                if not np.isfinite([mean, std]).all() or std < 0:
+                    raise SimulationError(f"Normal input '{name}' requires a finite mean and nonnegative finite standard deviation.")
+                samples[name] = np.full_like(u, mean) if std == 0 else stats.norm.ppf(u, loc=mean, scale=std)
             elif dist == "lognormal":
                 samples[name] = stats.lognorm.ppf(u, s=max(float(spec.get("sigma", 0.5)), 1e-12), scale=np.exp(float(spec.get("mean", 0.0))))
             elif dist == "uniform":
@@ -123,9 +126,9 @@ class MonteCarloSimulator:
         q05, cvar_95, _, _ = empirical_tail_risk(outcomes)
 
         sens: dict[str, float] = {}
-        out_const = float(np.std(outcomes)) <= 1e-12
+        out_const = bool(np.all(outcomes == outcomes[0]))
         for name in names:
-            if out_const or float(np.std(samples[name])) <= 1e-12:
+            if out_const or np.all(samples[name] == samples[name][0]):
                 sens[name] = 0.0
             else:
                 rho, _ = stats.spearmanr(samples[name], outcomes)
@@ -134,15 +137,15 @@ class MonteCarloSimulator:
 
         result = MonteCarloResult(
             n_simulations=self.n_simulations,
-            mean=round(float(np.mean(outcomes)), 6),
-            std=round(float(np.std(outcomes, ddof=1) if len(outcomes) > 1 else 0.0), 6),
-            median=round(float(np.median(outcomes)), 6),
-            min=round(float(np.min(outcomes)), 6),
-            max=round(float(np.max(outcomes)), 6),
-            var_95=round(q05, 6),
-            cvar_95=round(cvar_95, 6),
+            mean=float(outcomes[0]) if out_const else float(np.mean(outcomes)),
+            std=0.0 if out_const else float(np.std(outcomes, ddof=1)),
+            median=float(np.median(outcomes)),
+            min=float(np.min(outcomes)),
+            max=float(np.max(outcomes)),
+            var_95=q05,
+            cvar_95=float(outcomes[0]) if out_const else cvar_95,
             percentiles={
-                f"p{p:02d}": round(float(np.quantile(outcomes, p / 100.0)), 6)
+                f"p{p:02d}": float(np.quantile(outcomes, p / 100.0))
                 for p in (1, 5, 10, 25, 50, 75, 90, 95, 99)
             },
             sensitivity_rank_corr=sens,

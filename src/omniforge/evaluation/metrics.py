@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from scipy import optimize, stats
+from scipy.spatial.distance import cdist
 from scipy.special import logsumexp
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
@@ -18,7 +19,6 @@ from sklearn.metrics import (
     calinski_harabasz_score,
     cohen_kappa_score,
     confusion_matrix,
-    davies_bouldin_score,
     explained_variance_score,
     f1_score,
     matthews_corrcoef,
@@ -33,6 +33,7 @@ from sklearn.metrics import (
 )
 
 from omniforge.core.exceptions import EvaluationError
+from omniforge.core.numeric_metrics import symmetric_mean_absolute_percentage_error
 from omniforge.core.tail_risk import empirical_tail_risk
 from omniforge.core.types import TaskType
 from omniforge.core.utils import model_supports_class_probabilities
@@ -414,9 +415,7 @@ class MetricsEvaluator:
         expl_var = float(explained_variance_score(yt, yp)) if len(yt) >= 2 else float("nan")
         non_zero = np.abs(yt) > 1e-12
         mape = float(np.mean(np.abs((yt[non_zero] - yp[non_zero]) / yt[non_zero])) * 100.0) if np.any(non_zero) else float("nan")
-        smape_denom = (np.abs(yt) + np.abs(yp)) / 2.0
-        smape_terms = np.where(smape_denom > 0.0, np.abs(yt - yp) / np.where(smape_denom > 0.0, smape_denom, 1.0), 0.0)
-        smape = float(np.mean(smape_terms) * 100.0) if len(yt) > 0 else 0.0
+        smape = symmetric_mean_absolute_percentage_error(yt, yp)
 
         out = {
             "rmse": round(rmse, 6),
@@ -451,9 +450,7 @@ class MetricsEvaluator:
         yp = np.asarray(y_pred, dtype=float).ravel()
         mae = float(mean_absolute_error(yt, yp))
         rmse = float(np.sqrt(mean_squared_error(yt, yp)))
-        smape_denom = (np.abs(yt) + np.abs(yp)) / 2.0
-        smape_terms = np.where(smape_denom > 0.0, np.abs(yt - yp) / np.where(smape_denom > 0.0, smape_denom, 1.0), 0.0)
-        smape = float(np.mean(smape_terms) * 100.0) if len(yt) > 0 else 0.0
+        smape = symmetric_mean_absolute_percentage_error(yt, yp)
         res: dict[str, float] = {"rmse": round(rmse, 6), "mae": round(mae, 6), "smape": round(smape, 4)}
 
         if y_train is not None and len(y_train) > seasonal_period:
@@ -486,17 +483,47 @@ class MetricsEvaluator:
         return res
 
     @staticmethod
-    def clustering_metrics(X: np.ndarray, labels: np.ndarray, *, max_silhouette_samples: int = 4000) -> dict[str, float]:
-        """Compute unsupervised internal cluster validity indices (O(N)-safe sampled Silhouette on large datasets)."""
-        uniq = np.unique(labels)
-        if len(uniq) < 2 or len(uniq) >= len(X):
-            return {"silhouette": 0.0, "davies_bouldin": 0.0, "calinski_harabasz": 0.0}
-        sample_sz = max_silhouette_samples if len(X) > max_silhouette_samples else None
-        sil = float(silhouette_score(X, labels, sample_size=sample_sz, random_state=42))
+    def clustering_metrics(
+        X: np.ndarray, labels: np.ndarray, *, max_silhouette_samples: int = 4000,
+    ) -> dict[str, float | None]:
+        """Compute Euclidean internal validity on assigned rows; label -1 is noise."""
+        keep = labels != -1
+        X, labels = X[keep], labels[keep]
+        groups, codes = np.unique(labels, return_inverse=True)
+        if not 2 <= len(groups) < len(X) or not np.any(np.ptp(X, axis=0) > 0):
+            return {"silhouette": None, "davies_bouldin": None, "calinski_harabasz": None}
+        sample_size = min(len(X), max_silhouette_samples)
+        silhouette = None
+        if sample_size > len(groups):
+            if sample_size < len(X):
+                # Keep at least one member of every group so rare clusters do not
+                # disappear from the measured geometry of a random subsample.
+                rng = np.random.default_rng(42)
+                perm = rng.permutation(len(X))
+                _, first_random = np.unique(labels[perm], return_index=True)
+                first = perm[first_random]
+                other = perm[~np.isin(perm, first)]
+                sample = np.concatenate([first, other[:sample_size - len(first)]])
+            else:
+                sample = np.arange(len(X))
+            silhouette = round(float(silhouette_score(X[sample], labels[sample])), 6)
+        counts = np.bincount(codes)
+        centers = np.zeros((len(groups), X.shape[1]))
+        np.add.at(centers, codes, X)
+        centers /= counts[:, None]
+        distances = np.linalg.norm(X - centers[codes], axis=1)
+        ch = round(float(calinski_harabasz_score(X, labels)), 6) if np.any(distances > 0) else None
+        center_distances = cdist(centers, centers)
+        np.fill_diagonal(center_distances, np.inf)
+        db = None
+        if np.all(center_distances > 0):
+            scatter = np.bincount(codes, weights=distances) / counts
+            ratios = (scatter[:, None] + scatter) / center_distances
+            db = round(float(np.max(ratios, axis=1).mean()), 6)
         return {
-            "silhouette": round(sil, 6),
-            "davies_bouldin": round(float(davies_bouldin_score(X, labels)), 6),
-            "calinski_harabasz": round(float(calinski_harabasz_score(X, labels)), 6),
+            "silhouette": silhouette,
+            "davies_bouldin": db,
+            "calinski_harabasz": ch,
         }
 
     @staticmethod

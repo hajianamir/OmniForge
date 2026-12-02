@@ -8,10 +8,10 @@ import numpy as np
 import pandas as pd
 from fastapi import APIRouter, Header, HTTPException
 
-from omniforge.api.studios.schemas import wb_cache_and_respond
+from omniforge.api.studios.schemas import AdvancedMiningReq, wb_cache_and_respond
 from omniforge.eda.statistics import distance_correlation
 from omniforge.models.clustering.clusterer import ClusteringEngine
-from omniforge.models.mining.miner import subgroup_beam_search
+from omniforge.models.mining.miner import subgroup_beam_search_report
 from omniforge.ui.state import get_analysis_dataframe, get_selected_targets, get_session_state
 
 
@@ -37,6 +37,7 @@ def resolve_mining_target(targets: list[str], requested: str | None) -> str | No
 def s02_advanced_mining(
     target_col: str | None = None,
     n_clusters: int = 3,
+    req: AdvancedMiningReq | None = None,
     x_session_id: str | None = Header(default="default"),
 ) -> dict[str, Any]:
     """Run Subgroup Beam Search, Bootstrap ARI Cluster Stability, and Distance Correlation."""
@@ -52,7 +53,11 @@ def s02_advanced_mining(
     if predictors.shape[1] == 0:
         raise HTTPException(status_code=400, detail="Advanced mining requires an eligible predictor.")
 
-    subgroups = subgroup_beam_search(df.drop(columns=[c for c in targets if c != tgt]), tgt, beam_width=5, max_depth=2, min_support=10) if tgt is not None else []
+    beam = subgroup_beam_search_report(
+        df.drop(columns=[c for c in targets if c != tgt]), tgt,
+        positive_category=req.positive_category if req is not None else None,
+    )
+    subgroups = beam.pop("subgroups")
     stability = ClusteringEngine.bootstrap_stability_ari(predictors, n_clusters=max(2, n_clusters), n_bootstraps=15)
     hopkins = ClusteringEngine.hopkins_statistic(predictors)
 
@@ -73,8 +78,10 @@ def s02_advanced_mining(
             "analysis_scope": {
                 "source_rows": len(df),
                 "beam_search": {
-                    "target_numeric_rows": int(pd.to_numeric(df[tgt], errors="coerce").count()) if tgt is not None else None,
-                    "beam_width": 5, "maximum_depth": 2, "minimum_support": 10, "categories_per_predictor_cap": 4,
+                    **beam,
+                    "target_numeric_rows": (
+                        beam["eligible_target_rows"] if pd.api.types.is_numeric_dtype(df[tgt]) else 0
+                    ) if tgt is not None else None,
                 },
                 "clustering": {"complete_case_rows": len(numeric), "bootstrap_trials_requested": 15,
                                "hopkins_sample_cap": 50, "hopkins_sampled_rows": hopkins.get("sample_size")},

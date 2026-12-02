@@ -331,7 +331,7 @@ export const DonutChart: React.FC<{
 export const WaterfallChart: React.FC<{
   title: string;
   subtitle?: string;
-  bars: { label: string; delta: number; start: number; end: number; kind: 'start' | 'delta' | 'total' | string }[];
+  bars: { label: string; delta: number; start: number; end: number; kind: 'start' | 'delta' | 'total' | string; role?: 'remainder' }[];
 }> = ({ title, subtitle, bars }) => {
   if (!bars.length) return <div style={{ color: 'var(--text-dim)', fontSize: 12 }}>No waterfall stages available.</div>;
   const W = 740;
@@ -374,7 +374,7 @@ export const WaterfallChart: React.FC<{
           const hRect = Math.max(3, Math.abs(yBot - yTop));
           const x = pad.l + i * bw + Math.max(4, bw * 0.14);
           const wRect = Math.max(8, bw * 0.72);
-          const col = isTotal ? '#38bdf8' : b.delta >= 0 ? '#34d399' : '#f87171';
+          const col = isTotal ? '#38bdf8' : b.role === 'remainder' ? '#94a3b8' : b.delta >= 0 ? '#34d399' : '#f87171';
           const valTxt = isTotal ? fmtNum(b.end, 3) : `${b.delta >= 0 ? '+' : ''}${fmtNum(b.delta, 3)}`;
           return (
             <g key={`${b.label}-${i}`}>

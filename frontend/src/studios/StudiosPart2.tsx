@@ -58,6 +58,7 @@ export const Studio06Modeling: React.FC<StudioProps> = ({ ws, onSync, studioCach
   const [singleRec, setSingleRec] = useState<Record<string, string>>({});
   const inputCols = ws.active_input_feature_cols?.length ? ws.active_input_feature_cols : ws.active_feature_cols;
   const singlePred = studioCache.s06_predict_single ?? null;
+  const singleProbabilities = singlePred?.probabilities;
   const batchRes = studioCache.s06_predict_batch ?? null;
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -461,10 +462,19 @@ export const Studio06Modeling: React.FC<StudioProps> = ({ ws, onSync, studioCach
           </div>
           {dlRes && (
             <>
+              {dlRes.selection?.leaderboard_partition === 'development_validation' && (
+                <>
+                  <p>Models were fitted on {dlRes.selection.n_fit} rows and ranked on {dlRes.selection.n_validation} validation rows. The split excluded {dlRes.selection.n_gap} gap rows.</p>
+                  <SimpleTable title={`Held-out ${dlRes.metric ?? 'score'} (${dlRes.evaluation?.n_test ?? 'unknown'} rows)`} rows={[
+                    { role: 'Selected model', model: dlRes.selection.selected_model, score: dlRes.selection.holdout_score ?? 'Unavailable' },
+                    { role: 'Baseline reference', model: dlRes.selection.reference_model, score: dlRes.selection.reference_holdout_score ?? 'Unavailable' },
+                  ]} />
+                </>
+              )}
               {(dlRes.results?.length ?? 0) > 0 && (
                 <div className="grid-2" style={{ marginBottom: 14 }}>
                   <BarChartSVG
-                    title="Deep Learning vs. Baseline Benchmark Scores"
+                    title={dlRes.selection ? "Development Validation Scores" : "Deep Learning vs. Baseline Benchmark Scores"}
                     horizontal
                     items={(dlRes.results || []).slice(0, 14).flatMap((r, idx) => {
                       const sc = Number(r.score ?? NaN);
@@ -531,7 +541,22 @@ export const Studio06Modeling: React.FC<StudioProps> = ({ ws, onSync, studioCach
                   ))}
                 </div>
                 <button className="btn btn-primary" disabled={busy} onClick={runSinglePred}>Predict Target</button>
-                {singlePred && <div className="alert alert-success" style={{ marginTop: 12 }}>Prediction ({singlePred.model}): <strong>{String(singlePred.prediction)}</strong></div>}
+                {singlePred && (
+                  <div style={{ marginTop: 12 }}>
+                    <div className="alert alert-success" role="status">Prediction ({singlePred.model}): <strong>{String(singlePred.prediction)}</strong></div>
+                    {singlePred.probability_error && <p role="status">{singlePred.probability_error}</p>}
+                    {singleProbabilities && singlePred.probability_classes &&
+                      singleProbabilities.length === singlePred.probability_classes.length && (
+                        <SimpleTable
+                          title="Class probabilities"
+                          rows={singlePred.probability_classes.map((label, index) => ({
+                            Class: String(label),
+                            Probability: singleProbabilities[index].toLocaleString(undefined, { style: 'percent', maximumFractionDigits: 2 }),
+                          }))}
+                        />
+                    )}
+                  </div>
+                )}
               </>
             ) : <div style={{ color: 'var(--text-dim)' }}>Train a model in the AutoML tab first to activate scoring.</div>}
           </div>
@@ -556,7 +581,13 @@ export const Studio06Modeling: React.FC<StudioProps> = ({ ws, onSync, studioCach
 // ============================================================================
 export const Studio07Responsible: React.FC<StudioProps> = ({ ws, studioCache, setStudioResult, openHelp }) => {
   const expRes = studioCache.s07_explain ?? null;
+  const explanationResponse = expRes?.explanation_response === 'class_probability' && expRes.explanation_class != null
+    ? `Probability of ${String(expRes.explanation_class)}`
+    : 'Predicted response';
   const fairRes = studioCache.s07_fairness ?? null;
+  const fairness = fairRes?.fairness;
+  const comparableGroups = Object.keys(fairness?.group_metrics ?? {}).length >= 2;
+  const parityDifference = fairness?.demographic_parity_diff ?? fairness?.demographic_parity_difference;
   const [rowIdx, setRowIdx] = useState(0);
   const [sensCol, setSensCol] = useState(ws.categorical_columns[0] || ws.columns[0] || '');
   const [clusterCol, setClusterCol] = useState('');
@@ -605,6 +636,11 @@ export const Studio07Responsible: React.FC<StudioProps> = ({ ws, studioCache, se
             </label>
             <button className="btn btn-primary" disabled={busy || !ws.active_model_name} onClick={runExplain}>Run Explainability</button>
           </div>
+          {expRes?.heldout_rows != null && (
+            <p>Importance score uses {expRes.global_importance_metric === 'accuracy' ? 'accuracy' : 'R²'} on {expRes.heldout_rows.toLocaleString()} held-out rows.</p>
+          )}
+          {expRes?.explanation_error && <p className="alert alert-warning" role="status">{expRes.explanation_error}</p>}
+          {expRes?.global_importance_error && <p className="alert alert-warning" role="status">{expRes.global_importance_error}</p>}
           {expRes?.global_importance && (
             <BarChartSVG
               title="Global Permutation Importance"
@@ -615,11 +651,13 @@ export const Studio07Responsible: React.FC<StudioProps> = ({ ws, studioCache, se
               })}
             />
           )}
-          {expRes?.local_explanation && !Array.isArray(expRes.local_explanation) && typeof expRes.local_explanation.attributions === 'object' && expRes.local_explanation.attributions !== null && (
+          {expRes?.local_explanation && !Array.isArray(expRes.local_explanation) &&
+            typeof expRes.local_explanation.prediction === 'number' && typeof expRes.local_explanation.expected_value === 'number' &&
+            typeof expRes.local_explanation.attributions === 'object' && expRes.local_explanation.attributions !== null && (
             <div style={{ marginTop: 14 }}>
               <DivergingDriverBarSVG
-                title={`Local Instance #${rowIdx} Attribution Waterfall`}
-                subtitle={`Prediction=${Number(expRes.local_explanation.prediction ?? 0).toFixed(4)} vs Expected=${Number(expRes.local_explanation.expected_value ?? 0).toFixed(4)}`}
+                title={`Local Instance #${expRes.row_index ?? rowIdx} Attribution Waterfall`}
+                subtitle={`${explanationResponse} = ${expRes.local_explanation.prediction.toFixed(4)} vs expected response ${expRes.local_explanation.expected_value.toFixed(4)}`}
                 items={Object.entries(expRes.local_explanation.attributions as Record<string, unknown>).flatMap(([feature, val]) =>
                   typeof val === 'number' && Number.isFinite(val) ? [{ feature, signed_impact: val }] : [],
                 )}
@@ -632,7 +670,7 @@ export const Studio07Responsible: React.FC<StudioProps> = ({ ws, studioCache, se
                 title={`Partial Dependence Curve (PDP) — ${String(expRes.pdp.feature || expRes.pdp_feature || 'Top Feature')}`}
                 subtitle="Marginal model response ± 1σ ICE band"
                 xLabel={String(expRes.pdp.feature || expRes.pdp_feature || 'Feature Value')}
-                yLabel="Predicted Response"
+                yLabel={explanationResponse}
                 series={[
                   {
                     name: String(expRes.pdp.feature || expRes.pdp_feature || 'PDP'),
@@ -671,6 +709,9 @@ export const Studio07Responsible: React.FC<StudioProps> = ({ ws, studioCache, se
           </div>
           {fairRes && (
             <>
+              {fairness?.assessed_row_count != null && (
+                <p>Assessed rows: {fairness.assessed_row_count}. Unsupported predictions: {fairness.invalid_prediction_count ?? 0}. Unsupported labels: {fairness.invalid_label_count ?? 0}.</p>
+              )}
               {fairRes.fairness?.cluster_attribute && <p>{fairRes.fairness.n_clusters} independent clusters assumed by {fairRes.fairness.cluster_attribute}.</p>}
               {fairRes.fairness?.demographic_parity_ci_95 && (
                 <p>95% interval for the parity difference {fairRes.fairness.demographic_parity_ci_95.map((v) => v.toFixed(3)).join(' to ')}.</p>
@@ -679,8 +720,8 @@ export const Studio07Responsible: React.FC<StudioProps> = ({ ws, studioCache, se
                 <div className="alert alert-warning">Insufficient evidence. {fairRes.fairness.violations?.join(' ')}</div>
               )}
               <div className="kpi-grid">
-                <div className="kpi-card"><div className="kpi-label">Demographic Parity Diff</div><div className="kpi-value">{Number(fairRes.fairness?.demographic_parity_diff ?? fairRes.fairness?.demographic_parity_difference ?? 0).toFixed(4)}</div></div>
-                <div className="kpi-card"><div className="kpi-label">Disparate Impact</div><div className="kpi-value">{Number(fairRes.fairness?.disparate_impact_ratio ?? 1).toFixed(3)}</div></div>
+                <div className="kpi-card"><div className="kpi-label">Demographic Parity Diff</div><div className="kpi-value">{(comparableGroups && parityDifference != null) ? parityDifference.toFixed(4) : 'Unavailable'}</div></div>
+                <div className="kpi-card"><div className="kpi-label">Disparate Impact</div><div className="kpi-value">{(comparableGroups && fairness?.disparate_impact_ratio != null) ? fairness.disparate_impact_ratio.toFixed(3) : 'Unavailable'}</div></div>
               </div>
               {fairRes.fairness?.group_metrics && Object.keys(fairRes.fairness.group_metrics).length > 0 && (
                 <div style={{ marginBottom: 12 }}>
@@ -711,6 +752,9 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
   const [targetCol, setTargetCol] = useState(ws.numeric_columns[0] || '');
   const [deepArch, setDeepArch] = useState('tft');
   const [horizon, setHorizon] = useState(14);
+  const [forecastOrder, setForecastOrder] = useState<'' | 'row_order' | 'time_column'>('');
+  const [forecastTime, setForecastTime] = useState('');
+  const [forecastConfidence, setForecastConfidence] = useState(0.95);
   const [calibrationOrigins, setCalibrationOrigins] = useState(0);
   const [evaluationOrigins, setEvaluationOrigins] = useState(3);
   const foreRes = studioCache.s08_forecast ?? null;
@@ -722,16 +766,70 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
     || classical?.champion_model === 'ML_RandomForest'
   );
   const evaluation = calibration?.evaluation;
+  const classicalTitle = classical?.champion_model
+    ? calibration?.status === 'applied'
+      ? `${classical.champion_model} with calibrated intervals`
+      : heuristicNativeBands
+        ? `${classical.champion_model} with heuristic intervals`
+        : `Classical forecast · ${classical.champion_model}`
+    : 'Classical forecast';
   const percent = (value: number | null | undefined) => value == null ? '—' : `${(100 * value).toFixed(1)}%`;
+  const forecastColumns = ws.columns.filter((c) => !ws.excluded_columns.includes(c) && !ws.audit_only_columns?.includes(c));
+  const numericForecastColumns = ws.numeric_columns.filter((c) => forecastColumns.includes(c));
+  const forecastTarget = numericForecastColumns.includes(targetCol) ? targetCol : numericForecastColumns[0] ?? '';
+  const selectedForecastTime = forecastColumns.includes(forecastTime) && forecastTime !== forecastTarget ? forecastTime : '';
+  const deepExecution = foreRes?.deep_execution;
+  const deepIntervals = foreRes?.deep_intervals;
+  const forecastComparison = foreRes?.comparison;
+  const intervalNames: Record<string, string> = {
+    heldout_leadwise_quantile_residual: 'Held-out leadwise quantile adjustment',
+    heldout_leadwise_absolute_error: 'Held-out leadwise absolute error',
+    native_quantile_head: 'Native quantile head',
+    recursive_native_quantile_head: 'Recursive quantile head',
+    analytical_increment_scale_sqrt_lead: 'Analytical √lead band',
+  };
+  const numberOrDash = (value: number | null | undefined) => value == null ? '—' : value.toPrecision(4);
 
-  const [treatCol, setTreatCol] = useState(ws.numeric_columns[0] || '');
-  const [outCol, setOutCol] = useState(ws.numeric_columns[1] || ws.numeric_columns[0] || '');
+  const [treatCol, setTreatCol] = useState('');
+  const [outCol, setOutCol] = useState('');
   const [causalMethod, setCausalMethod] = useState('aipw');
   const [postCol, setPostCol] = useState('');
   const [causalCluster, setCausalCluster] = useState('');
+  const [adjustmentMode, setAdjustmentMode] = useState<'none' | 'columns' | ''>('');
+  const [adjustmentColumns, setAdjustmentColumns] = useState<string[]>([]);
   const causalRes = studioCache.s08_causal?.causal ?? null;
+  const causalDesign = causalRes?.study_design;
+  const causalCounts = causalRes?.sample_accounting ?? causalRes?.details?.sample_accounting;
+  const causalAssumptions = causalRes?.identification_assumptions ?? causalRes?.details?.identification_assumptions;
+  const causalOverlap = causalRes?.details?.treatment_contract?.estimated_propensity_overlap;
+  const excludedFromStudy = new Set([
+    ...ws.excluded_columns, ...ws.audit_only_columns ?? [], ...ws.protected_engineered_columns ?? [],
+  ]);
+  const causalStudyCols = ws.columns.filter((column) => !excludedFromStudy.has(column));
+  const splitControls = new Set([ws.split_lock?.row_id_col, ws.split_lock?.time_col, ws.split_lock?.group_col]);
+  const causalValueCols = causalStudyCols.filter((column) => !splitControls.has(column));
+  const adjustmentOptions = causalValueCols.filter(
+    (column) => column !== treatCol && column !== outCol && !ws.targets.includes(column),
+  );
+  const isDid = causalMethod === 'clustered_did';
   const optRes = studioCache.s08_optimize?.optimization ?? null;
+  const [portfolioAssets, setPortfolioAssets] = useState<string[]>([]);
+  const [portfolioInput, setPortfolioInput] = useState<'' | 'prices' | 'returns'>('');
+  const [portfolioOrder, setPortfolioOrder] = useState<'' | 'row_order' | 'time_column'>('');
+  const [portfolioClock, setPortfolioClock] = useState('');
+  const [portfolioUnit, setPortfolioUnit] = useState<'' | 'fraction' | 'percent'>('');
+  const [portfolioCovariance, setPortfolioCovariance] = useState<'sample_covariance' | 'ledoit_wolf'>('sample_covariance');
+  const portfolioColumns = ws.columns.filter((column) => !ws.excluded_columns.includes(column) && !ws.audit_only_columns?.includes(column));
+  const portfolioTime = portfolioOrder === 'time_column' && portfolioColumns.includes(portfolioClock) ? portfolioClock : '';
+  const eligiblePortfolioAssets = ws.numeric_columns.filter((column) => portfolioColumns.includes(column) && column !== portfolioTime);
+  const selectedPortfolioAssets = portfolioAssets.filter((column) => eligiblePortfolioAssets.includes(column));
+  const portfolioEstimation = Array.isArray(optRes?.return_estimation?.asset_columns) ? optRes.return_estimation : undefined;
   const simRes = studioCache.s08_simulate?.simulation ?? null;
+  const simulationColumns = numericForecastColumns.filter((column) => !ws.protected_engineered_columns?.includes(column));
+  const simulationTarget = simulationColumns.includes(targetCol) ? targetCol : simulationColumns[0] ?? '';
+  const [simHorizon, setSimHorizon] = useState(12);
+  const [simSeed, setSimSeed] = useState(42);
+  const [simDraws, setSimDraws] = useState(3000);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -739,9 +837,10 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
     setBusy(true); setErr(null);
     try {
       const res = await apiPost<ForecastResponse>('/api/workbench/s08/forecast', {
-        target_col: targetCol || ws.numeric_columns[0] || ws.columns[0],
+        target_col: forecastTarget, order: forecastOrder,
+        time_col: forecastOrder === 'time_column' ? selectedForecastTime : null,
         horizon, deep_arch: deepArch, epochs: 25, interval_calibration_origins: calibrationOrigins,
-        interval_evaluation_origins: evaluationOrigins,
+        interval_evaluation_origins: evaluationOrigins, confidence_level: forecastConfidence,
       });
       onSync(res.state);
       setStudioResult('s08_forecast', res);
@@ -756,11 +855,11 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
             <h1>08 · Forecasting, Causal Inference, Optimization &amp; Simulation</h1>
             <StudioHelpButton section="studio-08" onOpenHelp={openHelp} title="Open Chapter 08: ARIMA/TFT Forecasting, Doubly Robust AIPW Causal ATE, Markowitz & Monte Carlo" />
           </div>
-          <p>Paper-grade N-BEATS, PatchTST &amp; Quantile TFT neural forecasters, AIPW Causal Inference, Markowitz Optimization &amp; Monte Carlo Risk.</p>
+          <p>Forecast a time series, estimate causal effects, optimize a portfolio, or simulate uncertainty.</p>
         </div>
         <ProvenancePill ws={ws} />
       </div>
-      {err && <div className="alert alert-error">{err}</div>}
+      {err && <div className="alert alert-error" role="alert">{err}</div>}
       <LiveChartGenerator studioId="08" ws={ws} studioCache={studioCache} />
       <div className="tabs">
         <button className={`tab-btn ${tab === 'forecast' ? 'active' : ''}`} onClick={() => setTab('forecast')}>Deep &amp; Classical Forecasting</button>
@@ -773,13 +872,28 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
         <div className="card">
           <div className="row" style={{ marginBottom: 14 }}>
             <label className="field">Target Series
-              <select value={targetCol} onChange={(e) => setTargetCol(e.target.value)}>
-                {(ws.numeric_columns.length ? ws.numeric_columns : ws.columns).map((c) => <option key={c} value={c}>{c}</option>)}
+              <select value={forecastTarget} onChange={(e) => setTargetCol(e.target.value)}>
+                {numericForecastColumns.map((c) => <option key={c} value={c}>{c}</option>)}
               </select>
             </label>
+            <label className="field">Forecast order
+              <select value={forecastOrder} onChange={(e) => setForecastOrder(e.target.value as typeof forecastOrder)}>
+                <option value="">Choose an order</option>
+                <option value="row_order">Study row order</option>
+                <option value="time_column">Time column</option>
+              </select>
+            </label>
+            {forecastOrder === 'time_column' && (
+              <label className="field">Time column
+                <select value={selectedForecastTime} onChange={(e) => setForecastTime(e.target.value)}>
+                  <option value="">Choose a column</option>
+                  {forecastColumns.filter((c) => c !== forecastTarget).map((c) => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </label>
+            )}
             <label className="field">Deep Forecaster Architecture
               <select value={deepArch} onChange={(e) => setDeepArch(e.target.value)}>
-                <option value="tft">TFT — Temporal Fusion Transformer (P10/P50/P90 Quantiles)</option>
+                <option value="tft">TFT — Temporal Fusion Transformer quantile head</option>
                 <option value="nbeats">N-BEATS — Doubly Residual Trend + Fourier Stacks</option>
                 <option value="patchtst">PatchTST — Patch Token Self-Attention</option>
                 <option value="lstm">LSTM Recurrent Sequence</option>
@@ -787,6 +901,11 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
             </label>
             <label className="field">Horizon
               <input type="number" min={3} max={60} value={horizon} onChange={(e) => setHorizon(Number(e.target.value))} style={{ width: 85 }} />
+            </label>
+            <label className="field">Nominal interval level
+              <select value={forecastConfidence} onChange={(e) => setForecastConfidence(Number(e.target.value))}>
+                {[0.8, 0.9, 0.95].map((level) => <option key={level} value={level}>{percent(level)}</option>)}
+              </select>
             </label>
             <label className="field">Interval calibration origins
               <select value={calibrationOrigins} onChange={(e) => setCalibrationOrigins(Number(e.target.value))}>
@@ -796,25 +915,70 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
                 <option value={40}>40</option>
               </select>
             </label>
-            {calibrationOrigins > 0 && (
-              <label className="field">Evaluation windows
-                <select value={evaluationOrigins} onChange={(e) => setEvaluationOrigins(Number(e.target.value))}>
-                  {[1, 3, 5, 10].map((count) => <option key={count} value={count}>{count}</option>)}
-                </select>
-              </label>
-            )}
-            <button className="btn btn-primary" disabled={busy || !ws.has_dataset} onClick={runForecast}>
+            <label className="field">Evaluation windows
+              <select value={evaluationOrigins} onChange={(e) => setEvaluationOrigins(Number(e.target.value))}>
+                {[1, 3, 5, 10].map((count) => <option key={count} value={count}>{count}</option>)}
+              </select>
+            </label>
+            <button className="btn btn-primary" disabled={busy || !forecastTarget || !forecastOrder || (forecastOrder === 'time_column' && !selectedForecastTime)} onClick={runForecast}>
               {busy ? <span className="spinner" /> : null} Forecast Now
             </button>
           </div>
           {foreRes && (
             <>
-              <ForecastFanSVG history={foreRes.history || []} forecast={foreRes.deep_forecast || []} />
-              <div style={{ marginTop: 12 }}><SimpleTable rows={foreRes.deep_forecast || []} /></div>
+              {foreRes.time_axis && <p>{foreRes.time_axis.rows_used.toLocaleString()} of {foreRes.time_axis.rows_available.toLocaleString()} study rows ordered by {foreRes.time_axis.column || 'row position'}. Cadence {foreRes.time_axis.cadence || 'unavailable'}.</p>}
+              {deepExecution && (
+                <p>Requested {deepExecution.requested_architecture} · Executed {deepExecution.executed_architecture} · Backend {deepExecution.backend}
+                  {deepExecution.fallback_reason ? ` · Fallback: ${deepExecution.fallback_reason.replace(/_/g, ' ')}` : ''}</p>
+              )}
+              <ForecastFanSVG
+                history={foreRes.history || []} forecast={foreRes.deep_forecast || []}
+                title={deepExecution ? `Deep forecast · ${deepExecution.executed_architecture}` : undefined}
+              />
+              {deepIntervals && (
+                <p>Nominal interval {percent(deepIntervals.nominal_level)}. Coverage is estimated on later observations when available.
+                  {deepIntervals.quantile_levels ? ` Head quantiles ${deepIntervals.quantile_levels.map(percent).join(', ')}.` : ''}
+                  {deepIntervals.model_refit_after_calibration ? ' The recursive model was refitted after calibration.' : ''}</p>
+              )}
+              <div style={{ marginTop: 12 }}>
+                <SimpleTable rows={(foreRes.deep_forecast || []).map((point, i) => {
+                  const lead = deepIntervals?.by_lead[i];
+                  return lead ? {
+                    ...point,
+                    'Interval method': intervalNames[lead.method] || lead.method,
+                    'Calibration outcomes': lead.calibration_outcomes,
+                    'Required rank': lead.required_rank,
+                    'Calibration status': lead.calibration_status.replace(/_/g, ' '),
+                  } : point;
+                })} />
+              </div>
+              {classical?.forecast && (
+                <div style={{ marginTop: 16 }}>
+                  <ForecastFanSVG history={foreRes.history || []} forecast={classical.forecast}
+                    title={classicalTitle} />
+                </div>
+              )}
+              {forecastComparison?.status === 'evaluated' && (
+                <div style={{ marginTop: 16 }}>
+                  <p>Common post-selection evaluation across {forecastComparison.scored_origins} of {forecastComparison.requested_origins} windows and {forecastComparison.paired_observed_outcomes} paired outcomes. Interval hit rates and widths use outcomes with both bands available.</p>
+                  <SimpleTable rows={(forecastComparison.by_lead || []).map((lead) => ({
+                    Lead: lead.lead,
+                    Outcomes: lead.paired_observed_outcomes,
+                    'Paired intervals': lead.paired_interval_outcomes,
+                    'Classical MAE': numberOrDash(lead.classical.mae),
+                    'Deep MAE': numberOrDash(lead.deep.mae),
+                    'Classical coverage': percent(lead.classical.coverage),
+                    'Deep coverage': percent(lead.deep.coverage),
+                    'Classical width': numberOrDash(lead.classical.mean_width),
+                    'Deep width': numberOrDash(lead.deep.mean_width),
+                  }))} />
+                </div>
+              )}
+              {forecastComparison && forecastComparison.status !== 'evaluated' && (
+                <p>Common post-selection evaluation unavailable ({forecastComparison.status.replace(/_/g, ' ')}).</p>
+              )}
               {calibration?.status === 'applied' && (
                 <div style={{ marginTop: 16 }}>
-                  <ForecastFanSVG history={foreRes.history || []} forecast={classical?.forecast || []}
-                    title={`${classical?.champion_model || 'Champion'} with calibrated intervals`} />
                   {evaluation && (
                     <p>Observed coverage {percent(evaluation.calibrated_coverage)} across {evaluation.observed_outcomes} outcomes in {evaluation.scored_origins ?? 1} of {evaluation.requested_origins ?? 1} evaluation windows.</p>
                   )}
@@ -832,9 +996,7 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
               )}
               {heuristicNativeBands && (
                 <div style={{ marginTop: 16 }}>
-                  <ForecastFanSVG history={foreRes.history || []} forecast={classical?.forecast || []}
-                    title={`${classical?.champion_model || 'ML champion'} with heuristic intervals`} />
-                  <p>Native ML bands are heuristic, not split conformal. Coverage is not guaranteed.</p>
+                  <p>Classical native ML bands use a heuristic scale. Coverage is not guaranteed.</p>
                 </div>
               )}
               {calibration && !['disabled', 'applied'].includes(calibration.status) && (
@@ -847,55 +1009,138 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
 
       {tab === 'causal' && (
         <div className="card">
+          <form aria-label="Causal analysis" method="post" onSubmit={async (event) => {
+            event.preventDefault();
+            const selected = adjustmentColumns.filter((column) => adjustmentOptions.includes(column));
+            if (!isDid && adjustmentMode === 'columns' && (selected.length === 0 || selected.length !== adjustmentColumns.length)) {
+              setErr('Choose at least one available pre-treatment adjustment column.');
+              return;
+            }
+            setBusy(true); setErr(null);
+            try {
+              const r = await apiPost<CausalResponse>('/api/workbench/s08/causal', {
+                treatment_col: treatCol,
+                outcome_col: outCol,
+                method: causalMethod,
+                ...(isDid ? { post_col: postCol, cluster_col: causalCluster } : {
+                  confounders: adjustmentMode === 'columns' ? selected : [],
+                }),
+              });
+              if (r.state) onSync(r.state);
+              setStudioResult('s08_causal', r);
+            } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
+          }}>
           <div className="row" style={{ marginBottom: 12 }}>
             <label className="field">Causal method
-              <select value={causalMethod} onChange={(event) => setCausalMethod(event.target.value)}>
+              <select name="method" value={causalMethod} onChange={(event) => setCausalMethod(event.target.value)}>
                 <option value="aipw">Adjusted treatment effect (AIPW)</option>
                 <option value="clustered_did">Clustered difference-in-differences</option>
               </select>
             </label>
             <label className="field" htmlFor="s08-treatment">Treatment
-              <select id="s08-treatment" aria-describedby="s08-treatment-hint" value={treatCol} onChange={(e) => setTreatCol(e.target.value)}>
-                {ws.columns.map((c) => <option key={c} value={c}>{c}</option>)}
+              <select id="s08-treatment" name="treatment" required aria-describedby="s08-treatment-hint"
+                value={causalValueCols.includes(treatCol) ? treatCol : ''} onChange={(e) => {
+                  const column = e.target.value;
+                  setTreatCol(column);
+                  setAdjustmentColumns((current) => current.filter((entry) => entry !== column));
+                }}>
+                <option value="">Select a column</option>
+                {causalValueCols.filter((column) => column !== outCol).map((c) => <option key={c} value={c}>{c}</option>)}
               </select>
             </label>
             <label className="field">Outcome
-              <select value={outCol} onChange={(e) => setOutCol(e.target.value)}>
-                {ws.numeric_columns.map((c) => <option key={c} value={c}>{c}</option>)}
+              <select name="outcome" required value={causalValueCols.includes(outCol) ? outCol : ''} onChange={(e) => {
+                const column = e.target.value;
+                setOutCol(column);
+                setAdjustmentColumns((current) => current.filter((entry) => entry !== column));
+              }}>
+                <option value="">Select a column</option>
+                {causalValueCols.filter((column) => column !== treatCol && ws.numeric_columns.includes(column))
+                  .map((column) => <option key={column} value={column}>{column}</option>)}
               </select>
             </label>
-            {causalMethod === 'clustered_did' && (
+            {isDid && (
               <>
                 <label className="field">Post-period indicator (0 or 1)
-                  <select value={postCol} onChange={(event) => setPostCol(event.target.value)}>
+                  <select name="period" required value={postCol} onChange={(event) => setPostCol(event.target.value)}>
                     <option value="">Select a column</option>
-                    {ws.columns.map((column) => <option key={column} value={column}>{column}</option>)}
+                    {causalStudyCols.filter((column) => column !== causalCluster && column !== treatCol && column !== outCol
+                      && column !== ws.split_lock?.row_id_col
+                      && (!splitControls.has(column) || column === ws.split_lock?.time_col))
+                      .map((column) => <option key={column} value={column}>{column}</option>)}
                   </select>
                 </label>
                 <label className="field">Independent cluster ID
-                  <select value={causalCluster} onChange={(event) => setCausalCluster(event.target.value)}>
+                  <select name="cluster" required value={causalCluster} onChange={(event) => setCausalCluster(event.target.value)}>
                     <option value="">Select a column</option>
-                    {ws.columns.map((column) => <option key={column} value={column}>{column}</option>)}
+                    {causalStudyCols.filter((column) => column !== postCol && column !== treatCol && column !== outCol
+                      && column !== ws.split_lock?.row_id_col
+                      && (!splitControls.has(column) || column === ws.split_lock?.group_col))
+                      .map((column) => <option key={column} value={column}>{column}</option>)}
                   </select>
                 </label>
               </>
             )}
-            <button className="btn btn-primary" disabled={busy || !ws.has_dataset || (causalMethod === 'clustered_did' && (!postCol || !causalCluster))} onClick={async () => {
-              setBusy(true); setErr(null);
-              try {
-                const r = await apiPost<CausalResponse>('/api/workbench/s08/causal', {
-                  treatment_col: treatCol || ws.columns[0], outcome_col: outCol || ws.numeric_columns[0],
-                  method: causalMethod, post_col: postCol || null, cluster_col: causalCluster || null,
-                });
-                if (r.state) onSync(r.state);
-                setStudioResult('s08_causal', r);
-              } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
-            }}>{causalMethod === 'clustered_did' ? 'Estimate Clustered DiD' : 'Estimate Causal ATE'}</button>
           </div>
           <p id="s08-treatment-hint">Use a treatment column coded 0 (control) and 1 (treated), with both groups present.</p>
-          {causalMethod === 'clustered_did' && <p>Use a binary treatment group that stays fixed within each cluster. Interpreting the estimate as causal requires parallel trends and no spillovers.</p>}
+          {isDid ? <p>Use a binary treatment group that stays fixed within each cluster. Interpreting the estimate as causal requires parallel trends, no anticipation, and no spillovers.</p> : (
+            <fieldset aria-describedby="s08-adjustment-hint">
+              <legend>Adjustment design</legend>
+              <p id="s08-adjustment-hint">Choose measured common causes from before treatment. Causal interpretation requires comparable treatment groups after adjustment.</p>
+              <label className="row" style={{ minBlockSize: '2.75rem' }}>
+                <input name="adjustment-mode" type="radio" required checked={adjustmentMode === 'none'}
+                  onChange={() => setAdjustmentMode('none')} />
+                No adjustment
+              </label>
+              <label className="row" style={{ minBlockSize: '2.75rem' }}>
+                <input name="adjustment-mode" type="radio" required checked={adjustmentMode === 'columns'}
+                  onChange={() => setAdjustmentMode('columns')} />
+                Choose pre-treatment columns
+              </label>
+              {adjustmentMode === 'columns' && (
+                <fieldset style={{ maxBlockSize: '14rem', overflow: 'auto', marginBlockStart: '0.5rem' }}>
+                  <legend>Pre-treatment adjustment columns</legend>
+                  {adjustmentOptions.length === 0 && <p>No eligible columns are available.</p>}
+                  {adjustmentOptions.map((column) => (
+                    <label key={column} className="row" style={{ minBlockSize: '2.75rem' }}>
+                      <input type="checkbox" name="adjustment-column" value={column}
+                        checked={adjustmentColumns.includes(column)} onChange={(event) => {
+                          const checked = event.target.checked;
+                          setAdjustmentColumns((current) => checked ? [...current, column] : current.filter((name) => name !== column));
+                        }} />
+                      {column}
+                    </label>
+                  ))}
+                </fieldset>
+              )}
+            </fieldset>
+          )}
+          <button className="btn btn-primary" type="submit" disabled={busy || !ws.has_dataset}>
+            {isDid ? 'Estimate Clustered DiD' : 'Estimate Causal ATE'}
+          </button>
+          </form>
           {causalRes && (
             <>
+              {causalDesign && causalDesign.adjustment !== 'not_applicable' && (
+                <p>Adjustment {causalDesign.adjustment_columns.length ? causalDesign.adjustment_columns.join(', ') : 'none'}.</p>
+              )}
+              {causalCounts && (
+                <p>Used {causalCounts.n_complete} of {causalCounts.n_input} study rows. Excluded {causalCounts.n_excluded_missing} rows with missing values.</p>
+              )}
+              {causalRes.details?.nuisance_fit_scope && (
+                <p>{causalRes.details.nuisance_fit_scope === 'cross_fitted_complete_cases'
+                  ? 'Nuisance models were fitted out of fold.'
+                  : 'Nuisance models were fitted in sample.'}</p>
+              )}
+              {causalOverlap && causalOverlap.status !== 'no_confounders' && (
+                <p>{causalOverlap.n_outside_common_support ?? 0} rows outside the overlapping estimated propensity ranges.</p>
+              )}
+              {causalAssumptions && (
+                <div>
+                  <h3>Identification assumptions</h3>
+                  <ul>{causalAssumptions.map((assumption) => <li key={assumption}>{assumption}</li>)}</ul>
+                </div>
+              )}
               {typeof causalRes.did_estimate === 'number' ? (
                 <p>Difference-in-differences estimate {causalRes.did_estimate.toFixed(4)}. {causalRes.inference_status === 'estimated' ? 'Clustered inference estimated.' : 'Clustered inference unavailable.'}</p>
               ) : <div className="grid-2" style={{ marginBottom: 12 }}>
@@ -933,16 +1178,82 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
 
       {tab === 'opt' && (
         <div className="card">
-          <button className="btn btn-primary" disabled={busy || !ws.has_dataset} onClick={async () => {
+          <div className="grid-2" style={{ marginBottom: 14 }}>
+            <label className="field">Asset columns
+              <select multiple value={selectedPortfolioAssets} onChange={(event) =>
+                setPortfolioAssets(Array.from(event.currentTarget.selectedOptions, (option) => option.value))
+              }>
+                {eligiblePortfolioAssets.map((column) => <option key={column} value={column}>{column}</option>)}
+              </select>
+            </label>
+            <div>
+              <label className="field">Asset input
+                <select value={portfolioInput} onChange={(event) => setPortfolioInput(event.target.value as typeof portfolioInput)}>
+                  <option value="">Select prices or returns</option>
+                  <option value="prices">Positive prices in comparable currency</option>
+                  <option value="returns">Comparable one-period simple returns</option>
+                </select>
+              </label>
+              {portfolioInput === 'returns' && <label className="field">Return units
+                <select value={portfolioUnit} onChange={(event) => setPortfolioUnit(event.target.value as typeof portfolioUnit)}>
+                  <option value="">Select return units</option>
+                  <option value="fraction">Fraction (0.01 means 1%)</option>
+                  <option value="percent">Percentage points (1 means 1%)</option>
+                </select>
+              </label>}
+              <label className="field">Observation order
+                <select value={portfolioOrder} onChange={(event) => setPortfolioOrder(event.target.value as typeof portfolioOrder)}>
+                  <option value="">Select observation order</option>
+                  <option value="time_column">Sort by a time column</option>
+                  <option value="row_order">Use existing dataset row order</option>
+                </select>
+              </label>
+              {portfolioOrder === 'time_column' && <label className="field">Portfolio time column
+                <select value={portfolioTime} onChange={(event) => setPortfolioClock(event.target.value)}>
+                  <option value="">Select time column</option>
+                  {portfolioColumns.map((column) => <option key={column} value={column}>{column}</option>)}
+                </select>
+              </label>}
+              <label className="field">Covariance estimator
+                <select value={portfolioCovariance} onChange={(event) => setPortfolioCovariance(event.target.value as typeof portfolioCovariance)}>
+                  <option value="sample_covariance">Sample covariance</option>
+                  <option value="ledoit_wolf">Ledoit–Wolf shrinkage</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <button className="btn btn-primary" disabled={
+            busy || !ws.has_dataset || selectedPortfolioAssets.length < 2 || !portfolioInput || !portfolioOrder
+            || (portfolioOrder === 'time_column' && !portfolioTime) || (portfolioInput === 'returns' && !portfolioUnit)
+          } onClick={async () => {
             setBusy(true); setErr(null);
             try {
-              const r = await apiPost<OptimizeResponse>('/api/workbench/s08/optimize', {});
+              const r = await apiPost<OptimizeResponse>('/api/workbench/s08/optimize', {
+                asset_cols: selectedPortfolioAssets,
+                input_mode: portfolioInput,
+                order: portfolioOrder,
+                time_col: portfolioTime || null,
+                input_return_unit: portfolioInput === 'returns' ? portfolioUnit : null,
+                covariance_estimator: portfolioCovariance,
+              });
               if (r.state) onSync(r.state);
               setStudioResult('s08_optimize', r);
             } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
           }}>Run Markowitz Mean-Variance Portfolio Optimizer</button>
           {optRes && (
             <div style={{ marginTop: 12 }}>
+              {portfolioEstimation && (
+                <p>
+                  {portfolioEstimation.n_intervals} of {portfolioEstimation.n_candidate_intervals} return intervals used for{' '}
+                  {portfolioEstimation.asset_columns.join(', ')}.
+                  {' '}{portfolioEstimation.n_invalid_intervals} missing or invalid and {portfolioEstimation.n_irregular_intervals} off cadence.
+                  {' '}Ordered by {portfolioEstimation.time_column || 'dataset rows'}
+                  {portfolioEstimation.cadence ? ` (${portfolioEstimation.cadence})` : ''}.
+                  {' '}Used range {portfolioEstimation.used_time_start} to {portfolioEstimation.used_time_end}.
+                  {' '}{portfolioEstimation.covariance_method === 'ledoit_wolf_2004' ? 'Ledoit–Wolf covariance.' : 'Sample covariance.'}
+                  {' '}Expected return and volatility are fractions per observation period.
+                </p>
+              )}
               {typeof optRes.solution === 'object' && optRes.solution !== null && (
                 <div style={{ marginBottom: 12 }}>
                   <BarChartSVG
@@ -965,20 +1276,33 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
       {tab === 'sim' && (
         <div className="card">
           <div className="row" style={{ marginBottom: 12 }}>
-            <select value={targetCol} onChange={(e) => setTargetCol(e.target.value)}>
-              {(ws.numeric_columns.length ? ws.numeric_columns : ws.columns).map((c) => <option key={c} value={c}>{c}</option>)}
-            </select>
-            <button className="btn btn-primary" disabled={busy || !ws.has_dataset} onClick={async () => {
+            <label>Scenario target <select value={simulationTarget} onChange={(e) => setTargetCol(e.target.value)}>
+              {simulationColumns.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select></label>
+            <label>Horizon (scenario steps) <input type="number" min={1} max={120} value={simHorizon} onChange={(e) => setSimHorizon(Number(e.target.value))} /></label>
+            <label>Draws <input type="number" min={200} max={25000} value={simDraws} onChange={(e) => setSimDraws(Number(e.target.value))} /></label>
+            <label>Seed <input type="number" min={0} max={4294967295} value={simSeed} onChange={(e) => setSimSeed(Number(e.target.value))} /></label>
+            <button className="btn btn-primary" disabled={busy || !simulationTarget || !Number.isInteger(simHorizon) || simHorizon < 1 || simHorizon > 120
+              || !Number.isInteger(simDraws) || simDraws < 200 || simDraws > 25000 || !Number.isInteger(simSeed) || simSeed < 0 || simSeed > 4294967295} onClick={async () => {
               setBusy(true); setErr(null);
               try {
-                const r = await apiPost<SimulateResponse>('/api/workbench/s08/simulate', { target_col: targetCol || ws.numeric_columns[0] || ws.columns[0], n_simulations: 3000 });
+                const r = await apiPost<SimulateResponse>('/api/workbench/s08/simulate', { target_col: simulationTarget, n_simulations: simDraws, horizon_steps: simHorizon, seed: simSeed });
                 if (r.state) onSync(r.state);
                 setStudioResult('s08_simulate', r);
               } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
-            }}>Run 3,000-Trial Monte Carlo</button>
+            }}>Run {simDraws.toLocaleString()}-Trial Monte Carlo</button>
           </div>
           {simRes && (
             <>
+              {simRes.scenario ? (
+                <div>
+                  <h3>{simRes.scenario.target_column} · {simRes.scenario.horizon_steps} scenario steps</h3>
+                  <p>{simRes.n_simulations} draws using {simRes.scenario.sampling}, seed {simRes.scenario.seed}. {simRes.scenario.n_used_rows} of {simRes.scenario.n_source_rows} active study rows supplied finite target values.</p>
+                  <p>Outcome = base + √horizon × drift, in target units. Base and drift are independent normal draws.
+                    Base mean {simRes.scenario.base_mean}, population SD {simRes.scenario.base_std}. Drift mean 0, SD {simRes.scenario.drift_std}.</p>
+                  <p>{simRes.scenario.tail_interpretation} Cutoff {simRes.var_95}, lower-tail mean {simRes.cvar_95}.</p>
+                </div>
+              ) : <p>Historical simulation. Run again to record the target, horizon, seed and assumptions.</p>}
               <div className="grid-2" style={{ marginBottom: 12 }}>
                 {Array.isArray(simRes.histogram) && simRes.histogram.length > 0 ? (
                   <BarChartSVG

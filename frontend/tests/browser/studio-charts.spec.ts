@@ -209,6 +209,80 @@ test('canvas scatter is drawn in the studio, zoom and pop-out and redraws after 
   await expect(popup.locator('.stage img')).toHaveAttribute('src', expected);
 });
 
+test('prediction probabilities name their classes and explanations retain the analyzed row', async ({ page }) => {
+  const backend = new MockWorkbench({
+    s06_predict_single: {
+      model: 'test-model', prediction: 'high', probability_classes: ['high', 'low'], probabilities: [0.7, 0.3],
+    },
+    s07_explain: {
+      row_index: 2, heldout_rows: 20, explanation_class: 'high', explanation_response: 'class_probability',
+      global_importance_metric: 'accuracy', global_importance: { alpha: { importance_mean: 0.4321 } },
+      local_explanation: { attributions: { alpha: 0.2 }, expected_value: 0.5, prediction: 0.7 },
+    },
+  });
+  backend.explainResponse = {
+    row_index: 1, heldout_rows: 20, global_importance_metric: 'accuracy',
+    global_importance: { alpha: { importance_mean: 0.4321 } },
+    explanation_error: 'Each probability row must sum to one.',
+  };
+  await backend.install(page);
+  await page.goto('/');
+  await openStudio(page, '06');
+  await page.getByRole('button', { name: 'Future Target Predictions' }).click();
+  await expect(page.getByRole('row', { name: /high\s+70%/ })).toBeVisible();
+  await expect(page.getByRole('row', { name: /low\s+30%/ })).toBeVisible();
+
+  await openStudio(page, '07');
+  const title = 'Local Instance #2 Attribution Waterfall';
+  await expect(page.getByText(title, { exact: true })).toBeVisible();
+  await expect(page.getByText(/Probability of high = 0\.7000/)).toBeVisible();
+  await page.getByLabel('Instance Index').fill('1');
+  await expect(page.getByText(title, { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Run Explainability' }).click();
+  await expect(page.getByText('Each probability row must sum to one.')).toBeVisible();
+  await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+  await expect(page.getByText('0.4321')).toBeVisible();
+});
+
+test('attribution waterfall renders signed factors, the remainder, and the measured endpoint', async ({ page }) => {
+  const backend = new MockWorkbench({});
+  await backend.install(page);
+  const title = 'Prediction Driver Attribution Waterfall';
+  await page.route('**/api/workbench/charts/catalog?*', async route => {
+    await route.fulfill({ json: {
+      columns: { all: ['alpha', 'beta'], numeric: ['alpha', 'beta'] },
+      charts: [{ id: 'model_attribution_waterfall', title, chart_type: 'waterfall', category: 'Attribution', ready: true }],
+    } });
+  });
+  const bars = [
+    { label: 'Median/mode reference response', delta: 0, start: 0, end: 0, kind: 'start' },
+    { label: 'first_feature', delta: 4, start: 0, end: 4, kind: 'delta' },
+    { label: 'second_feature', delta: 4, start: 4, end: 8, kind: 'delta' },
+    { label: 'Unattributed', delta: -4, start: 8, end: 4, kind: 'delta', role: 'remainder' },
+    { label: 'Predicted response', delta: 4, start: 0, end: 4, kind: 'total' },
+  ];
+  await page.route('**/api/workbench/charts/generate', async route => {
+    await route.fulfill({ json: {
+      title, chart_type: 'waterfall', subtitle: 'Prediction · Held-out row 0', data: { bars },
+      kpis: { 'Predicted response': 4, 'Unattributed change': -4 },
+      table_columns: ['Feature_Stage', 'Kind', 'Cumulative_Start', 'Signed_Contribution', 'Cumulative_End'],
+      table_rows: bars.map(({ label, start, end, delta, kind, role }) => [label, role ?? kind, start, delta, end]),
+    } });
+  });
+  await page.goto('/');
+  await openStudio(page, '07');
+  const builder = page.locator('.card').filter({
+    has: page.getByText('On-Demand Professional Chart Builder · Studio 07', { exact: true }),
+  });
+  await builder.getByLabel('Select professional chart to generate').selectOption('model_attribution_waterfall');
+  const chart = builder.locator('.inspectable-box').filter({ hasText: title });
+  await expect(chart.locator('rect:has(title:text-is("first_feature: +4 (Cumulative: 4)"))')).toBeVisible();
+  await expect(chart.locator('rect:has(title:text-is("Unattributed: -4 (Cumulative: 4)"))')).toHaveAttribute('fill', '#94a3b8');
+  await expect(chart.locator('rect:has(title:text-is("Predicted response: 4 (Cumulative: 4)"))')).toBeVisible();
+  await builder.getByRole('button', { name: 'Inspect Chart Data (5 rows)' }).click();
+  await expect(builder.getByRole('row', { name: /Unattributed remainder 8 -4 4/ })).toBeVisible();
+});
+
 test('server chart payloads render correctly across studios and survive navigation and reload', async ({ page }) => {
   const backend = new MockWorkbench(initialResults());
   await backend.install(page);
@@ -259,7 +333,7 @@ test('committed cluster preview is labelled historical immediately and after rel
   await backend.install(page);
   await page.goto('/');
   await openStudio(page, '02');
-  await expect(page.getByText('Clustering Preview — Winner:', { exact: false })).toBeVisible();
+  await expect(page.getByText(/^Clustering Preview ·/)).toBeVisible();
   await page.getByRole('button', { name: 'Attach cluster_id Column to Dataset' }).click();
   const notice = page.getByText('This chart, its counts and metrics show the original pre-commit preview.', { exact: false });
   await expect(notice).toBeVisible();
@@ -305,10 +379,10 @@ for (const mode of ['legacy-invalidated', 'explicit-null'] as const) {
       await page.goto('/');
       await openStudio(page, '02');
       if (kind === 'clustering') {
-        await expect(page.getByText('Clustering Preview — Winner:', { exact: false })).toBeVisible();
+        await expect(page.getByText(/^Clustering Preview ·/)).toBeVisible();
         await page.getByRole('button', { name: 'Attach cluster_id Column to Dataset' }).click();
         await expect(page.getByText('Committed: Attached cluster IDs.', { exact: false })).toBeVisible();
-        await expect(page.getByText('Clustering Preview — Winner:', { exact: false })).toHaveCount(0);
+        await expect(page.getByText(/^Clustering Preview ·/)).toHaveCount(0);
       } else {
         await page.getByRole('button', { name: /2\. Anomaly Detection Screening/ }).click();
         await expect(page.getByText('Detected Anomalies: 2', { exact: false })).toBeVisible();
@@ -880,4 +954,49 @@ test('graph and survival selectors use active study roles after exclusions', asy
   const survival = page.waitForRequest((req) => req.url().endsWith('/s09/survival'));
   await page.getByRole('button',{name:'Fit Kaplan-Meier & CoxPH'}).click();
   expect((await survival).postDataJSON()).toMatchObject({duration_col:'duration',event_col:'event'});
+});
+
+test('deep validation rankings and independent holdout scores retain their partitions', async ({ page }) => {
+  const backend = new MockWorkbench({ s06_dl: {
+    metric: 'r2', evaluation: { n_test: 8 },
+    selection: { leaderboard_partition: 'development_validation', n_fit: 24, n_validation: 6, n_gap: 2,
+      selected_model: 'MLP', reference_model: 'Ridge', holdout_score: -0.25, reference_holdout_score: null },
+    results: [{ model: 'MLP', family: 'Deep Learning', score: 0.8 }],
+  } });
+  await backend.install(page);
+  await page.goto('/');
+  await openStudio(page, '06');
+  await page.getByRole('button', { name: /deep learning arena/i }).click();
+  await expect(page.getByText(/fitted on 24 rows and ranked on 6 validation rows/)).toBeVisible();
+  await expect(page.getByText('Held-out r2 (8 rows)')).toBeVisible();
+  await expect(page.getByRole('row').filter({ hasText: 'Selected model' })).toContainText('-0.25');
+  await expect(page.getByRole('row').filter({ hasText: 'Baseline reference' })).toContainText('Unavailable');
+});
+
+test('fairness renders unsupported counts and withholds comparisons on an empty cohort', async ({ page }) => {
+  const backend = new MockWorkbench({ s07_fairness: { fairness: {
+    assessment_status: 'insufficient_evidence', assessed_row_count: 0, invalid_prediction_count: 8,
+    invalid_label_count: 0, group_metrics: {}, demographic_parity_diff: 0, disparate_impact_ratio: 1,
+  } } });
+  await backend.install(page);
+  await page.goto('/');
+  await openStudio(page, '07');
+  await expect(page.getByText(/Assessed rows: 0. Unsupported predictions: 8/)).toBeVisible();
+  await expect(page.locator('.kpi-card').filter({ hasText: 'Disparate Impact' })).toContainText('Unavailable');
+});
+
+test('perfect F separation renders a named full-width bar alongside finite scores', async ({page}) => {
+  const backend = new MockWorkbench({
+    s05_select: { mode: 'custom', selected_features: ['perfect'], rankings: [
+      {feature: 'perfect', score: null, score_status: 'perfect_separation', normalized_score: 1, selected: true},
+      {feature: 'weaker', score: 2, score_status: 'finite', normalized_score: 2 / 3, selected: false},
+    ]},
+  });
+  await backend.install(page);
+  await page.goto('/');
+  await openStudio(page, '05');
+  const perfect = page.getByTitle('perfect (perfect F separation)', {exact:true});
+  await expect(perfect).toBeVisible();
+  const bar = perfect.locator('..').locator('div > div').last();
+  expect(await bar.evaluate((el: HTMLElement) => el.offsetWidth / el.parentElement!.clientWidth)).toBeCloseTo(1, 2);
 });

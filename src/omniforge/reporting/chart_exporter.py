@@ -162,8 +162,13 @@ def render_chart_matplotlib(
             en = float(b.get("end", 0.0))
             dl = float(b.get("delta", 0.0))
             bottom = min(st, en) if kind == "delta" else 0.0
-            height = abs(dl) if kind == "delta" else en
-            col = "#0284c7" if kind in ("start", "total") else ("#10b981" if dl >= 0 else "#ef4444")
+            height = abs(en - st) if kind == "delta" else en
+            if kind in ("start", "total"):
+                col = "#0284c7"
+            elif b.get("role") == "remainder":
+                col = "#64748b"
+            else:
+                col = "#10b981" if dl >= 0 else "#ef4444"
             ax.bar(i, height, bottom=bottom, width=0.58, color=col, alpha=0.9)
             if i < len(bars) - 1:
                 ax.plot([i + 0.29, i + 0.71], [en, en], linestyle="--", color=muted, linewidth=0.9)
@@ -560,7 +565,9 @@ def _attach_native_openpyxl_chart(
     rows: list[list[Any]],
 ) -> None:
     """Attach a native editable openpyxl chart referencing ``ws_data`` alongside the high-DPI figure."""
-    if not rows or len(columns) < 2:
+    # The embedded image preserves floating starts, signed changes, and total bars.
+    # A simple native Excel bar series cannot express this geometry.
+    if ctype == "waterfall" or not rows or len(columns) < 2:
         return
     n_rows = len(rows)
     # Identify numeric columns (1-based indices in ws_data)
@@ -685,6 +692,9 @@ def build_chart_xlsx(chart_payload: dict[str, Any]) -> bytes:
     ]
     for k, v in (chart_payload.get("kpis") or {}).items():
         meta_pairs.append((f"KPI · {k}", v))
+    if chart_payload.get("chart_id") == "model_attribution_waterfall":
+        for key, value in (chart_payload.get("analysis_scope") or {}).items():
+            meta_pairs.append((f"Attribution · {key.replace('_', ' ')}", value))
 
     for r_i, (mk, mv) in enumerate(meta_pairs, start=2):
         c1 = ws_meta.cell(row=r_i, column=1, value=sanitize_spreadsheet_value(str(mk)))

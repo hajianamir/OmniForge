@@ -36,13 +36,19 @@ def s01_advanced_audit(x_session_id: str | None = Header(default="default")) -> 
     num_cols = list(audit_df.select_dtypes(include=[np.number]).columns)[:6]
     benford_results = {col: benford_digit_test(audit_df[col]) for col in num_cols}
     mcd_res = robust_mahalanobis_outliers(audit_df)
-    distortion = (
-        cleaning_distortion_audit(raw_df, df)
-        if isinstance(raw_df, pd.DataFrame) and not raw_df.empty
-        else {"columns_audited": 0, "per_column": {}, "high_distortion_columns": []}
-    )
+    has_raw = isinstance(raw_df, pd.DataFrame) and not raw_df.empty
+    sources = _wb()._raw_screening_columns(state, df, audit_df) if has_raw else {}
+    comparison = pd.DataFrame({name: audit_df[source] for name, source in sources.items()})
+    distortion = cleaning_distortion_audit(comparison, df)
     return to_json_object(
         {
+            "audit_scope": {
+                "forensic_source": "raw_snapshot" if has_raw else "active_analysis",
+                "forensic_rows": len(audit_df), "benford_columns": num_cols,
+                "mahalanobis_columns": list(audit_df.select_dtypes(include=[np.number]).columns),
+                "distortion_raw_sources": sources, "active_analysis_columns": list(df.columns),
+                "partition": "all_available_rows", "split_locked": bool(state.get("uap_split_lock")),
+            },
             "benford_tests": benford_results,
             "robust_mahalanobis": mcd_res,
             "cleaning_distortion": distortion,

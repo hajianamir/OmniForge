@@ -77,12 +77,18 @@ def s03_run_diagnostics(
         modules = list(req.selected_modules)
     else:
         modules = list(EXECUTABLE_MODULES)
+    if req.time_col is not None and req.time_col not in df:
+        raise HTTPException(status_code=400, detail="Select a time column from the active study.")
+    clock_name = req.time_col or (lock.get("time_col") if lock else None)
+    clock = active[clock_name] if clock_name and clock_name in active else None
+    if req.mode == "auto" and clock is not None and "stationarity_autocorrelation" not in modules:
+        modules.append("stationarity_autocorrelation")
     fit_baselines = bool(targets and "baseline_benchmark" in modules)
     if fit_baselines:
         authorize_principal(principal, "model:train")
     report = suite.run(
         df, target_cols=targets, selected_modules=modules, criteria=criteria, baseline_partitions=partitions,
-        ignored_columns=[*req.ignored_columns, *controls], baseline_split_strategy=lock.get("strategy") if lock else None,
+        sequential_clock=clock, ignored_columns=[*req.ignored_columns, *controls], baseline_split_strategy=lock.get("strategy") if lock else None,
     )
     state["uap_diag_report"] = report
     state["uap_diag_criteria"] = criteria.model_dump() if hasattr(criteria, "model_dump") else dataclasses.asdict(criteria)

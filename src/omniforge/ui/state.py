@@ -335,7 +335,13 @@ _STUDIO_RESULT_KEEP_PREFIXES: dict[str, tuple[str, ...]] = {
 }
 
 # These operate on explicitly supplied text/images, not the workspace dataset.
-_DATASET_INDEPENDENT_RESULTS = frozenset({"s09_nlp", "s09_vision"})
+_DATASET_INDEPENDENT_RESULTS = frozenset({"s09_vision"})
+
+
+def _is_dataset_independent_result(key: str, result: object) -> bool:
+    return key in _DATASET_INDEPENDENT_RESULTS or (
+        key == "s09_nlp" and isinstance(result, dict) and result.get("text_source") in {"example", "provided_text"}
+    )
 _PRE_FEATURE_SNAPSHOTS = frozenset({"s03_diagnostics", "s04_eda", "s04_hypothesis"})
 
 
@@ -370,7 +376,7 @@ def _prune_studio_results_for_stage(state: dict[str, Any], stage_key: str | None
     prefixes = _STUDIO_RESULT_KEEP_PREFIXES.get(stage_key or "", ())
     state["uap_studio_results"] = {
         k: v for k, v in cache.items()
-        if (k in _DATASET_INDEPENDENT_RESULTS or any(str(k).startswith(p) for p in prefixes))
+        if (_is_dataset_independent_result(k, v) or any(str(k).startswith(p) for p in prefixes))
         and not (k == "s01_clean" and isinstance(v, dict) and v.get("preview_only"))
     }
     if stage_key == "s05_features":
@@ -384,7 +390,7 @@ def _prune_scope_results(state: dict[str, Any], *, split_only: bool = False) -> 
     """Keep only results whose inputs are unchanged by a study or split change."""
     _preserve_legacy_engineered_outcomes(state)
     cache = get_studio_results(state)
-    keep = set(_DATASET_INDEPENDENT_RESULTS) | {"s01_quality"}
+    keep = {"s01_quality"} | {key for key, result in cache.items() if _is_dataset_independent_result(key, result)}
     clean = cache.get("s01_clean")
     if isinstance(clean, dict) and not clean.get("preview_only"):
         # A committed cleaning report is historical provenance, not a preview.
@@ -394,7 +400,7 @@ def _prune_scope_results(state: dict[str, Any], *, split_only: bool = False) -> 
         keep.update({
             "s02_mining", "s02_advanced_mining", "s04_eda", "s04_hypothesis",
             "s08_forecast", "s08_causal", "s08_optimize", "s08_simulate",
-            "s09_graph", "s09_survival",
+            "s09_graph", "s09_survival", "s09_nlp", "s09_recommend",
         })
         # Older pre-feature snapshots were already display-only before the split changed.
         keep.update(historical_studio_result_keys(state))

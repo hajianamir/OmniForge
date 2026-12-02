@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from itertools import combinations
 from typing import Any
 
@@ -318,8 +319,130 @@ class AssociationRuleMiner:
         }
 
 
+@dataclass(slots=True)
+class _SubgroupTarget:
+    predictors: pd.DataFrame
+    values: np.ndarray
+    evidence: dict[str, Any]
+
+
+@dataclass(slots=True)
+class _SubgroupSelector:
+    name: str
+    feature: str
+    member: np.ndarray
+    observed: np.ndarray
+
+
+def _group_target(
+    frame: pd.DataFrame, target: str | None, positive_category: str | int | float | bool | None, minimum: int,
+) -> _SubgroupTarget:
+    evidence: dict[str, Any] = {
+        "target": target, "source_rows": len(frame), "eligible_target_rows": 0, "excluded_target_rows": len(frame),
+        "target_kind": None, "positive_category": positive_category, "metric_label": None,
+        "status": "unavailable", "reason_code": "target_required", "reason": "Choose a subgroup target.",
+    }
+    empty = _SubgroupTarget(frame.iloc[:0], np.empty(0), evidence)
+    if target is None or target not in frame:
+        return empty
+    raw = frame[target]
+    numeric = pd.api.types.is_numeric_dtype(raw) and not pd.api.types.is_bool_dtype(raw)
+    if numeric:
+        numeric_values = (
+            raw.to_numpy(dtype=float, na_value=np.nan)
+            if not pd.api.types.is_complex_dtype(raw) else np.full(len(raw), np.nan)
+        )
+        valid = np.isfinite(numeric_values)
+    else:
+        valid = (raw.notna() & ~raw.isin([np.inf, -np.inf])).to_numpy(dtype=bool)
+    work = frame.iloc[valid].drop(columns=target)
+    evidence.update(
+        eligible_target_rows=len(work), excluded_target_rows=len(frame) - len(work),
+        target_kind="numeric" if numeric and positive_category is None else "category_event",
+    )
+    if not numeric and positive_category is None:
+        evidence.update(
+            reason_code="positive_category_required",
+            reason="Specify a positive category to analyze this categorical target.",
+        )
+        return empty
+    if len(work) < minimum:
+        evidence.update(reason_code="insufficient_target_rows", reason=f"Subgroup discovery needs at least {minimum} eligible target rows.")
+        return empty
+    if positive_category is None:
+        values = numeric_values[valid]
+        label = f"Mean({target})"
+    else:
+        observed = raw.iloc[valid]
+        selected: Any = positive_category
+        if numeric:
+            selected = pd.to_numeric(positive_category, errors="coerce")
+        elif pd.api.types.is_bool_dtype(raw) and isinstance(positive_category, str):
+            selected = {"true": True, "false": False}.get(positive_category.lower())
+        values = observed.eq(selected).to_numpy(dtype=float)
+        label = f"Rate({target}={positive_category})"
+        if not np.any(values):
+            evidence.update(reason_code="positive_category_unobserved", reason="The requested positive category is absent from eligible rows.")
+            return empty
+    if np.min(values) == np.max(values):
+        evidence.update(reason_code="constant_target", reason="Subgroup discovery requires variation in the eligible target values.")
+        return empty
+    evidence.update(status="available", reason_code=None, reason=None, metric_label=label)
+    return _SubgroupTarget(work, values, evidence)
+
+
+def _group_selectors(
+    frame: pd.DataFrame, *, minimum: int, minimum_complement: int, category_cap: int, include_tails: bool,
+) -> list[_SubgroupSelector]:
+    """Construct bounded, interpretable cohorts from observed predictor values."""
+    selectors: list[_SubgroupSelector] = []
+    for column in frame.columns[:25]:
+        source = frame[column]
+        numeric = pd.api.types.is_numeric_dtype(source) and not pd.api.types.is_bool_dtype(source)
+        candidates: list[tuple[str, np.ndarray]] = []
+        if numeric:
+            if pd.api.types.is_complex_dtype(source):
+                continue
+            values = source.to_numpy(dtype=float, na_value=np.nan)
+            observed = np.isfinite(values)
+            if observed.sum() < minimum + minimum_complement:
+                continue
+            cuts = np.unique(np.quantile(values[observed], [0.25, 0.5, 0.75]))
+            if not len(cuts) or not np.isfinite(cuts).all():
+                continue
+            candidates.extend([
+                (f"{column} <= {float(cuts[0])!r}", values <= cuts[0]),
+                (f"{column} > {float(cuts[-1])!r}", values > cuts[-1]),
+            ])
+            for lower, upper in zip(cuts[:-1], cuts[1:], strict=True):
+                candidates.append((f"{float(lower)!r} < {column} <= {float(upper)!r}", (values > lower) & (values <= upper)))
+            if include_tails:
+                for boundary in cuts:
+                    cut = float(boundary)
+                    candidates.extend([(f"{column} <= {cut!r}", values <= cut), (f"{column} > {cut!r}", values > cut)])
+        else:
+            observed = (source.notna() & ~source.isin([np.inf, -np.inf])).to_numpy(dtype=bool)
+            counts = source.iloc[observed].value_counts()
+            levels = sorted(counts.index, key=lambda value: (-counts[value], repr(value)))[:category_cap]
+            candidates = [
+                (f"{column} == {value!r}", source.eq(value).to_numpy(dtype=bool, na_value=False))
+                for value in levels
+            ]
+        seen: set[bytes] = set()
+        for name, mask in candidates:
+            members = mask & observed
+            n_members = int(members.sum())
+            if n_members < minimum or int(observed.sum()) - n_members < minimum_complement:
+                continue
+            signature = np.packbits(members).tobytes()
+            if signature not in seen:
+                seen.add(signature)
+                selectors.append(_SubgroupSelector(name, str(column), members, observed))
+    return selectors
+
+
 class SubgroupDiscoveryMiner:
-    """Statistically validated Subgroup Discovery identifying feature cohorts with highest target lift."""
+    """Exploratory screening of feature cohorts with large target contrasts."""
 
     def discover(
         self,
@@ -328,101 +451,75 @@ class SubgroupDiscoveryMiner:
         *,
         min_subgroup_size: int = 15,
         max_subgroups: int = 30,
+        positive_category: str | int | float | bool | None = None,
     ) -> dict[str, Any]:
-        """Discover high-impact feature subgroups ranked by statistical significance and lift."""
-        if target_col not in df.columns:
-            return {"target": target_col, "subgroups": [], "summary": f"Target '{target_col}' not found."}
-        work = df.dropna(subset=[target_col]).copy()
-        if len(work) < 20:
-            return {"target": target_col, "subgroups": [], "summary": "Insufficient rows for subgroup discovery."}
+        """Rank eligible cohorts by weighted relative accuracy and adjust evaluable tests."""
+        minimum = max(2, min_subgroup_size)
+        minimum_complement = 5
+        target = _group_target(df, target_col, positive_category, max(20, minimum + minimum_complement))
+        result = {
+            **target.evidence, "minimum_support": minimum, "minimum_complement_size": minimum_complement,
+            "inference_scope": "exploratory_screening", "subgroups": [],
+        }
+        if result["status"] != "available":
+            return {**result, "summary": result["reason"]}
 
-        y_raw = work[target_col]
-        if pd.api.types.is_numeric_dtype(y_raw):
-            y = pd.to_numeric(y_raw, errors="coerce").to_numpy(dtype=float)
-            valid_mask = np.isfinite(y)
-            work = work.loc[valid_mask]
-            y = y[valid_mask]
-            target_label = f"Mean({target_col})"
-        else:
-            pos_class = str(y_raw.value_counts().index[0])
-            y = (y_raw.astype(str) == pos_class).to_numpy(dtype=float)
-            target_label = f"Rate({target_col}={pos_class})"
-
-        global_mean = float(np.mean(y))
-        n_total = len(y)
+        y = target.values
+        event = target.evidence["target_kind"] == "category_event"
         subgroups: list[dict[str, Any]] = []
+        for selector in _group_selectors(
+            target.predictors, minimum=minimum, minimum_complement=minimum_complement, category_cap=8, include_tails=False,
+        ):
+            in_vals = y[selector.member]
+            out_vals = y[selector.observed & ~selector.member]
+            n_total = len(in_vals) + len(out_vals)
+            sub_mean = float(np.mean(in_vals))
+            baseline = float(np.mean(y[selector.observed]))
+            diff = sub_mean - baseline
+            lift = sub_mean / baseline if baseline != 0.0 else None
+            p_value = None
+            if event:
+                positives_in, positives_out = int(in_vals.sum()), int(out_vals.sum())
+                p_value = float(stats.fisher_exact([
+                    [positives_in, len(in_vals) - positives_in], [positives_out, len(out_vals) - positives_out],
+                ]).pvalue)
+            elif np.ptp(in_vals) != 0.0 or np.ptp(out_vals) != 0.0:
+                candidate_p = float(stats.ttest_ind(in_vals, out_vals, equal_var=False).pvalue)
+                p_value = candidate_p if np.isfinite(candidate_p) else None
+            subgroups.append({
+                "subgroup_rule": selector.name,
+                "size": len(in_vals), "eligible_rows": n_total, "complement_size": len(out_vals),
+                "excluded_predictor_rows": len(y) - n_total,
+                "coverage_pct": round(len(in_vals) / n_total * 100.0, 2),
+                "subgroup_value": round(sub_mean, 4), "global_value": round(baseline, 4), "delta": round(diff, 4),
+                "lift": round(lift, 3) if lift is not None else None, "wracc": round(len(in_vals) / n_total * diff, 5),
+                "p_value": p_value, "adjusted_p_value": None, "significant": "Unavailable",
+            })
 
-        for col in [c for c in work.columns if c != target_col][:25]:
-            ser = work[col]
-            bins: list[tuple[str, np.ndarray]] = []
-            if pd.api.types.is_numeric_dtype(ser):
-                num = pd.to_numeric(ser, errors="coerce")
-                try:
-                    q = pd.qcut(num, q=4, duplicates="drop")
-                    for iv in q.cat.categories:
-                        bins.append((f"{col} ∈ {iv}", (q == iv).to_numpy(dtype=bool)))
-                except Exception:
-                    continue
-            else:
-                for val, cnt in ser.dropna().astype(str).value_counts().head(8).items():
-                    if cnt >= min_subgroup_size:
-                        bins.append((f"{col} == '{str(val)[:28]}'", (ser.astype(str) == str(val)).to_numpy(dtype=bool)))
-
-            for cond, mask in bins:
-                cnt = int(mask.sum())
-                if cnt < min_subgroup_size or cnt > n_total - 5:
-                    continue
-                in_vals = y[mask]
-                out_vals = y[~mask]
-                sub_mean = float(np.mean(in_vals))
-                diff = sub_mean - global_mean
-                lift: float | None = (sub_mean / global_mean) if abs(global_mean) > 1e-9 else None
-                try:
-                    _, p_val = stats.ttest_ind(in_vals, out_vals, equal_var=False)
-                    p_val = float(p_val)
-                except Exception:
-                    p_val = 1.0
-                if not np.isfinite(p_val):
-                    p_val = 1.0
-                # WRAcc (Weighted Relative Accuracy) quality score
-                wracc = (cnt / n_total) * diff
-                subgroups.append(
-                    {
-                        "subgroup_rule": cond,
-                        "size": cnt,
-                        "coverage_pct": round(cnt / n_total * 100.0, 2),
-                        "subgroup_value": round(sub_mean, 4),
-                        "global_value": round(global_mean, 4),
-                        "delta": round(diff, 4),
-                        "lift": round(lift, 3) if lift is not None else None,
-                        "wracc": round(wracc, 5),
-                        "p_value": round(p_val, 6),
-                        "significant": "Yes (p<0.05)" if p_val < 0.05 else "No",
-                    }
-                )
-
-        if subgroups:
+        evaluable = [row for row in subgroups if row["p_value"] is not None]
+        if evaluable:
             from omniforge.eda.statistics import StatisticalAnalyzer
 
-            adj_ps = StatisticalAnalyzer.adjust_p_values([float(r["p_value"]) for r in subgroups], method="fdr_bh")
-            for row, adj_p in zip(subgroups, adj_ps, strict=False):
-                row["correction_family"] = "subgroup_candidate_tests"
-                row["correction_family_size"] = len(subgroups)
-                row["adjusted_p_value"] = round(float(adj_p), 6)
-                row["significant"] = "Yes (FDR<0.05)" if adj_p < 0.05 else "No"
-
-        subgroups.sort(key=lambda r: (abs(r["wracc"]), -r["adjusted_p_value"]), reverse=True)
-        return dict(
-            to_json_safe(
-                {
-                    "target": target_col,
-                    "metric_label": target_label,
-                    "global_baseline": round(global_mean, 4),
-                    "subgroups": subgroups[:max_subgroups],
-                    "summary": f"Evaluated feature cohorts against {target_label} (global={global_mean:.4f}); top {min(len(subgroups), max_subgroups)} subgroups ranked by WRAcc & Welch significance.",
-                }
-            )
-        )
+            adjusted = StatisticalAnalyzer.adjust_p_values([row["p_value"] for row in evaluable], method="fdr_bh")
+            for row, adj_p in zip(evaluable, adjusted, strict=True):
+                row.update(
+                    correction_family="subgroup_candidate_tests", correction_family_size=len(evaluable),
+                    p_value=round(row["p_value"], 6), adjusted_p_value=round(float(adj_p), 6),
+                    significant="Yes (FDR<0.05)" if adj_p < 0.05 else "No",
+                )
+        subgroups.sort(key=lambda row: (
+            -abs(row["wracc"]), row["adjusted_p_value"] if row["adjusted_p_value"] is not None else float("inf"), row["subgroup_rule"],
+        ))
+        return dict(to_json_safe({
+            **result, "global_baseline": round(float(np.mean(y)), 4),
+            "test_method": "fisher_exact" if event else "welch_t",
+            "subgroups": subgroups[:max_subgroups],
+            "summary": f"Screened observed predictor cohorts against {target.evidence['metric_label']}.",
+            **({} if subgroups else {
+                "status": "unavailable", "reason_code": "no_eligible_selectors",
+                "reason": "No predictor cohorts met the minimum subgroup and comparison sizes.",
+            }),
+        }))
 
 
 class ManifoldProjector:
@@ -701,6 +798,91 @@ class SequentialPatternMiner:
         return results
 
 
+def subgroup_beam_search_report(
+    df: pd.DataFrame,
+    target_col: str | None,
+    *,
+    beam_width: int = 5,
+    max_depth: int = 2,
+    min_support: int = 10,
+    positive_category: str | int | float | bool | None = None,
+) -> dict[str, Any]:
+    """Run a beam search with explicit target and predictor eligibility."""
+    minimum = max(2, min_support)
+    target = _group_target(df, target_col, positive_category, max(20, 2 * minimum))
+    report: dict[str, Any] = {
+        **target.evidence, "subgroups": [], "beam_width": beam_width, "maximum_depth": max_depth,
+        "minimum_support": minimum, "minimum_complement_size": minimum, "categories_per_predictor_cap": 4,
+        "predictor_cap": 25, "inference_scope": "exploratory_screening",
+    }
+    if report["status"] != "available":
+        return report
+    selectors = _group_selectors(
+        target.predictors, minimum=minimum, minimum_complement=minimum, category_cap=4, include_tails=True,
+    )
+    if not selectors:
+        return {
+            **report, "status": "unavailable", "reason_code": "no_eligible_selectors",
+            "reason": "No predictor cohorts met the minimum subgroup and comparison sizes.",
+        }
+
+    y = target.values
+
+    def score(
+        conditions: tuple[str, ...], features: frozenset[str], member: np.ndarray, observed: np.ndarray,
+    ) -> tuple[dict[str, Any], frozenset[str], np.ndarray, np.ndarray] | None:
+        support = int(member.sum())
+        eligible = int(observed.sum())
+        if support < minimum or eligible - support < minimum:
+            return None
+        mean = float(np.mean(y[member]))
+        baseline = float(np.mean(y[observed]))
+        lift = mean / baseline if baseline != 0.0 else None
+        return ({
+            "conditions": list(conditions), "support": support, "eligible_rows": eligible,
+            "complement_size": eligible - support, "excluded_predictor_rows": len(y) - eligible,
+            "subgroup_mean": round(mean, 6), "global_value": round(baseline, 6),
+            "lift": round(lift, 3) if lift is not None else None,
+            "score": abs(mean - baseline) * float(np.sqrt(support)),
+        }, features, member, observed)
+
+    def rank(candidate: tuple[dict[str, Any], frozenset[str], np.ndarray, np.ndarray]) -> tuple[float, list[str]]:
+        row = candidate[0]
+        return -float(row["score"]), row["conditions"]
+
+    atomic = [
+        candidate for selector in selectors
+        if (candidate := score((selector.name,), frozenset({selector.feature}), selector.member, selector.observed)) is not None
+    ]
+    beam = sorted(atomic, key=rank)[:beam_width]
+    all_found = list(beam)
+    for _depth in range(2, max_depth + 1):
+        combined = []
+        seen: set[tuple[str, ...]] = set()
+        for row, features, member, observed in beam:
+            for selector in selectors:
+                if selector.feature in features:
+                    continue
+                conditions = tuple(sorted([*row["conditions"], selector.name]))
+                if conditions in seen:
+                    continue
+                seen.add(conditions)
+                candidate = score(
+                    conditions, features | {selector.feature}, member & selector.member, observed & selector.observed,
+                )
+                if candidate is not None:
+                    combined.append(candidate)
+        if not combined:
+            break
+        beam = sorted(combined, key=rank)[:beam_width]
+        all_found.extend(beam)
+    rows = [
+        {**row, "score": round(row["score"], 4)}
+        for row, _, _, _ in sorted(all_found, key=rank)[:beam_width * max_depth]
+    ]
+    return dict(to_json_safe({**report, "subgroups": rows, "global_baseline": round(float(np.mean(y)), 6)}))
+
+
 def subgroup_beam_search(
     df: pd.DataFrame,
     target_col: str,
@@ -708,81 +890,11 @@ def subgroup_beam_search(
     beam_width: int = 5,
     max_depth: int = 2,
     min_support: int = 10,
+    positive_category: str | int | float | bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Multi-condition subgroup discovery using Beam Search."""
-    if target_col not in df.columns or len(df) < max(20, min_support):
-        return []
-    y = pd.to_numeric(df[target_col], errors="coerce")
-    valid = y.notna()
-    work = df.loc[valid].copy()
-    y_vals = y.loc[valid].to_numpy(dtype=float)
-    if len(y_vals) < min_support:
-        return []
-    global_mean = float(np.mean(y_vals))
-
-    # Build atomic selectors
-    selectors: list[tuple[str, np.ndarray]] = []
-    for col in work.columns:
-        if col == target_col:
-            continue
-        ser = work[col]
-        if pd.api.types.is_numeric_dtype(ser):
-            med = float(pd.to_numeric(ser, errors="coerce").median())
-            m_hi = (pd.to_numeric(ser, errors="coerce") > med).to_numpy()
-            if int(m_hi.sum()) >= min_support:
-                selectors.append((f"{col} > {med:.3g}", m_hi))
-        else:
-            for val in ser.astype(str).value_counts().head(4).index:
-                m_eq = (ser.astype(str) == str(val)).to_numpy()
-                if int(m_eq.sum()) >= min_support:
-                    selectors.append((f"{col} == '{val}'", m_eq))
-
-    def _score(mask: np.ndarray) -> tuple[float, float, float | None]:
-        sub_y = y_vals[mask]
-        sub_mean = float(np.mean(sub_y))
-        lift = (sub_mean / global_mean) if abs(global_mean) > 1e-9 else None
-        score = abs(sub_mean - global_mean) * float(np.sqrt(len(sub_y)))
-        return score, sub_mean, lift
-
-    beam: list[tuple[tuple[str, ...], np.ndarray, float, float, float | None]] = []
-    for name, mask in selectors:
-        sc, sm, lf = _score(mask)
-        beam.append(((name,), mask, sc, sm, lf))
-    beam.sort(key=lambda x: x[2], reverse=True)
-    beam = beam[:beam_width]
-
-    all_found = list(beam)
-    for _depth in range(2, max_depth + 1):
-        candidates: list[tuple[tuple[str, ...], np.ndarray, float, float, float | None]] = []
-        seen: set[tuple[str, ...]] = set()
-        for conds, mask, _, _, _ in beam:
-            for name, s_mask in selectors:
-                if name in conds:
-                    continue
-                new_conds = tuple(sorted([*conds, name]))
-                if new_conds in seen:
-                    continue
-                seen.add(new_conds)
-                comb = mask & s_mask
-                if int(comb.sum()) < min_support:
-                    continue
-                sc, sm, lf = _score(comb)
-                candidates.append((new_conds, comb, sc, sm, lf))
-        if not candidates:
-            break
-        candidates.sort(key=lambda x: x[2], reverse=True)
-        beam = candidates[:beam_width]
-        all_found.extend(beam)
-
-    all_found.sort(key=lambda x: x[2], reverse=True)
-    return [
-        {
-            "conditions": list(conds),
-            "support": int(mask.sum()),
-            "subgroup_mean": round(sm, 6),
-            "lift": round(lf, 3) if lf is not None else None,
-            "score": round(sc, 4),
-        }
-        for conds, mask, sc, sm, lf in all_found[: beam_width * max_depth]
-    ]
-
+    """Return the ranked rows of the subgroup beam search."""
+    report = subgroup_beam_search_report(
+        df, target_col, beam_width=beam_width, max_depth=max_depth, min_support=min_support,
+        positive_category=positive_category,
+    )
+    return list(report["subgroups"])

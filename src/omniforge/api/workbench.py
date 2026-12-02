@@ -60,7 +60,7 @@ from omniforge.mlops.registry import ModelRegistry
 from omniforge.mlops.supervisory_monitor import SupervisoryPredictionMonitor
 from omniforge.mlops.tracking import ExperimentTracker
 from omniforge.models.anomaly.detector import AnomalyDetector
-from omniforge.models.clustering.clusterer import ClusteringEngine
+from omniforge.models.clustering.clusterer import ClusteringEngine, ClusteringResult, rank_clustering_rows
 from omniforge.models.mining import AssociationRuleMiner, ManifoldProjector, SubgroupDiscoveryMiner
 from omniforge.ui.state import (
     clear_split_lock,
@@ -72,6 +72,7 @@ from omniforge.ui.state import (
     get_audit_only_columns,
     get_dataset_processing_status,
     get_excluded_columns,
+    get_protected_engineered_columns,
     get_selected_targets,
     get_session_state,
     get_studio_results,
@@ -376,6 +377,7 @@ def _state_summary(state: dict[str, Any], session_id: str) -> dict[str, Any]:
     cat_cols = [c for c in cols if c not in num_cols]
     excluded = get_excluded_columns(state, df) if has_df else []
     audit_only = get_audit_only_columns(state, df) if has_df else []
+    protected_features = get_protected_engineered_columns(state, df_ok) if df_ok is not None else []
     targets = get_selected_targets(state, df) if has_df else []
     status = get_dataset_processing_status(state) if has_df else {}
     lock = state.get("uap_split_lock")
@@ -388,6 +390,9 @@ def _state_summary(state: dict[str, Any], session_id: str) -> dict[str, Any]:
             "n_test": lock.get("n_test"),
             "cv_folds": lock.get("cv_folds"),
             "gap": lock.get("gap", 0),
+            "row_id_col": lock.get("row_id_col"),
+            "group_col": lock.get("group_col"),
+            "time_col": lock.get("time_col"),
             "test_size": lock.get("test_size"),
             "exact_duplicate_leak_count": (lock.get("audit_report") or {}).get("exact_duplicate_leak_count"),
             "passed": bool((lock.get("audit_report") or {}).get("passed", False))
@@ -416,7 +421,8 @@ def _state_summary(state: dict[str, Any], session_id: str) -> dict[str, Any]:
             "primary_target": targets[0] if targets else None,
             "excluded_columns": excluded,
             "audit_only_columns": audit_only,
-            "analysis_cols_count": len(cols) - len(set(excluded) | set(audit_only)),
+            "protected_engineered_columns": protected_features,
+            "analysis_cols_count": len(cols) - len(set(excluded) | set(audit_only) | set(protected_features)),
             "can_undo": state.get("uap_prev_df") is not None,
             "processing_status": status,
             "split_lock": split_summary,
@@ -1211,6 +1217,17 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     renamed_non_trivial = {k: v for k, v in rename_map.items() if k != v}
     rep_dict["columns_dropped"] = list(dict.fromkeys([*(rep_dict.get("columns_dropped") or []), *dropped_cols]))
     rep_dict["mode_used"] = mode
+    outlier_parameters: dict[str, float] = {}
+    if cfg.outlier_method in {"iqr", "zscore", "mad"}:
+        outlier_parameters["multiplier"] = cfg.outlier_threshold
+    elif cfg.outlier_method == "percentile":
+        outlier_parameters = {"lower_quantile": cfg.lower_percentile, "upper_quantile": cfg.upper_percentile}
+    elif cfg.outlier_method in {"isolation_forest", "lof", "elliptic", "elliptic_envelope"}:
+        outlier_parameters["contamination"] = cfg.contamination
+    rep_dict["outlier_policy"] = {
+        "method": cfg.outlier_method, "action": cfg.outlier_action,
+        "parameters": outlier_parameters, "source": mode,
+    }
     rep_dict["dropped_constant_columns"] = dropped_const_cols
     rep_dict["renamed_columns"] = renamed_non_trivial
     raw_frame = state.get("uap_raw_df")
@@ -1596,6 +1613,10 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
     num_cols = _study_predictor_columns(train_df, helper_cols, req.features)
     if not num_cols:
         raise HTTPException(status_code=400, detail="Clustering requires an observed predictor in the current study.")
+    if req.feature_weights.keys() - set(num_cols) or any(
+        not math.isfinite(weight) or weight <= 0 for weight in req.feature_weights.values()
+    ):
+        raise HTTPException(status_code=422, detail="Clustering weights must be finite, positive, and refer to selected predictors.")
 
     mode = req.mode.lower()
     if mode == "complete":
@@ -1606,7 +1627,7 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
         algos_to_run = [req.algorithm]
 
     comparison_rows: list[dict[str, Any]] = []
-    best_bundle: tuple[float, Any, pd.DataFrame] | None = None
+    best_bundle: tuple[tuple[bool, float, float], ClusteringResult, pd.DataFrame] | None = None
 
     for algo_name in algos_to_run:
         try:
@@ -1615,6 +1636,7 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
                 n_clusters=req.n_clusters,
                 scaler=_CLUSTER_SCALERS.get(req.scaler, "standard"),
                 linkage=_CLUSTER_LINKAGES.get(req.linkage, "ward"),
+                feature_weights=req.feature_weights,
             )
             use_auto_k = req.run_auto_k if len(algos_to_run) == 1 else (algo_name == "kmeans")
             if test_df is not None:
@@ -1639,31 +1661,22 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
                 )
                 cur_preview = pd.DataFrame({"cluster_id": cur_res.labels}, index=df.index)
 
-            sil = float(cur_res.metrics.get("silhouette", -1.0)) if isinstance(cur_res.metrics, dict) else -1.0
-            ch = float(cur_res.metrics.get("calinski_harabasz", 0.0)) if isinstance(cur_res.metrics, dict) else 0.0
-            db = float(cur_res.metrics.get("davies_bouldin", 99.0)) if isinstance(cur_res.metrics, dict) else 99.0
-            comparison_rows.append(
-                {
-                    "algorithm": algo_name,
-                    "clusters_found": int(cur_res.n_clusters_found),
-                    "noise_points": int(cur_res.noise_count),
-                    "silhouette": round(sil, 4) if math.isfinite(sil) else -1.0,
-                    "calinski_harabasz": round(ch, 2) if math.isfinite(ch) else 0.0,
-                    "davies_bouldin": round(db, 4) if math.isfinite(db) else 99.0,
-                }
-            )
-            rank_score = sil if math.isfinite(sil) else -2.0
+            row = cur_res.benchmark_row()
+            comparison_rows.append(row)
+            sil = cur_res.metrics["silhouette"]
+            rank_score = (sil is not None, sil or 0.0, float(row["assigned_coverage"]))
             if best_bundle is None or rank_score > best_bundle[0]:
                 best_bundle = (rank_score, cur_res, cur_preview)
         except Exception as exc:
             comparison_rows.append(
                 {
                     "algorithm": algo_name,
-                    "clusters_found": 0,
-                    "noise_points": 0,
-                    "silhouette": -1.0,
-                    "calinski_harabasz": 0.0,
-                    "davies_bouldin": 99.0,
+                    "clusters_found": None,
+                    "noise_points": None,
+                    "silhouette": None,
+                    "calinski_harabasz": None,
+                    "davies_bouldin": None,
+                    "rank_eligible": False,
                     "error": f"Clustering could not evaluate these rows ({type(exc).__name__}).",
                 }
             )
@@ -1672,10 +1685,7 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
         raise HTTPException(status_code=400, detail="Clustering failed on all selected algorithms for this dataset.")
 
     _, res, preview_df = best_bundle
-    comparison_rows.sort(key=lambda r: r.get("silhouette", -1.0), reverse=True)
-    for rank_i, row in enumerate(comparison_rows, start=1):
-        row["rank"] = rank_i
-        row["selected"] = "WINNER" if rank_i == 1 else ""
+    rank_clustering_rows(comparison_rows)
 
     cluster_choices = _cluster_choices(preview_df["cluster_id"], len(active_df))
 
@@ -1702,6 +1712,13 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
             "noise_count": res.noise_count,
             "scored_noise_rows": int(preview_df["cluster_id"].eq(-1).sum()),
             "metrics": res.metrics,
+            "validation_evidence": res.validation_evidence,
+            "geometry": res.geometry,
+            "ranking": {
+                "metric": "silhouette", "cohort": "locked_training_rows" if lock else "full_fit_rows",
+                "noise_policy": "exclude_label_minus_one", "coverage_tie_break": True,
+                "status": "ranked_preview" if res.validation_evidence["rank_eligible"] else "unranked_preview",
+            },
             "auto_k_curve": res.k_selection_curve,
             "cluster_profiles": res.cluster_profiles,
             "cluster_choices": cluster_choices,
@@ -2094,7 +2111,10 @@ def s02_data_mining(req: MiningReq, x_session_id: str | None = Header(default="d
             min_lift=req.min_lift,
         )
     if "subgroups" in tasks and target:
-        out["subgroups"] = SubgroupDiscoveryMiner().discover(df.drop(columns=[c for c in targets if c != target]), target_col=target)
+        out["subgroups"] = SubgroupDiscoveryMiner().discover(
+            df.drop(columns=[c for c in targets if c != target]),
+            target_col=target, positive_category=req.positive_category,
+        )
     if "manifold" in tasks:
         try:
             color = req.color_col or target or (targets[0] if len(targets) == 1 else None)

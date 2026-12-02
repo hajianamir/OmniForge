@@ -75,6 +75,12 @@ class CausalInferenceEngine:
             )
         if treatment_col == outcome_col:
             raise CausalInferenceError("treatment_col and outcome_col must be distinct columns.")
+        if est_method == "iv_2sls" and not instrument_col:
+            raise CausalInferenceError("Method 'iv_2sls' requires 'instrument_col'.")
+        if instrument_col is not None and est_method != "iv_2sls":
+            raise CausalInferenceError("The instrument is used only by method 'iv_2sls'.")
+        if instrument_col in (treatment_col, outcome_col):
+            raise CausalInferenceError("The instrument must be distinct from the treatment and outcome.")
         dedup_confounders = list(dict.fromkeys(confounders))
         forbidden = {treatment_col, outcome_col}
         if instrument_col:
@@ -188,6 +194,19 @@ class CausalInferenceEngine:
         sens_bounds = self.compute_sensitivity_bounds(ate, se, dof=dof_sens)
         extra = {
             **extra,
+            "adjustment_columns": dedup_confounders,
+            "identification_assumptions": (
+                [
+                    "Instrument relevance conditional on the specified adjustment columns.",
+                    "Instrument exogeneity and an exclusion restriction.",
+                    "A correctly specified linear structural effect for the per-unit coefficient.",
+                ] if est_method == "iv_2sls" else [
+                    "Consistent treatment and outcome definitions, with no interference.",
+                    "Exchangeability given the specified pre-treatment adjustment columns.",
+                    "Overlap of treatment values over the target population.",
+                    *(["A partially linear structural outcome for the per-unit coefficient."] if est_method == "dml" else []),
+                ]
+            ),
             "sample_accounting": {
                 "n_input": len(df),
                 "n_complete": len(work),
@@ -334,8 +353,8 @@ class CausalInferenceEngine:
             raise CausalInferenceError("Clustered DiD requires four distinct columns.")
         work = df[columns].dropna(subset=[outcome_col])
         if (
-            work[cluster_col].isna().any() or not work[group_col].isin([0, 1]).all()
-            or not work[post_col].isin([0, 1]).all()
+            work[cluster_col].isna().any() or work[group_col].isna().any() or work[post_col].isna().any()
+            or not df[group_col].dropna().isin([0, 1]).all() or not df[post_col].dropna().isin([0, 1]).all()
         ):
             raise CausalInferenceError("Clustered DiD requires complete cluster IDs and binary treatment and period values.")
         outcomes = pd.to_numeric(work[outcome_col], errors="coerce").to_numpy(dtype=float)
@@ -365,6 +384,15 @@ class CausalInferenceEngine:
             "inference_method": "cluster_sandwich_conservative_t",
             "control_clusters": arm_clusters[0], "treated_clusters": arm_clusters[1], "degrees_of_freedom": degrees,
             "inference_status": "insufficient_clusters" if degrees < 1 else "degenerate_cluster_variance",
+            "sample_accounting": {
+                "n_input": len(df), "n_complete": len(work), "n_excluded_missing": len(df) - len(work),
+                "cell_counts": dict(zip(("control_pre", "control_post", "treated_pre", "treated_post"), counts.tolist(), strict=True)),
+            },
+            "identification_assumptions": [
+                "Parallel untreated trends and no anticipation or interference.",
+                "Comparable pre-period and post-period observations within each treatment arm.",
+                "Independent clusters with constant treatment group membership.",
+            ],
         }
         if degrees >= 1 and float(effects @ effects) > 0:
             se = float(np.sqrt(len(clusters) / (len(clusters) - 1) * (effects @ effects)))
@@ -523,6 +551,8 @@ class CausalInferenceEngine:
                 None,
                 {
                     "orthogonal_score_r2": round(float(1.0 - np.var(eps) / max(np.var(y_res), 1e-12)), 4),
+                    "cross_fit_folds": kf.n_splits,
+                    "nuisance_fit_scope": "cross_fitted_complete_cases",
                     "se_method": "neyman_orthogonal_hc1",
                 },
                 dml_se,
@@ -639,6 +669,7 @@ class CausalInferenceEngine:
                 "mean_propensity": round(float(np.mean(ps_oof)), 4),
                 **self._propensity_clip_details(ps_raw_oof, ps_oof),
                 "cross_fit_folds": n_splits if min_arm >= 4 else 1,
+                "nuisance_fit_scope": "cross_fitted_complete_cases" if min_arm >= 4 else "in_sample_complete_cases",
                 "se_method": "efficient_influence_function",
                 "variance_rule": "sample_variance_of_influence_scores_divided_by_n",
                 **bal_aipw,

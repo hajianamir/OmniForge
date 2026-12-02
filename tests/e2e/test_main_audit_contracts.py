@@ -94,13 +94,17 @@ def test_studio08_rejects_the_audit_three_arm_fixture_and_keeps_binary_aipw() ->
     frame = pd.DataFrame({"treatment": treatment, "outcome": y, "x": x})
     request = {"treatment_col": "treatment", "outcome_col": "outcome", "confounders": ["x"]}
 
-    rejected = _client(frame).post("/api/workbench/s08/causal", json=request)
+    invalid_client = _client(frame)
+    assert invalid_client.post("/api/workbench/targets", json={"targets": ["outcome"]}).status_code == 200
+    rejected = invalid_client.post("/api/workbench/s08/causal", json=request)
     assert rejected.status_code == 400, rejected.text
     body = rejected.json()
     assert "binary treatment coded 0 (control) and 1 (treated)" in body["message"]
     assert "causal" not in body
 
-    accepted = _client(frame[treatment < 2]).post("/api/workbench/s08/causal", json=request)
+    binary_client = _client(frame[treatment < 2])
+    assert binary_client.post("/api/workbench/targets", json={"targets": ["outcome"]}).status_code == 200
+    accepted = binary_client.post("/api/workbench/s08/causal", json=request)
     assert accepted.status_code == 200, accepted.text
     result = accepted.json()["causal"]
     assert (result["method"], result["n_treated"], result["n_control"]) == ("aipw", 100, 100)

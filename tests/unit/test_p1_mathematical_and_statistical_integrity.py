@@ -411,8 +411,12 @@ def test_second_pass_fairness_kalman_mad_and_clustering() -> None:
     # Clustering stores training medians for inductive prediction with NaN rows
     df_tr = pd.DataFrame({"x": [10.0, 11.0, 12.0, 100.0, 101.0, 102.0], "y": [1.0, 1.1, 0.9, 50.0, 51.0, 49.0]})
     ce = ClusteringEngine(algorithm="kmeans", n_clusters=2).fit(df_tr)
-    pred = ce.predict(pd.DataFrame({"x": [np.nan], "y": [1.0]}))
-    assert len(pred) == 1 and ce._array_medians_ is not None and ce._array_medians_[0] == pytest.approx(56.0)
+    missing = pd.DataFrame({"x": [np.nan], "y": [1.0]})
+    explicit_median = missing.assign(x=56.0)
+    np.testing.assert_array_equal(ce.predict(missing), ce.predict(explicit_median))
+    np.testing.assert_allclose(
+        ce._prepare_matrix(missing, fit_scaler=False), ce._prepare_matrix(explicit_median, fit_scaler=False),
+    )
 
 
 # ---------------------------------------------------------------------------

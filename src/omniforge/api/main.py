@@ -488,10 +488,13 @@ def create_app() -> FastAPI:
         _principal: Principal = Depends(require_permission("model:train")),
     ) -> dict[str, Any]:
         df = pd.DataFrame(req.records)
+        time_column = req.time_column
+        if "time_column" not in req.model_fields_set and time_column not in df.columns:
+            time_column = None
         rep = ForecastingEngine(include_deep=False).forecast(
             df,
             target_col=req.target_column,
-            time_col=req.time_column if (req.time_column and req.time_column in df.columns) else None,
+            time_col=time_column,
             horizon=req.horizon,
         )
         return to_json_object(
@@ -499,6 +502,7 @@ def create_app() -> FastAPI:
                 "champion_model": rep.champion_model,
                 "leaderboard": rep.leaderboard,
                 "forecast": rep.forecast.to_dict(orient="records"),
+                "time_axis": rep.metadata["time_axis"],
             }
         )
 

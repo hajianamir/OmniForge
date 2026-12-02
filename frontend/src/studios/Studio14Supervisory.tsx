@@ -76,6 +76,12 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
   // The shared cache is the single source of truth. A separate local copy
   // would survive server invalidation or hide a restored project's result.
   const evalRes = studioCache.s14_supervisory ?? null;
+  const exportScored = (format: 'csv' | 'xlsx') => {
+    if (!evalRes?.evaluation_id) return;
+    const query = new URLSearchParams({ evaluation_id: evalRes.evaluation_id });
+    apiDownload(`/api/workbench/s14/export/${format}?${query}`, `omniforge_supervisory_evaluation.${format}`)
+      .catch((e: unknown) => setErr(toErrorMessage(e)));
+  };
   const setEvalRes = (val: SupervisoryEvaluation) => setStudioResult('s14_supervisory', val);
   // Historical runs are independent of the current evaluation and can outlive
   // its invalidation. Scope the catalog response to its workspace snapshot so
@@ -160,7 +166,7 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
       const newest = (res.models || []).find((m) => m.target === trainingTarget && m.label.includes(res.trained_model ?? '')) || (res.models || [])[0];
       if (newest) setSelectedModelId(newest.model_id);
       onSync(res.state);
-      setMsg(`Trained '${res.trained_model}' (${res.metric}=${res.score}) and registered in Supervisory Monitor.`);
+      setMsg(`Trained '${res.trained_model}' (${res.metric}=${res.score}) and added to the Supervisory model catalog.`);
     } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
   };
 
@@ -287,12 +293,13 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
   const evaluateSingle = async () => {
     setBusy(true); setErr(null); setMsg(null);
     try {
-      const rec: Record<string, string | number> = {};
+      const rec: Record<string, string | number | null> = {};
       singleFeatCols.forEach((column) => {
         const value = singleInputs[column];
-        if (value === undefined || value === '') return;
         const kind = selectedModel?.input_types?.[column];
-        rec[column] = !kind && ws.numeric_columns.includes(column) && Number.isFinite(Number(value)) ? Number(value) : value;
+        rec[column] = value === undefined || value.trim() === ''
+          ? null
+          : !kind && ws.numeric_columns.includes(column) && Number.isFinite(Number(value)) ? Number(value) : value;
       });
       const numericOutcome = ws.numeric_columns.includes(selectedModel?.target ?? '');
       const observed = singleActual.trim();
@@ -321,6 +328,11 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
   const activeChampEq = evalRes?.champion_equation || previewChampEq;
   const activeBaseEq = evalRes ? evalRes.baseline_equation : previewBaseEq;
   const rootCause = evalRes?.root_cause_analysis || null;
+  const bridge = rootCause?.attribution_bridge;
+  const signed = (value: number | null | undefined, precision = 4) =>
+    typeof value === 'number' && Number.isFinite(value)
+      ? `${value >= 0 ? '+' : ''}${value.toFixed(precision)}`
+      : 'Unavailable';
   const gainVsBase = evalRes?.kpis?.model_vs_baseline_lift_pct ?? evalRes?.kpis?.mae_improvement_vs_baseline_pct;
   const compliance = evalRes?.kpis?.compliance_rate_pct;
   const complianceText = typeof compliance === 'number' ? `${compliance.toFixed(1)}%` : 'Unavailable';
@@ -353,10 +365,10 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
         </div>
         <div className="row">
           <ProvenancePill ws={ws} />
-          {evalRes && (
+          {evalRes?.evaluation_id && (
             <>
-              <button className="btn btn-sm" onClick={() => { apiDownload('/api/workbench/s14/export/csv', 'omniforge_supervisory_evaluation.csv').catch((e: unknown) => setErr(toErrorMessage(e))); }}>Export Scored CSV</button>
-              <button className="btn btn-sm" onClick={() => { apiDownload('/api/workbench/s14/export/xlsx', 'omniforge_supervisory_evaluation.xlsx').catch((e: unknown) => setErr(toErrorMessage(e))); }}>Export Scored XLSX</button>
+              <button className="btn btn-sm" onClick={() => exportScored('csv')}>Export Scored CSV</button>
+              <button className="btn btn-sm" onClick={() => exportScored('xlsx')}>Export Scored XLSX</button>
             </>
           )}
         </div>
@@ -397,19 +409,19 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
         </div>
 
         <div className="row" style={{ padding: 10, background: 'var(--bg)', borderRadius: 8, border: '1px solid var(--border)' }}>
-          <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)' }}>Quick-Train Any Model Family Directly:</span>
+          <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)' }}>Quick-train one model</span>
           <select value={quickMethod} onChange={(e) => setQuickMethod(e.target.value)}>
-            <optgroup label="Validated Baselines">
+            <optgroup label="Baseline models">
               <option value="ridge">Linear Baseline (Ridge / Logistic)</option>
-              <option value="decision_stump">Decision Tree Baseline</option>
+              <option value="decision_stump">Decision Stump Baseline</option>
             </optgroup>
             <optgroup label="Non-Parametric Analytical Models">
               <option value="gam_spline">Penalized B-Spline GAM (Non-Parametric)</option>
               <option value="nadaraya_watson">Nadaraya-Watson Kernel Estimator</option>
             </optgroup>
-            <optgroup label="Tree Ensembles (AutoML)">
+            <optgroup label="Tree Ensembles">
               <option value="random_forest">Random Forest Ensemble</option>
-              <option value="gradient_boosting">Gradient Boosting Champion</option>
+              <option value="gradient_boosting">Gradient Boosting</option>
             </optgroup>
             <optgroup label="Neural Networks / Deep Learning">
               <option value="tabnet">TabNet Neural Network</option>
@@ -438,7 +450,7 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
             <span className="badge badge-accent">Portable External Equations (Python · Excel · SQL · MATLAB)</span>
           </div>
           <p style={{ margin: '0 0 12px', fontSize: 12.5, color: 'var(--text-muted)' }}>
-            Exact analytical equations currently driving live predictions, tolerance bands, and Baseline deviation comparisons. Click <strong>Use Outside OmniForge</strong> or <strong>.py</strong> to export directly into external engineering, Excel, SQL, or SCADA/PLC environments.
+            Each model card identifies the equation type. For a surrogate, check the measured fidelity and its evaluation cohort before using an exported formula.
           </p>
           {activeChampEq && (
             <div style={{ marginBottom: activeBaseEq ? 12 : 0 }}>
@@ -669,12 +681,30 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
             </div>
           )}
 
+          {evalRes.input_scope && (
+            <p role="status">
+              {evalRes.input_scope.outcome_rows.toLocaleString()} rows supplied usable observed outcomes
+              {evalRes.input_scope.observed_outcome_column && ` in ${evalRes.input_scope.observed_outcome_column}`}.
+              {' '}{evalRes.input_scope.rows_without_observed_inputs.toLocaleString()} rows had all fitted inputs missing and received no prediction.
+            </p>
+          )}
+
           {/* Executive Engineering KPI Grid */}
           <div className="kpi-grid">
-            <div className="kpi-card"><div className="kpi-label">Records Evaluated</div><div className="kpi-value">{String(evalRes.kpis?.n_records ?? 0)}</div></div>
+            <div className="kpi-card"><div className="kpi-label">Rows with evaluated tolerances</div><div className="kpi-value">{String(evalRes.row_counts?.compliance_evaluable_rows ?? "Unavailable")}</div></div>
             <div className="kpi-card"><div className="kpi-label">Tolerance Compliance</div><div className="kpi-value" style={{ color: typeof compliance === 'number' ? (compliance >= 95 ? 'var(--green)' : 'var(--red)') : undefined }}>{complianceText}</div></div>
             <div className="kpi-card"><div className="kpi-label">Critical Breaches</div><div className="kpi-value">{String(evalRes.kpis?.breach_count ?? 0)}</div></div>
-            <div className="kpi-card"><div className="kpi-label">{classification ? 'Model Accuracy' : 'Model MAE / MAPE'}</div><div className="kpi-value" style={{ fontSize: 16 }}>{typeof evalRes.kpis?.mae === 'number' && typeof evalRes.kpis?.mape_pct === 'number' ? `${evalRes.kpis.mae.toFixed(3)} (${evalRes.kpis.mape_pct.toFixed(2)}%)` : typeof evalRes.kpis?.accuracy_pct === 'number' ? `${evalRes.kpis.accuracy_pct.toFixed(1)}%` : 'Unavailable'}</div></div>
+            <div className="kpi-card">
+              <div className="kpi-label">{classification ? 'Model Accuracy' : 'Model MAE / MAPE'}</div>
+              <div className="kpi-value" style={{ fontSize: 16 }}>
+                {classification
+                  ? (typeof evalRes.kpis?.accuracy_pct === 'number' ? `${evalRes.kpis.accuracy_pct.toFixed(1)}%` : 'Unavailable')
+                  : `${evalRes.kpis?.mae?.toFixed(3) ?? 'Unavailable'} / ${typeof evalRes.kpis?.mape_pct === 'number' ? `${evalRes.kpis.mape_pct.toFixed(2)}%` : 'Unavailable'}`}
+              </div>
+              {typeof evalRes.kpis?.mape_eligible_rows === 'number' && (
+                <small>MAPE uses {evalRes.kpis.mape_eligible_rows.toLocaleString()} rows. {(evalRes.kpis.mape_omitted_rows ?? 0).toLocaleString()} matched rows had undefined percentage error.</small>
+              )}
+            </div>
             <div className="kpi-card"><div className="kpi-label">{classification ? 'Baseline Accuracy' : 'Baseline MAE'}</div><div className="kpi-value" style={{ fontSize: 16 }}>{typeof evalRes.kpis?.baseline_mae === 'number' ? evalRes.kpis.baseline_mae.toFixed(3) : typeof evalRes.kpis?.baseline_accuracy_pct === 'number' ? `${evalRes.kpis.baseline_accuracy_pct.toFixed(1)}%` : 'Unavailable'}</div></div>
             <div className="kpi-card"><div className="kpi-label">Gain vs Baseline</div><div className="kpi-value" style={{ color: typeof gainVsBase === 'number' ? (gainVsBase >= 0 ? 'var(--green)' : 'var(--amber)') : undefined }}>{typeof gainVsBase === 'number' ? `${gainVsBase >= 0 ? '+' : ''}${gainVsBase.toFixed(1)}${classification ? ' pp' : '%'}` : 'Unavailable'}</div></div>
           </div>
@@ -685,7 +715,7 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
               <div className="card-title">
                 <span className="row" style={{ gap: 8 }}>
                   <Wrench size={16} style={{ color: '#f59e0b' }} />
-                  Root-Cause Attribution: What Caused the Increase (+) or Decrease (−) Relative to Baseline
+                  Model sensitivity to input changes
                 </span>
                 <span
                   className={`badge ${
@@ -696,7 +726,7 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
                         : 'badge-green'
                   }`}
                 >
-                  {String(rootCause.overall_direction || 'ALIGNED').replace(/_/g, ' ')}
+                  {String(rootCause.overall_direction || 'UNAVAILABLE').replace(/_/g, ' ')}
                 </span>
               </div>
 
@@ -705,37 +735,43 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
                 className="alert alert-info"
                 style={{ marginBottom: 12, fontSize: 13, lineHeight: 1.6 }}
               >
-                <strong>Engineering Root-Cause Diagnosis ({rootCause.attribution_scope}):</strong> {rootCause.summary_narrative}
+                <strong>Model comparison {rootCause.attribution_scope && `for ${rootCause.attribution_scope}`}</strong> {rootCause.summary_narrative}
               </div>
+
+              {bridge && (
+                <p role="status">
+                  {bridge.cohort_rows ?? 0} rows and {(bridge.features_attempted ?? 0) - (bridge.unavailable_features?.length ?? 0)} of {bridge.features_available ?? 0} inputs contributed sensitivity estimates.
+                  {bridge.response_class != null && ` Response is the probability of ${String(bridge.response_class)}.`}
+                  {' '}Unattributed model response change {signed(bridge.unattributed_change)}.
+                  {!!bridge.operational_reference_columns?.length && ` Reference values came from scored operational rows for ${bridge.operational_reference_columns.join(', ')}.`}
+                  {' '}Use the estimates to prioritize independent process checks.
+                </p>
+              )}
 
               {/* Signed Deviation KPIs */}
               <div className="kpi-grid" style={{ marginBottom: 14 }}>
                 <div className="kpi-card">
-                  <div className="kpi-label">Mean Δ vs Baseline</div>
+                  <div className="kpi-label">Mean observed outcome − reference</div>
                   <div className="kpi-value" style={{ fontSize: 17, color: (rootCause.mean_actual_vs_baseline_delta ?? 0) >= 0 ? '#f87171' : '#38bdf8' }}>
-                    {(rootCause.mean_actual_vs_baseline_delta ?? 0) >= 0 ? '+' : ''}
-                    {Number(rootCause.mean_actual_vs_baseline_delta ?? 0).toFixed(4)}
+                    {signed(rootCause.mean_actual_vs_baseline_delta)}
                   </div>
                 </div>
                 <div className="kpi-card">
-                  <div className="kpi-label">% Shift vs Baseline</div>
+                  <div className="kpi-label">Observed percentage shift vs reference</div>
                   <div className="kpi-value" style={{ fontSize: 17, color: (rootCause.mean_actual_vs_baseline_pct ?? 0) >= 0 ? '#f87171' : '#38bdf8' }}>
-                    {(rootCause.mean_actual_vs_baseline_pct ?? 0) >= 0 ? '+' : ''}
-                    {Number(rootCause.mean_actual_vs_baseline_pct ?? 0).toFixed(2)}%
+                    {rootCause.mean_actual_vs_baseline_pct != null ? `${signed(rootCause.mean_actual_vs_baseline_pct, 2)}%` : 'Unavailable'}
                   </div>
                 </div>
                 <div className="kpi-card">
-                  <div className="kpi-label">Champion − Baseline Δ</div>
+                  <div className="kpi-label">Mean model response − comparison model</div>
                   <div className="kpi-value" style={{ fontSize: 17 }}>
-                    {(rootCause.mean_champion_vs_baseline_delta ?? 0) >= 0 ? '+' : ''}
-                    {Number(rootCause.mean_champion_vs_baseline_delta ?? 0).toFixed(4)}
+                    {signed(rootCause.mean_champion_vs_baseline_delta)}
                   </div>
                 </div>
                 <div className="kpi-card">
-                  <div className="kpi-label">Unexplained Residual (Act − Model)</div>
+                  <div className="kpi-label">Mean observed outcome − prediction</div>
                   <div className="kpi-value" style={{ fontSize: 17, color: Math.abs(rootCause.mean_unexplained_residual ?? 0) > Math.abs(rootCause.mean_champion_vs_baseline_delta ?? 0) ? '#fbbf24' : 'var(--green)' }}>
-                    {(rootCause.mean_unexplained_residual ?? 0) >= 0 ? '+' : ''}
-                    {Number(rootCause.mean_unexplained_residual ?? 0).toFixed(4)}
+                    {signed(rootCause.mean_unexplained_residual)}
                   </div>
                 </div>
               </div>
@@ -744,7 +780,7 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
               {(rootCause.all_factor_attributions?.length ?? 0) > 0 && (
                 <div style={{ marginBottom: 14 }}>
                   <DivergingDriverBarSVG
-                    title="Signed Factor Attribution Tornado — Drivers of Increase (+Δ) vs. Decrease (−Δ) Relative to Baseline"
+                    title="Signed changes in model response"
                     subtitle={rootCause.attribution_method}
                     items={rootCause.all_factor_attributions ?? []}
                   />
@@ -756,13 +792,13 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
                 <div className="card" style={{ marginBottom: 0, borderTop: '2px solid #f87171' }}>
                   <div className="card-title" style={{ color: '#f87171' }}>
                     <span className="row" style={{ gap: 6 }}>
-                      <TrendingUp size={15} /> Factors Driving INCREASE (+Δ Above Baseline)
+                      <TrendingUp size={15} /> Positive model sensitivities
                     </span>
                     <span className="badge badge-red">{rootCause.increase_drivers?.length ?? 0}</span>
                   </div>
                   {(rootCause.increase_drivers?.length ?? 0) > 0 ? (
                     <SimpleTable
-                      title="Upward Deviation Drivers (+Δ)"
+                      title="Positive sensitivity estimates"
                       rows={(rootCause.increase_drivers ?? []).map((d) => ({
                         Feature: d.feature,
                         'Live Mean': d.live_mean,
@@ -775,20 +811,20 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
                       maxRows={10}
                     />
                   ) : (
-                    <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>No significant upward (+Δ) drivers detected.</div>
+                    <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>No positive sensitivities were displayed.</div>
                   )}
                 </div>
 
                 <div className="card" style={{ marginBottom: 0, borderTop: '2px solid #38bdf8' }}>
                   <div className="card-title" style={{ color: '#38bdf8' }}>
                     <span className="row" style={{ gap: 6 }}>
-                      <TrendingDown size={15} /> Factors Driving DECREASE (−Δ Below Baseline)
+                      <TrendingDown size={15} /> Negative model sensitivities
                     </span>
                     <span className="badge badge-accent">{rootCause.decrease_drivers?.length ?? 0}</span>
                   </div>
                   {(rootCause.decrease_drivers?.length ?? 0) > 0 ? (
                     <SimpleTable
-                      title="Downward Deviation Drivers (−Δ)"
+                      title="Negative sensitivity estimates"
                       rows={(rootCause.decrease_drivers ?? []).map((d) => ({
                         Feature: d.feature,
                         'Live Mean': d.live_mean,
@@ -801,7 +837,7 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
                       maxRows={10}
                     />
                   ) : (
-                    <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>No significant downward (−Δ) drivers detected.</div>
+                    <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>No negative sensitivities were displayed.</div>
                   )}
                 </div>
               </div>
@@ -810,8 +846,11 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
               {(rootCause.remediation_playbook?.length ?? 0) > 0 && (
                 <div>
                   <SimpleTable
-                    title="Prioritized Corrective Engineering Playbook — How to Restore System to Baseline"
-                    rows={rootCause.remediation_playbook ?? []}
+                    title="Process checks for operator review"
+                    rows={(rootCause.remediation_playbook ?? []).map((row) => ({
+                      Priority: row.priority, Input: row.variable, 'Model sensitivity': row.impact_on_target,
+                      'Observed / Reference': row.live_vs_normal, 'Suggested check': row.corrective_action,
+                    }))}
                     maxRows={10}
                   />
                 </div>
@@ -847,7 +886,7 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
           {/* Active Alarm & Root-Cause Diagnostics Ledger */}
           <div className="card">
             <div className="card-title">
-              <span>Tolerance Breach &amp; Root-Cause Alarm Ledger ({filteredAlarms.length})</span>
+              <span>Tolerance Breach Alarm Ledger ({filteredAlarms.length})</span>
               <div className="row" style={{ gap: 6 }}>
                 {(['ALL', 'CRITICAL', 'WARNING'] as const).map((f) => (
                   <button key={f} className={`btn btn-sm ${alarmFilter === f ? 'btn-primary' : ''}`} onClick={() => setAlarmFilter(f)}>{f}</button>
@@ -864,10 +903,10 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
                     <div className="row" style={{ justifyContent: 'space-between', marginBottom: 10, gap: 10 }}>
                       <div>
                         <strong style={{ fontSize: 13.5, color: 'var(--accent)' }}>
-                          Single-Alarm Deep Root-Cause Drilldown
+                          Model sensitivity for one alarmed record
                         </strong>
                         <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                          Inspect exact input factors that pushed a specific alarmed reading above or below Baseline:
+                          Review how modeled input changes affect the prediction for this record.
                         </div>
                       </div>
                       <select
@@ -883,10 +922,10 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
                       </select>
                     </div>
                     <div className="alert alert-warn" style={{ marginBottom: 10, fontSize: 12.5 }}>
-                      <strong>Recommended Corrective Action for Record {inspectedAlarm.row_id}:</strong> {inspectedAlarm.recommended_fix}
+                      <strong>Suggested check for record {inspectedAlarm.row_id}:</strong> {inspectedAlarm.recommended_fix}
                     </div>
                     <DivergingDriverBarSVG
-                      title={`Record ${inspectedAlarm.row_id} — Signed Input Contribution to Baseline Deviation`}
+                      title={`Record ${inspectedAlarm.row_id} — Signed changes in model response`}
                       subtitle={`Actual=${inspectedAlarm.actual ?? 'N/A'} | Champion=${inspectedAlarm.predicted} | Baseline=${inspectedAlarm.baseline_predicted} | Δ vs Baseline=${inspectedAlarm.delta_vs_baseline ?? 'N/A'}`}
                       items={(inspectedAlarm.factor_breakdown ?? []).map((fb) => ({
                         feature: String(fb.feature),
@@ -900,14 +939,23 @@ export const Studio14Supervisory: React.FC<StudioProps> = ({ ws, onSync, studioC
                 )}
               </>
             ) : (
-              <div className="alert alert-success">Zero alarms in this severity filter — all readings operating inside permissible tolerance limits.</div>
+              <p>No alarms shown for this severity filter.</p>
             )}
           </div>
 
-          {/* Full Scored Live Telemetry Table */}
           <div className="card">
-            <div className="card-title">Full Scored Operational Telemetry (Actual vs. Model vs. Baseline)</div>
-            <SimpleTable title="Live Scored Operational Records" rows={evalRes.telemetry_rows || []} maxRows={120} />
+            <div className="card-title">Scored Operational Telemetry Preview</div>
+            {evalRes.row_counts ? (
+              <p>
+                Showing the first {Math.min(120, evalRes.row_counts.telemetry_preview_rows).toLocaleString()} rows.
+                {' '}Batch contains {evalRes.row_counts.input_rows.toLocaleString()} input rows,
+                {' '}{evalRes.row_counts.scored_rows.toLocaleString()} predictions,
+                {' '}{evalRes.row_counts.metric_evaluable_rows.toLocaleString()} rows with evaluable outcomes and
+                {' '}{evalRes.row_counts.compliance_evaluable_rows.toLocaleString()} rows with evaluable tolerances.
+                {' '}Exports contain all {evalRes.row_counts.export_rows.toLocaleString()} rows.
+              </p>
+            ) : <p>Run a new evaluation to export the full scored batch.</p>}
+            <SimpleTable title="Live Scored Operational Records" rows={(evalRes.telemetry_rows ?? []).slice(0, 120)} maxRows={120} />
           </div>
         </>
       )}

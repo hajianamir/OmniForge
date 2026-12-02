@@ -141,6 +141,8 @@ class ReportGenerator:
         feature_summary: dict[str, Any] | None = None,
         future_predictions_summary: dict[str, Any] | None = None,
         decision_summary: dict[str, Any] | None = None,
+        optimization_result: dict[str, Any] | None = None,
+        simulation_result: dict[str, Any] | None = None,
         # Optional live analytical objects for automatic chart/formula/diff enrichment
         df: pd.DataFrame | None = None,
         raw_df: pd.DataFrame | None = None,
@@ -346,6 +348,88 @@ class ReportGenerator:
             future_predictions_summary=future_predictions_summary,
             decision_summary=decision_summary,
         )
+        decision_results: dict[str, Any] = {}
+        if "decision_intelligence" in enabled:
+            evidence: list[str] = []
+            if optimization_result:
+                result = optimization_result
+                decision_results["optimization"] = result
+                estimation = result.get("return_estimation") or {}
+                detail = result.get("details") or {}
+                evidence.append(
+                    f"Portfolio optimization used {result.get('solver', 'unrecorded')} with status "
+                    f"{result.get('status', 'unrecorded')} and objective {result.get('objective_value', 'unrecorded')}. "
+                    f"Budget residual {detail.get('budget_residual', 'unrecorded')}, "
+                    f"maximum bound violation {detail.get('max_bound_violation', 'unrecorded')}."
+                )
+                if estimation:
+                    evidence.append(
+                        f"Estimated fractional returns per interval from {estimation.get('input_mode')} inputs, "
+                        f"using {estimation.get('n_intervals')} intervals from {estimation.get('n_source_rows')} rows "
+                        f"and {estimation.get('covariance_method')} covariance."
+                    )
+                else:
+                    evidence.append("This historical portfolio result has no recorded return-estimation design.")
+                if include_tables:
+                    assembled_tables["Portfolio Optimization"] = [{
+                        **{k: result.get(k) for k in ("solver", "status", "objective_value", "iterations")},
+                        **detail,
+                    }]
+                    if estimation:
+                        assembled_tables["Portfolio Estimation"] = [{
+                            k: v for k, v in estimation.items() if k not in {"asset_columns", "expected_returns"}
+                        }]
+                    if isinstance(result.get("solution"), dict):
+                        assembled_tables["Portfolio Allocations"] = [
+                            {"asset": asset, "weight": weight, "estimated_return": estimation.get("expected_returns", {}).get(asset)}
+                            for asset, weight in list(result["solution"].items())[:max_table_rows]
+                        ]
+            if simulation_result:
+                simulation = simulation_result
+                decision_results["simulation"] = simulation
+                scenario = simulation.get("scenario") or {}
+                evidence.append(
+                    f"Monte Carlo simulation used {simulation.get('n_simulations', 'unrecorded')} draws. "
+                    f"Lower 5% cutoff {simulation.get('var_95', 'unrecorded')}, "
+                    f"mean of the lowest 5% probability mass {simulation.get('cvar_95', 'unrecorded')}."
+                )
+                if scenario:
+                    evidence.append(
+                        f"Target {scenario['target_column']}, horizon {scenario['horizon_steps']} scenario steps, "
+                        f"seed {scenario['seed']}. The scenario uses {scenario['formula']} with independent normal "
+                        f"base (mean {scenario['base_mean']}, SD {scenario['base_std']}) and drift "
+                        f"(mean {scenario['drift_mean']}, SD {scenario['drift_std']}). "
+                        f"{scenario['n_used_rows']} of {scenario['n_source_rows']} active rows supplied finite target values."
+                    )
+                else:
+                    evidence.append("This historical simulation has no recorded horizon or distribution assumptions.")
+                if include_tables:
+                    assembled_tables["Simulation Outcomes"] = [{
+                        k: simulation.get(k) for k in ("n_simulations", "mean", "std", "min", "median", "max", "var_95", "cvar_95")
+                    }]
+                    if scenario:
+                        assembled_tables["Simulation Scenario"] = [{k: v for k, v in scenario.items() if k != "omitted_study_positions_zero_based"}]
+                        omitted_positions = scenario.get("omitted_study_positions_zero_based") or []
+                        if omitted_positions:
+                            assembled_tables["Simulation Omitted Rows"] = [
+                                {"study_position_zero_based": position} for position in omitted_positions[:max_table_rows]
+                            ]
+                    for field, label in (("percentiles", "Simulation Percentiles"), ("sensitivity_rank_corr", "Simulation Rank Sensitivities")):
+                        if simulation.get(field):
+                            assembled_tables[label] = [
+                                {"name": name, "value": value} for name, value in list(simulation[field].items())[:max_table_rows]
+                            ]
+                    if simulation.get("histogram"):
+                        assembled_tables["Simulation Histogram"] = simulation["histogram"][:max_table_rows]
+            if evidence:
+                decision = next((section for section in nar["sections"] if section["section_id"] == "decision_intelligence"), None)
+                if decision is None:
+                    nar["sections"].append({
+                        "section_id": "decision_intelligence", "heading": "Decision Intelligence",
+                        "body": evidence[0], "bullets": evidence[1:],
+                    })
+                else:
+                    decision["bullets"].extend(evidence)
         if appendix:
             nar["sections"].append({
                 "section_id": "dataset_appendix",
@@ -397,6 +481,7 @@ class ReportGenerator:
             "exclusions": list(exclusions or []) if "data_exclusions" in enabled else [],
             "raw_vs_processed": diff_dict if "data_exclusions" in enabled else {},
             "formulas_and_rules": formula_dicts if "mathematical_equations" in enabled else [],
+            **({"decision_results": decision_results} if decision_results else {}),
             "charts": chart_dicts,
             "tables": assembled_tables,
             "max_table_rows": max_table_rows,
