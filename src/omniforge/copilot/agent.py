@@ -198,6 +198,7 @@ class OmniForgeCopilotAgent:
         # Extract optional target column from patterns like "target=y" or "predict churn"
         target_match = re.search(r"target[=:\s]+['\"]?([A-Za-z0-9_]+)['\"]?", user_message, re.I)
         target_col = target_match.group(1) if target_match else "target"
+        domain_intent = re.search(r"\b(?:validate(?:\s+the)?\s+domain|domain[ _](?:validate|validation))\b", msg)
 
         try:
             if _contains_word(msg, ("register model", "model registry", "promote model", "model promotion")):
@@ -223,13 +224,34 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Inspect Pareto frontier trade-offs", "Register Pareto champion", "Promote to Production"]
 
-            elif _contains_word(msg, ("domain validate", "domain_validation", "validate domain")):
+            elif domain_intent is not None:
                 _require_dataset()
-                domain_name = target_col
-                res = self.tools.invoke("domain_validate", {"domain": domain_name, "dataset_name": None})
-                executed.append({"tool": "domain_validate", "arguments": {"domain": domain_name, "dataset_name": None}, "result": res})
-                reply_parts.append(f"Domain validation for '{domain_name}': {res.get('note', 'checks completed')}.")
-                next_steps = ["Address domain compliance gaps", "Generate Model Card"]
+                from omniforge.domains.plugin_sdk import default_domain_registry
+
+                suffix = msg[domain_intent.end():].lstrip(" :=")
+                name_match = re.match(r"""(?:for\s+)?["']?([a-z0-9][a-z0-9_-]*)""", suffix)
+                names = default_domain_registry.list_names()
+                domain_name = name_match.group(1) if name_match else None
+                if domain_name not in names:
+                    reply_parts.append(f"Choose a registered domain. Available domains include {', '.join(names)}.")
+                    next_steps = ["Validate domain finance", "List domains"]
+                else:
+                    args = {"domain": domain_name}
+                    res = self.tools.invoke("domain_validate", args)
+                    executed.append({"tool": "domain_validate", "arguments": args, "result": res})
+                    status = {
+                        "no_rules": "has no registered rules",
+                        "not_evaluated": "could not evaluate any registered rule",
+                        "partial": "ran with incomplete coverage",
+                        "passed": "passed all registered rules",
+                        "failed": "found failed rules",
+                    }[res["status"]]
+                    reply_parts.append(
+                        f"Validation for {res['domain']} on '{res['dataset']}' {status}. "
+                        f"Of {res['registered_rules']} registered rules, {res['passed_rules']} passed, "
+                        f"{res['failed_rules']} failed and {res['skipped_rules']} were skipped across {res['rows']} source rows."
+                    )
+                    next_steps = ["Profile data quality", "Summarize my active dataset"]
 
             elif _contains_word(msg, ("domain", "industry", "plugin")):
                 res = self.tools.invoke("list_domains")
@@ -280,6 +302,16 @@ class OmniForgeCopilotAgent:
                     f"exact duplicates removed={res['exact_duplicates_removed']}, outliers handled={res['outliers_detected']}."
                 )
                 next_steps = ["Run Automated EDA", "Train AutoML models with baseline benchmarks"]
+
+            elif _contains_word(msg, ("summarize", "summarise", "dataset summary", "study summary", "describe my dataset", "describe the dataset")):
+                _require_dataset()
+                res = self.tools.invoke("summarize_dataset")
+                executed.append({"tool": "summarize_dataset", "arguments": {}, "result": res})
+                reply_parts.append(
+                    f"'{res['dataset']}' contains {res['rows']} rows, {res['columns']} columns "
+                    f"including {res['numeric_columns']} numeric columns, and {res['missing_cells']} missing cells."
+                )
+                next_steps = ["Profile data quality", "Run Automated EDA"]
 
             elif _contains_word(msg, ("quality", "scorecard")):
                 _require_dataset()

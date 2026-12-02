@@ -164,6 +164,16 @@ class CopilotToolRegistry:
             self.memory.working_state["reports"][f"quality_{name}"] = rep
             return rep.model_dump()
 
+        def tool_summarize_dataset(dataset_name: str | None = None) -> dict[str, Any]:
+            name, df = self.memory.get_dataset(dataset_name)
+            return {
+                "dataset": name,
+                "rows": len(df),
+                "columns": df.shape[1],
+                "numeric_columns": df.select_dtypes(include=["number"]).shape[1],
+                "missing_cells": int(df.isna().sum().sum()),
+            }
+
         def tool_clean_data(
             dataset_name: str | None = None,
             numeric_imputation: str = "median",
@@ -543,30 +553,14 @@ class CopilotToolRegistry:
             domain: str,
             dataset_name: str | None = None,
         ) -> dict[str, Any]:
-            """Validate active dataset against an industry domain plugin (18 domains)."""
+            """Run an industry domain plugin's registered dataset rules."""
             from omniforge.domains.plugin_sdk import default_domain_registry
 
-            _, df = self.memory.get_dataset(dataset_name)
+            name, df = self.memory.get_dataset(dataset_name)
             plugin = default_domain_registry.get(domain)
-            if plugin is None:
-                available = ", ".join(p.metadata.name for p in default_domain_registry.list_plugins())
-                raise CopilotError(
-                    f"Unknown domain '{domain}'. Available: {available}",
-                    suggestions=["Select an available domain or train a model before registering it."],
-                )
-            checks = {}
-            if hasattr(plugin, "validate_dataset"):
-                checks = plugin.validate_dataset(df)
-            elif hasattr(plugin, "engineer_domain_features"):
-                engineered = plugin.engineer_domain_features(df)
-                checks = {
-                    "engineered_columns": [c for c in engineered.columns if c not in df.columns],
-                    "rows": int(len(engineered)),
-                }
-            else:
-                checks = {"note": f"Domain '{domain}' loaded; no validate_dataset method."}
-            self.memory.working_state["reports"][f"domain_{domain}"] = checks
-            return {"domain": domain, "compliance": getattr(plugin.metadata, "compliance_frameworks", []), **checks}
+            checks = plugin.validate_rules(df).model_dump()
+            self.memory.working_state["reports"][f"domain_{plugin.metadata.name}"] = checks
+            return {"dataset": name, **checks}
 
         def tool_register_model(
             model_name: str = "omniforge_champion",
@@ -716,6 +710,7 @@ class CopilotToolRegistry:
             CopilotTool("ingest_data", "Ingest dataset from file path, database URI, or API.", {"source": "str", "dataset_name": "str"}, tool_ingest_data),
             CopilotTool("generate_demo_data", "Generate a synthetic dataset for classification, regression, forecasting, or causal tasks.", {"task": "str", "n_samples": "int"}, tool_generate_demo_data),
             CopilotTool("profile_quality", "Profile 6-dimensional enterprise data quality score.", {"dataset_name": "str?"}, tool_profile_quality),
+            CopilotTool("summarize_dataset", "Summarize active dataset shape, numeric columns and missing cells.", {"dataset_name": "str?"}, tool_summarize_dataset),
             CopilotTool("clean_data", "Clean missing values, duplicates, strings, and outliers with audit report.", {"dataset_name": "str?", "numeric_imputation": "str"}, tool_clean_data),
             CopilotTool("run_eda", "Run Automated EDA with statistical profile and executive insights.", {"dataset_name": "str?", "target_column": "str?"}, tool_run_eda),
             CopilotTool("train_automl", "Train AutoML models with strong baseline benchmarking and carbon tracking.", {"target_column": "str", "time_budget_seconds": "float"}, tool_train_automl),
@@ -733,7 +728,7 @@ class CopilotToolRegistry:
             CopilotTool("split_lock", "Enforce leakage-safe Split Lock train/test integrity (LeakageGuard).", {"strategy": "str?", "test_size": "float?", "cv_folds": "int?", "time_col": "str?", "group_col": "str?", "target_col": "str?", "gap": "int?", "dataset_name": "str?"}, tool_split_lock),
             CopilotTool("pii_audit", "C8 zero-trust PII audit: detect + pseudonymize or block (fail-closed).", {"dataset_name": "str?", "pii_policy": "str?"}, tool_pii_audit),
             CopilotTool("pareto_automl", "C3 Green-AI Pareto AutoML with carbon / inference-latency budgets.", {"target_column": "str", "time_budget_seconds": "float?", "max_carbon_grams_co2e": "float?", "max_inference_latency_ms": "float?"}, tool_pareto_automl),
-            CopilotTool("domain_validate", "Validate active dataset against an industry domain plugin (18 domains).", {"domain": "str", "dataset_name": "str?"}, tool_domain_validate),
+            CopilotTool("domain_validate", "Run registered industry dataset rules and return rule and row coverage.", {"domain": "str", "dataset_name": "str?"}, tool_domain_validate),
             CopilotTool("register_model", "Register active model to the MLOps Model Registry (Studio 11).", {"model_name": "str?", "stage": "str?"}, tool_register_model),
             CopilotTool("promote_model", "Promote a registered model to a new stage (Studio 11).", {"model_name": "str", "version": "int", "stage": "str?"}, tool_promote_model),
             CopilotTool("list_studios", "List all 15 OmniForge Workbench studios and routes.", {}, tool_list_studios),

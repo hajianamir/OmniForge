@@ -18,6 +18,7 @@ from omniforge.config.loader import load_packaged_domain_config
 from omniforge.core.exceptions import DomainPluginError
 from omniforge.core.logging import get_logger
 from omniforge.data.validation import ValidationRule
+from omniforge.domains.validation import DomainValidationEvidence, validate_domain_rules
 
 logger = get_logger(__name__)
 
@@ -74,6 +75,13 @@ class BaseDomainPlugin(ABC):
     def get_validation_rules(self) -> list[ValidationRule]:
         """Return industry-specific data validation expectations."""
         return []
+
+    def validate_rules(self, df: pd.DataFrame) -> DomainValidationEvidence:
+        """Execute this plugin's declared validation rules and report their coverage."""
+        return validate_domain_rules(
+            df, domain=self.metadata.name, version=self.metadata.version,
+            frameworks=self.metadata.compliance_frameworks, rules=self.get_validation_rules(),
+        )
 
     @abstractmethod
     def generate_sample_dataset(self, n_samples: int = 200, random_state: int = 42) -> pd.DataFrame:
