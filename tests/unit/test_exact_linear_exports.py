@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
+import subprocess
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -49,3 +52,20 @@ def test_matrix_response_preserves_all_output_equations_after_reload(n_outputs: 
     assert [r.output_index for r in restored.output_equations] == list(range(n_outputs))
     result = [[evaluate(r, {"sensor": value}) for r in restored.output_equations] for value in x.sensor]
     np.testing.assert_allclose(result, model.predict(x), atol=1e-12)
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="A C compiler is required to execute the generated formula")
+def test_compiled_c_export_preserves_small_slope_in_physical_units(tmp_path: Path) -> None:
+    values = pd.DataFrame({"sensor": 1e13 * np.arange(5)})
+    model = LinearRegression().fit(values, np.arange(5))
+    report = ModelEquationExtractor.extract(model, target_name="reading")
+    source = tmp_path / "model.c"
+    source.write_text(
+        '#include <stdio.h>\nint main(void) { double feature_1 = 3e13;\n'
+        + report.formula_c + '\nprintf("%.17g", y_hat_reading); return 0; }\n',
+        encoding="utf-8",
+    )
+    program = tmp_path / "model"
+    subprocess.run(["cc", "-std=c99", str(source), "-o", str(program)], check=True)
+    result = subprocess.run([str(program)], capture_output=True, text=True, check=True)
+    assert float(result.stdout) == pytest.approx(model.predict(values.iloc[[3]])[0])
