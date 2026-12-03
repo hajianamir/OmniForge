@@ -275,11 +275,12 @@ pytest tests/unit/test_phase6.py -v
 
 - [`README.md`](README.md) — This file: project overview, installation, quickstart, studio map, CLI.
 - [`docs/user_guide.md`](docs/user_guide.md) — End-to-end user and operator guide: complete step-by-step workflow for all 15 studios, algorithm reference, threshold compendium, mathematical formulas, Python SDK patterns.
+- [`docs/reference/omniforge-complete-reference.md`](docs/reference/omniforge-complete-reference.md) — **The Complete Reference** (the full book): 8 parts, 48 chapters, 28 appendices covering every capability, the math behind it, worked examples, case studies, runbooks, 18 industry playbooks, troubleshooting, glossary and checklists. A print-ready HTML edition with MathJax-rendered mathematics is at [`docs/reference/omniforge-complete-reference.html`](docs/reference/omniforge-complete-reference.html).
+- [`docs/handbook/studio-mathematics.md`](docs/handbook/studio-mathematics.md) — Verified per-studio mathematics: the exact equations, estimators, guards, defaults and edge cases read from source.
+- [`docs/handbook/verification-report.md`](docs/handbook/verification-report.md) — Audit of the guides against source: confirmed defects, the corrections applied in-place, and remaining recommendations.
 - [`docs/architecture.md`](docs/architecture.md) — Layered architecture, directory map, architectural guarantees, migration notes.
 - [`docs/AUDIT_ANCHOR_REPLICATION.md`](docs/AUDIT_ANCHOR_REPLICATION.md) — Audit anchor semantics, off-host replication, witness patterns, runbook + rotation.
 - [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md) — NIST AI RMF (AI 100-1) risk register: 18 risks across GOVERN/MAP/MEASURE/MANAGE with controls, residuals and owners.
-- [`docs/P2_REMEDIATION_REPORT.md`](docs/P2_REMEDIATION_REPORT.md) — P2 hardening report: every gate, item, and measured before/after number (ruff, mypy, pytest, `tsc`, bundle split, correlation checks).
-- [`docs/MIGRATION_V3.md`](docs/MIGRATION_V3.md) — Migration guide from v3.x to v4.0.0.
 
 ---
 

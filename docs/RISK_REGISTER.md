@@ -3,7 +3,7 @@
 **Scope:** OmniForge v4.0.0 platform (API, workbench SPA, 18 industry domain plugins, AutoML/MLOps,
 responsible-AI modules, packaging/installer). **Framework:** NIST AI Risk Management Framework 1.0
 (GOVERN / MAP / MEASURE / MANAGE) and its trustworthy-AI characteristics. **Source of findings:**
-internal audit ([docs/AUDIT_REPORT.md](AUDIT_REPORT.md)) plus standing operational risks.
+internal audit plus standing operational risks.
 
 **Method:** each risk names the component, the NIST function(s) affected, likelihood × impact (H/M/L),
 existing controls (with file/env references), residual rating, owner, and status. Ratings are
@@ -91,8 +91,8 @@ Behavioral contract (enforced in `omniforge/mlops/continuous_training.py`):
 - **Metrics:** % rows Mitigated (target ≥80%), % `Open` with owner + date, audit coverage of
   safety decisions (CT kill-switch, cross-tenant allow/deny, anchor verification).
 
-*Companion docs: [docs/AUDIT_REPORT.md](AUDIT_REPORT.md) · [docs/AUDIT_ANCHOR_REPLICATION.md](AUDIT_ANCHOR_REPLICATION.md) ·
-[docs/architecture.md](architecture.md) · [docs/P2_REMEDIATION_REPORT.md](P2_REMEDIATION_REPORT.md) (historical).*
+*Companion docs: [docs/AUDIT_ANCHOR_REPLICATION.md](AUDIT_ANCHOR_REPLICATION.md) ·
+[docs/architecture.md](architecture.md).*
 
 ### Baseline evidence (RR-002)
 

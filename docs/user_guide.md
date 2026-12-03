@@ -13,9 +13,9 @@ Python: `3.12` – `3.15` | License: Apache-2.0
 3. [Version & Compatibility](#3-version--compatibility)
 4. [Exact Step-by-Step End-to-End Workflow](#4-exact-step-by-step-end-to-end-workflow)
 5. [Complete Guide to All 15 Studios](#5-complete-guide-to-all-15-studios)
-6. [Phase 6 — C5: Causal Drift Root-Cause Attribution Engine](#6-phase-6-c5-causal-drift-root-cause-attribution-engine)
-7. [Phase 6 — C7: Closed-Loop Digital Twin MPC Controller](#7-phase-6-c7-closed-loop-digital-twin-mpc-controller)
-8. [Phase 6 — C4: Air-Gapped Deterministic Copilot Tools](#8-phase-6-c4-air-gapped-deterministic-copilot-tools)
+6. [Causal Drift Root-Cause Attribution](#6-causal-drift-root-cause-attribution)
+7. [Closed-Loop Digital Twin Control](#7-closed-loop-digital-twin-control)
+8. [Air-Gapped Deterministic Copilot Actions](#8-air-gapped-deterministic-copilot-actions)
 9. [Complete Algorithm, Statistical Test & Rule Selection Reference](#9-complete-algorithm-statistical-test--rule-selection-reference)
 10. [Core Mathematical Formulas & Universal Threshold Compendium](#10-core-mathematical-formulas--universal-threshold-compendium)
 11. [Python SDK Reference — Core Patterns](#11-python-sdk-reference--core-patterns)
@@ -157,13 +157,13 @@ print(omniforge.__version__)                    # '4.0.0'
 print(omniforge.get_version_info())             # full metadata dict
 ```
 
-**Backward compatibility:** All Phase 1–5 APIs are preserved. v4.0.0 is additive — new classes, methods, tools, and endpoints are introduced without removing or changing existing public signatures. The `Split Lock` role migration (`admin` → `platform_admin` for cross-tenant access) is the only behavioral change; tenant-scoped `admin` remains fully functional within its own tenant.
+**Backward compatibility:** The entire public API is preserved. Releases are additive — new classes, methods, tools, and endpoints are introduced without removing or changing existing public signatures. The `Split Lock` role migration (`admin` → `platform_admin` for cross-tenant access) is the only behavioral change; tenant-scoped `admin` remains fully functional within its own tenant.
 
 ---
 
 ## 4. Exact Step-by-Step End-to-End Workflow
 
-Use this iterative CRISP-DM workflow to track lineage, compare baselines, and reserve data for final evaluation. Revisit preparation and modeling when the evidence calls for it. Choose a split that matches deployment and verify feature availability at prediction time.
+Use this iterative analytical workflow to track lineage, compare baselines, and reserve data for final evaluation. Revisit preparation and modeling when the evidence calls for it. Choose a split that matches deployment and verify feature availability at prediction time.
 
 | Step | Studio / Control | Requirement | Exact Action | Why & What Happens |
 |---:|---|---|---|---|
@@ -324,7 +324,7 @@ Studio 05 ranks features on the training partition when Split Lock is active. Pr
 
 **Purpose:** Unified predictive modeling studio combining four layers:
 
-**1. Multi-Backend AutoML Hub:** 4 native SOTA engines (`native_stacking`, `native_multilayer_stacker`, `native_evolutionary`, `native_fast_gbdt`) + 5 optional external adapters (FLAML, AutoGluon, H2O, TPOT, Auto-Sklearn). Mandatory strong baselines first, explicit lift over strongest baseline.
+**1. Multi-Backend AutoML Hub:** 4 native SOTA engines (`omniforge_native`, `multi_layer_stacker`, `evolutionary`, `meta_bayesian`) + 5 optional external adapters (FLAML, AutoGluon, H2O, TPOT, Auto-Sklearn). Mandatory strong baselines first, explicit lift over strongest baseline.
 
 **2. 5 True Non-Parametric Analytical Models:**
 | Model | Functional Form | Best For |
@@ -362,7 +362,7 @@ On graceful API shutdown the worker drains accepted work and then releases its S
 
 **Explainability:** Permutation Importance, Monte Carlo SHAP, LIME local surrogate, PDP/ICE profiles, Counterfactuals (Wachter/DiCE inverse-MAD L₁).
 
-**Fairness:** Disparate Impact, Equalized Odds, Demographic Parity. **EEOC 4/5ths rule:** DI in [0.80, 1.25] is compliant; < 0.80 is adverse impact violation.
+**Fairness:** Disparate Impact, Equalized Odds, Demographic Parity. **EEOC 4/5ths rule:** the auditor raises only when **DI < 0.80** (`disparate_impact_min=0.80`); there is **no upper bound** — DI > 1 is not flagged. Treat 0.80–1.25 as the customary two-sided engineering band, not an enforced threshold.
 
 **Mitigation guidance:** Kamiran–Calders reweighing is a recommendation, not a Workbench action. Compliance Model Cards are generated separately.
 
@@ -394,7 +394,7 @@ On graceful API shutdown the worker drains accepted work and then releases its S
 
 **Survival:** Kaplan-Meier Estimator, Cox Proportional Hazards (C-Index ≥ 0.75 strong discrimination).
 
-**✅ C7 — Closed-Loop Digital Twin MPC (Phase 6):**
+**Closed-Loop Digital Twin Control:**
 
 Endpoint: `POST /s09/twin-control`
 
@@ -406,19 +406,26 @@ subject to u_min ≤ u ≤ u_max
            x̂_{t+k+1|t} = A x̂_{t+k|t} + B u_{t+k}
 ```
 
-**Request Schema (`TwinControlReq`):**
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `n_x` | int | 2 | State dimension (1–16) |
-| `n_u` | int | 1 | Control dimension (1–8) |
-| `horizon` | int | 10 | MPC receding horizon H (1–100) |
-| `n_steps` | int | 8 | Closed-loop steps to apply (1–500) |
-| `dt` | float | 1.0 | Sampling period (0 < dt ≤ 3600) |
-| `setpoint` | list[float] \| null | null | Flat setpoint path; tiled across horizon if short |
-| `u_min` / `u_max` | list[float] \| null | null | Control input bounds |
-| `x_min` / `x_max` | list[float] \| null | null | State safety bounds |
-| `Q_diag` / `R_diag` | list[float] \| null | null | State/control cost diagonals |
-| `measurements` | list[list[float]] \| null | null | Per-step measurements (n_steps × n_x) |
+**Request Schema (`TwinControlReq`)** — the HTTP API exposes only the default
+**double-integrator** twin, so `n_x` and `n_u` are fixed constants (not free dimensions):
+
+| Field | Type | Default | Constraint | Description |
+|---|---|---|---|---|
+| `n_x` | `Literal[2]` | 2 | fixed | State dimension of the default twin (position + velocity) |
+| `n_u` | `Literal[1]` | 1 | fixed | Control dimension of the default twin |
+| `horizon` | int | 10 | 1–100 | MPC receding horizon $H$ |
+| `n_steps` | int | 8 | 1–500 | Closed-loop steps to apply |
+| `dt` | float | 1.0 | $0 < dt \le 3600$ | Sampling period |
+| `state_mode` | `"reset"\|"resume"` | `"reset"` | — | Fresh twin or resume the last compatible run |
+| `setpoint` | list[float] \| null | null | len = `n_x` | One **finite** setpoint value per state component |
+| `u_min` / `u_max` | list[float] \| null | null | len = `n_u` | Control input bounds (hard) |
+| `x_min` / `x_max` | list[float] \| null | null | len = `n_x` | State safety bounds (soft, may use slack) |
+| `Q_diag` / `R_diag` | list[float] \| null | null | len `n_x` / `n_u` | State / control cost diagonals |
+| `measurements` | list[list[float]] \| null | null | `n_steps × n_x` | Per-step measurements assimilated by the Kalman filter |
+
+Arbitrary twin dimensions remain available through the Python SDK
+(`ClosedLoopMPCController(twin, ...)` with a custom `DigitalTwinEngine`), not through
+`POST /s09/twin-control`.
 
 **Response:** `twin_control` report with `state_trajectory`, `control_history`, `setpoint`, `stage_costs`, `total_cost`, `all_constraints_satisfied`, `constraint_violations`, `solve_time_ms`, `slack_used`.
 
@@ -451,7 +458,7 @@ subject to u_min ≤ u ≤ u_max
 
 **Feature-store freshness:** Studios 11 and 14 show a tenant-scoped snapshot from `GET /api/workbench/feature-store/freshness`, refreshed every minute. It reports online vector counts, currently expired vectors and per-view stale alerts. Timestamp parsing falls back from event time to materialization time, matching online TTL retrieval; unknown timestamps are counted separately and nonpositive TTL disables expiry. Counts are snapshots of records still in the online store, not cumulative expiration events, and exclude purged records. The default tenant uses `paths.feature_store_dir`; other tenants use their workspace-isolated feature-store directory.
 
-**✅ C5 — Causal Drift Root-Cause Attribution (Phase 6):**
+**Causal Drift Root-Cause Attribution:**
 
 Endpoint: `POST /s11/root-cause`
 
@@ -478,7 +485,7 @@ Connects `DriftDetector` feature shifts → Delta-attribution per drifted featur
 
 **Export Formats:** PDF, XLSX, DOCX, PPTX, HTML, Markdown, CSV, JSON, LaTeX, Jupyter Notebook (.ipynb), Docker Microservice Bundle.
 
-**Sections:** 14 available chapters covering the full CRISP-DM workflow from ingestion to supervisory deployment.
+**Sections:** 14 available chapters covering the full analytical lifecycle from ingestion to supervisory deployment.
 
 ---
 
@@ -490,7 +497,7 @@ Connects `DriftDetector` feature shifts → Delta-attribution per drifted featur
 
 **Endpoint:** `POST /s13/chat` with `CopilotReq{message: string}`.
 
-**✅ C4 — Air-Gapped Deterministic Copilot Tools (Phase 6):**
+**Air-Gapped Deterministic Copilot Actions:**
 
 10 new deterministic offline tools:
 
@@ -525,7 +532,7 @@ Connects `DriftDetector` feature shifts → Delta-attribution per drifted featur
 **Tolerance Rules (Studio 14):**
 | Rule | Formula | Use Case |
 |---|---|---|
-| Max % Error | \|y − ŷ\| / max(\|y\|, ε) × 100% | Scale-invariant engineering KPIs |
+| Max % Error | $e^{\%}_i = \lvert y_i - \hat{y}_i\rvert / \lvert y_i \rvert \times 100$ for rows where $\lvert y_i \rvert > 0$; rows with $y_i = 0$ are **excluded** (set to `NaN`, never $y/\varepsilon$) | Scale-invariant engineering KPIs |
 | Max Absolute Error | \|y − ŷ\| | Temperature, pressure, voltage, currency caps |
 | Max σ Z-Score | zᵢ = (yᵢ − ŷᵢ) / σ_train | SPC (\|z\| ≥ 3 signals rare abnormal excursion) |
 | Baseline Ratio Envelope | Rᵢ = yᵢ / ŷ_baseline,ᵢ within [min, max] | Regime drift detection |
@@ -533,7 +540,7 @@ Connects `DriftDetector` feature shifts → Delta-attribution per drifted featur
 
 **Status LEDs:** `HEALTHY` (‖Z‖ < 2.0), `WARNING` (2.0 ≤ ‖Z‖ < 3.0), `CRITICAL_ALARM` (‖Z‖ ≥ 3.0).
 
-**✅ C5 — Signed Root-Cause Baseline Deviation Attribution (Phase 6):**
+**Signed Root-Cause Baseline Deviation Attribution:**
 
 Endpoint: `GET /s14/equations` and `POST /s14/root-cause`
 
@@ -547,7 +554,11 @@ Explicitly separates **Factors Driving INCREASE (+Δ Above Baseline)** from **Fa
 
 ---
 
-## 6. Phase 6 — C5: Causal Drift Root-Cause Attribution Engine
+## 6. Causal Drift Root-Cause Attribution
+
+> **What this capability is.** When a model's inputs shift, this engine distinguishes the
+> *upstream cause* from its *downstream symptoms*, so remediation targets the source rather
+> than the effect.
 
 ### 6.1 Overview
 
@@ -659,7 +670,11 @@ Accepts `RootCauseReq`. Splits the active dataframe into reference (first 50%) a
 
 ---
 
-## 7. Phase 6 — C7: Closed-Loop Digital Twin MPC Controller
+## 7. Closed-Loop Digital Twin Control
+
+> **What this capability is.** A constrained receding-horizon controller that steers a
+> simulated physical process toward a target while respecting actuator and safety limits,
+> correcting itself from live measurements.
 
 ### 7.1 Overview
 
@@ -749,7 +764,11 @@ Accepts `TwinControlReq`. Builds or reuses a cached Digital Twin, runs closed-lo
 
 ---
 
-## 8. Phase 6 — C4: Air-Gapped Deterministic Copilot Tools
+## 8. Air-Gapped Deterministic Copilot Actions
+
+> **What this capability is.** A fixed catalog of twenty-four offline actions that the
+> Copilot can execute from natural language, with no network access and no third-party model
+> service.
 
 ### 8.1 Overview
 
@@ -757,10 +776,10 @@ The C4 Copilot (`src/omniforge/copilot/tools.py`) extends `CopilotToolRegistry` 
 
 ### 8.2 All Copilot Tools (24 total)
 
-**Pre-Phase 6 Tools (14):**
+**Core analytics actions (14):**
 `ingest_data`, `generate_demo_data`, `profile_quality`, `clean_data`, `run_eda`, `train_automl`, `run_forecast`, `explain_model`, `audit_fairness`, `check_drift`, `run_causal`, `generate_pipeline_code`, `list_domains`, `workspace_status`
 
-**Phase 6 C4 Tools (10):**
+**Operational and governance actions (10):**
 
 | Tool | Category | Description |
 |---|---|---|
@@ -869,6 +888,12 @@ result = registry.invoke("pii_audit", {
 ---
 
 ## 10. Core Mathematical Formulas & Universal Threshold Compendium
+
+> **Canonical mathematics reference:** [`docs/handbook/studio-mathematics.md`](handbook/studio-mathematics.md)
+> gives the **verified** per-studio equations, estimator definitions, guards, defaults and
+> edge cases read directly from source. The tables below are the quick-reference digest;
+> wherever they differ, the handbook follows the code. Known corrections applied to this
+> guide are catalogued in [`docs/handbook/verification-report.md`](handbook/verification-report.md).
 
 ### 10.1 Core Analytical Formulas
 
@@ -1038,27 +1063,55 @@ reporter.export(payload, "report.html")   # or .pdf, .pptx, .docx, .xlsx, .ipynb
 
 Paths in this table are relative to `/api/workbench`.
 
-| Endpoint | Method | Studio | Description |
-|---|---|---|---|
-| `/s00/ingest` | POST | S00 | Ingest dataset |
-| `/s01/clean` | POST | S01 | Clean data |
-| `/s02/mine` | POST | S02 | Clustering & mining |
-| `/s03/catalog` | GET | S03 | List executable diagnostics modules |
-| `/s03/run` | POST | S03 | Run Universal Diagnostics |
-| `/s04/diagnostics` | POST | S04 | Diagnostics & baselines |
-| `/s05/features` | POST | S05 | Feature engineering |
-| `/s06/run` | POST | S06 | AutoML |
-| `/s07/advanced` | POST | S07 | Responsible AI |
-| `/s08/causal` | POST | S08 | Causal inference |
-| `/s09/twin-control` | POST | S09 | **C7 Twin MPC** |
-| `/s10/dag` | POST | S10 | DAG pipeline |
-| `/s11/root-cause` | POST | S11 | **C5 Root-cause** |
-| `/s11/drift` | POST | S11 | Drift detection |
-| `/s12/report` | POST | S12 | Executive reporting |
-| `/s13/chat` | POST | S13 | **C4 Copilot chat** |
-| `/s14/models` | GET | S14 | Supervisory models |
-| `/s14/root-cause` | POST | S14 | **C5 Root-cause (supervisory)** |
-| `/s14/equations` | GET | S14 | Champion vs baseline equations |
+The table below is generated from the registered FastAPI routes (`api/workbench.py` +
+`api/studios/*.py`) and lists every permission-gated route. Paths are relative to
+`/api/workbench`. For the full list including non-gated introspection routes, call
+`GET /api/workbench/state` or consult `docs/api_reference.md`.
+
+| Endpoint | Method | Studio | Permission | Description |
+|---|---|---|---|---|
+| `/s00/data_relationships` | GET | S00 | — | Dataset relationships & column overview |
+| `/s01/upload`, `/s01/sql/load`, `/s01/access/load`, `/s01/load-sample` | POST | S00 | — | Ingest CSV/XLSX/SQL/Access/benchmark |
+| `/s01/quality`, `/s01/profile`, `/s01/profile-reference` | POST | S01 | — | 6-D quality score & reference comparison |
+| `/s01/clean` | POST | S01 | — | Apply cleaning (respect Split Lock) |
+| `/s01/deleted-audit` | GET | S01 | — | Forensic deleted-records audit log |
+| `/s01/undo`, `/s01/revert`, `/s01/reset-raw` | POST | S01 | — | Reversibility |
+| `/s02/clustering`, `/s02/clustering/commit` | POST | S02 | — | Clustering preview / commit |
+| `/s02/anomaly`, `/s02/anomaly/commit` | POST | S02 | — | Anomaly screening / commit |
+| `/s02/mining`, `/s02/advanced_mining` | POST | S02 | — | Association rules, subgroups, manifolds |
+| `/s03/catalog` | GET | S03 | — | List executable diagnostics modules |
+| `/s03/run` | POST | S03 | — | Run Universal Diagnostics & baselines |
+| `/s04/eda` | POST | S04 | — | Automated EDA |
+| `/s04/hypothesis` | POST | S04 | — | Single hypothesis test |
+| `/s05/engineer`, `/s05/select` | POST | S05 | — | Feature engineering / consensus selection |
+| `/s06/automl` | POST | S06 | `model:train` | AutoML (supports `async_job`) |
+| `/s06/nonparametric` | POST | S06 | `model:train` | 5 non-parametric analytical models |
+| `/s06/deep-learning` | POST | S06 | `model:train` | Deep benchmark |
+| `/s06/predict-single`, `/s06/predict-batch` | POST | S06 | `model:read` | Score with fitted schema |
+| `/s06/export-formula` | GET | S06 | — | External deployment formula kit |
+| `/s07/explain` | POST | S07 | — | Permutation / SHAP / PDP / counterfactuals |
+| `/s07/fairness` | POST | S07 | `mlops:write` | Fairness audit & model card |
+| `/s08/forecast` | POST | S08 | — | Statistical / ML / deep forecasting |
+| `/s08/causal` | POST | S08 | — | IPW / AIPW / PSM / DML / IV / DiD / CATE |
+| `/s08/optimize` | POST | S08 | — | Markowitz / LP / MILP / assignment / VRP |
+| `/s08/simulate` | POST | S08 | — | Monte Carlo / DES / ABM |
+| `/s09/nlp`, `/s09/vision`, `/s09/graph`, `/s09/recommend`, `/s09/survival` | POST | S09 | — | Specialized modalities |
+| `/s09/twin-control` | POST | S09 | `mlops:write` | **C7 closed-loop twin MPC** |
+| `/s10/run` | POST | S10 | — | DAG pipeline execution |
+| `/s11/overview` | GET | S11 | — | Registry + drift overview |
+| `/s11/register`, `/s11/promote`, `/s11/rollback` | POST | S11 | — | Model lifecycle |
+| `/s11/drift` | POST | S11 | `mlops:read` | PSI / KS / JS / Wasserstein drift |
+| `/s11/root-cause` | POST | S11 | `mlops:read` | **C5 causal drift root-cause** |
+| `/s12/catalog` | GET | S12 | — | Report section catalog (14 sections) |
+| `/s12/compile` | POST | S12 | `report:generate` | Compile report payload |
+| `/s12/export/{fmt}` | GET | S12 | `report:generate` | Export PDF/XLSX/DOCX/PPTX/… |
+| `/s13/chat` | POST | S13 | `copilot:use` | **C4 deterministic Copilot** |
+| `/s14/models` | GET | S14 | — | Supervisory model catalog |
+| `/s14/equations` | GET | S14 | — | Champion vs baseline equations |
+| `/s14/quick-train` | POST | S14 | `model:train` | Quick-train supervisory model |
+| `/s14/evaluate-file`, `/s14/evaluate-sql`, `/s14/evaluate-access`, `/s14/evaluate-demo-batch`, `/s14/evaluate-single` | POST | S14 | `data:write` / `mlops:write` | Live tolerance evaluation |
+| `/s14/root-cause` | POST | S14 | `mlops:read` | **C5 signed attribution** |
+| `/s14/export/{fmt}` | GET | S14 | `report:generate` | Scored audit-log export |
 
 ### 12.3 Copilot Tool Execution
 
@@ -1256,7 +1309,13 @@ Green AI Carbon Tracker reports `emissions_g_co2eq` for every AutoML and forecas
 
 ---
 
-*End of User Guide. For architecture details, see [`docs/architecture.md`](docs/architecture.md). For audit anchor replication, see [`docs/AUDIT_ANCHOR_REPLICATION.md`](docs/AUDIT_ANCHOR_REPLICATION.md). For risk register, see [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md).*
+*End of User Guide. For the verified per-studio equations, see
+[handbook/studio-mathematics.md](handbook/studio-mathematics.md). For documented
+discrepancies and applied corrections, see
+[handbook/verification-report.md](handbook/verification-report.md). For architecture
+details, see [architecture.md](architecture.md). For audit anchor replication, see
+[AUDIT_ANCHOR_REPLICATION.md](AUDIT_ANCHOR_REPLICATION.md). For risk register, see
+[RISK_REGISTER.md](RISK_REGISTER.md).*
 
 ### Run-level predictor scope
 
