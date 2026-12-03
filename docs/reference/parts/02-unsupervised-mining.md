@@ -186,7 +186,7 @@ examples.
 | **PCA reconstruction** | $\lVert x - P x \rVert_2^2$ | Anomalies in correlated linear structure |
 | **MAD** | $\lvert x - \operatorname{median} \rvert / (1.4826\,\mathrm{MAD})$ | Robust univariate deviation |
 | **Z-score** | $(x - \bar{x})/\sigma_x$ | Approximately Gaussian data |
-| **Ensemble** | rank-average of several detectors | Default; robust to any single detector's failure |
+| **Ensemble** | mean of per-detector training-ECDF percentile calibrations (rank-equivalent) | Default; robust to any single detector's failure |
 
 ### 11.3 Contamination
 

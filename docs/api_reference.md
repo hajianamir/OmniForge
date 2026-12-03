@@ -166,7 +166,7 @@ The engineering response identifies newly generated and refreshed feature names.
 | `/s07/counterfactual` | POST | Wachter/DiCE counterfactuals |
 | `/s07/model-card` | POST | ISO/NIST Model Card generation |
 
-**Fairness Threshold:** Disparate Impact in [0.80, 1.25] is EEOC 4/5ths compliant.
+**Fairness Threshold:** the auditor raises a violation **only** when Disparate Impact < 0.80 (`disparate_impact_min=0.80`; DI = min/max selection rates, so DI ≤ 1 by construction). There is **no** upper bound — DI > 1 is never flagged. The customary [0.80, 1.25] policy band refers to the reciprocal unprivileged/privileged ratio and is not an enforced threshold here.
 
 ---
 

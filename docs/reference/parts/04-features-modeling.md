@@ -140,12 +140,15 @@ The $\ell_1$ penalty drives some coefficients exactly to zero, selecting a spars
 ### 19.5 Four-method consensus
 
 Single selectors disagree, and the disagreement is informative. The **4-method consensus**
-selector intersects the top-$k$ sets produced by four base selectors and retains only the
-features on which they agree. Agreement across filter, embedded and wrapper families is a
-stronger signal than any one ranking.
+selector scores every feature under four base selectors, min-max normalises each method's
+scores (pinning perfect-separation features to 1.0), and takes the **mean normalised score
+across the four methods**; the top-$k$ features by that consensus score are selected. The
+four methods therefore *vote with weights* rather than intersecting: a feature absent from
+one method's top-$k$ is not excluded, it is simply scored lower. Agreement across filter,
+embedded and wrapper families still produces a stronger signal than any one ranking.
 
-The trade-off is conservatism: consensus keeps fewer features and may miss a feature only
-one method can see.
+The trade-off is conservatism: a feature only one method ranks highly will score low on the
+mean and may not clear the top-$k$.
 
 ### 19.6 Leakage-safe ranking
 

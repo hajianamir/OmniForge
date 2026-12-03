@@ -1,6 +1,6 @@
 # OmniForge Studio Mathematics Handbook
 
-**Version:** 4.0.0 | **Schema:** 2.0 | **Python:** 3.12–3.15
+**Version:** 4.0.0 | **Schema:** 2.0 | **Python:** ≥ 3.12 (CI-validated on 3.12 and 3.13; containers built on 3.12)
 
 This handbook gives the **verified** mathematical definitions actually implemented in
 OmniForge, one section per studio, plus the API precision notes required to reproduce
@@ -344,13 +344,18 @@ tables, while sparse $2 \times 2$ tables fall back to Fisher's exact test in the
 
 ### Power / Sample Size
 
-`two_sample_power_sample_size` solves
+`two_sample_power_sample_size` uses the normal approximation
 
 $$
 n = \frac{2\,(z_{1-\alpha/2} + z_{1-\beta})^2}{d^2}
 $$
 
-for the per-group sample size at a given effect size $d$.
+**only as a starting guess** for the per-group sample size at a given effect size $d$.
+It then finds the smallest integer $n \ge 2$ satisfying the **exact non-central-$t$ power**
+$P\bigl(\lvert T_{2n-2,\,\delta} \rvert > t_{1-\alpha/2,\,2n-2}\bigr) \ge$ power with
+$\delta = d\sqrt{n/2}$. Both are returned: `n_per_group` (the exact non-central-$t$
+solution) and `normal_approx_n_per_group` (the formula above). The normal form
+systematically under-sizes at moderate-to-large $d$.
 
 ---
 
@@ -454,12 +459,17 @@ $\sum_i w_i \le 10^{-12} \Rightarrow \sum_i w_i := 1$. The pairwise squared dist
 the algebraic identity
 $\lVert a-b \rVert^2 = \lVert a \rVert^2 + \lVert b \rVert^2 - 2 a^{\!\top} b$.
 
-**Effective degrees of freedom** of the smoother:
+**Effective degrees of freedom** of the smoother. The code reports
 
 $$
-\mathrm{EDF} = \sum_{i=1}^{N} \frac{1}{\sum_{j=1}^{N} K_h(x_i - x_j)}
-\quad (\text{fallback } \sqrt{N_{\text{anchors}}} \text{ if any row sum} < 1)
+\mathrm{EDF} = \sum_{i=1}^{N} \frac{1}{\max\bigl(\sum_{j=1}^{N} K_h(x_i - x_j),\; 1\bigr)}
 $$
+
+i.e. each anchor's row sum is **floored at $1$** before inversion, so $\mathrm{EDF} \le N$ and
+terminates at $N$ in the sparse/degenerate regime. This is **not** the raw smoother trace
+$\sum_i 1/S_{ii}$ (which would diverge as $N$ grows); it is the floored variant implemented in
+`models/nonparametric.py` and is reported as a bounded complexity diagnostic. Fallback to
+$\sqrt{N_{\text{anchors}}}$ (minimum $1$) if the trace computation raises.
 
 Classification uses the normalized-weight class mass
 $p(c \mid x) = \sum_i \bar{w}_i \, \mathbf{1}[y_i = c]$.
@@ -666,10 +676,16 @@ with $B$ repeats; features are permuted independently and the metric degradation
 **Disparate Impact (4/5ths rule):**
 
 $$
-\mathrm{DI} = \frac{P(\hat{Y}=1 \mid A = \text{unprivileged})}{P(\hat{Y}=1 \mid A = \text{privileged})}
+\mathrm{DI} = \frac{\min_g r_g}{\max_g r_g}, \qquad r_g = P(\hat{Y}=1 \mid A = g)
 $$
 
-EEOC band: $\mathrm{DI} \in [0.80, 1.25]$ compliant; $< 0.80$ adverse impact.
+so $\mathrm{DI} \le 1$ by construction. The four-fifths (80%) rule is an adverse-impact
+**screen on the lower bound**: the auditor raises a violation **only** when
+$\mathrm{DI} < 0.80$ (`evaluation/fairness.py`; `disparate_impact_min = 0.80`). There is
+**no upper bound** — $\mathrm{DI} = 1$ (parity) is never flagged. The customary
+$[0.80, 1.25]$ band quoted in policy documents refers to the reciprocal orientation
+$P(\hat{Y}=1\mid A=\text{unprivileged}) / P(\hat{Y}=1\mid A=\text{privileged})$, which can
+exceed 1; it is a reference convention, **not** an enforced threshold here.
 
 **Demographic Parity difference:**
 $\Delta_{\text{DP}} = P(\hat{Y}=1 \mid A=a) - P(\hat{Y}=1 \mid A=b)$.
@@ -796,7 +812,9 @@ $$
 
 (HC1 Neyman-orthogonal). **IV-2SLS** reports the first-stage partial $R^2$ and partial $F$,
 uses HC1 structural residuals on the **actual** treatment, and warns of a weak instrument
-when partial $F <$ **16.38** (Stock–Yogo 10% max-Wald-size critical value). Meta-learners
+when partial $F <$ **16.38** (Stock–Yogo 10% maximal-IV-size critical value, for
+**1 endogenous regressor and 1 excluded instrument**; the critical value changes with the
+number of instruments). Meta-learners
 (S/T/X) use `RandomForestRegressor(n_estimators=80, max_depth=6)`; the X-learner
 propensity-weights $ps \cdot \tau_0 + (1 - ps) \tau_1$ with a bootstrap SE.
 
@@ -966,6 +984,9 @@ Spearman-correlated the Gaussian equivalent is
 $$
 \rho_G = 2 \sin\!\Bigl(\frac{\pi \rho_S}{6}\Bigr)
 $$
+
+This identity is **exact for Gaussian marginals**; it is an approximation when the true
+(not Gaussian) copula differs (Kruskal 1958 / Clemen–Reilly 1999).
 
 (Kruskal 1958 / Clemen–Reilly 1999). PSD is enforced by eigendecomposition with
 $\lambda \leftarrow \max(\lambda, 10^{-6})$ and re-standardization to unit diagonal;
@@ -1280,14 +1301,14 @@ $\lvert (x_{jc} - \bar{x}_j) / \sigma_j \rvert \ge 2$.
 |---|---|---|---|
 | Missing rate / column | $< 5\%$ | $5$–$30\%$ (KNN/MICE + indicator) | $> 40$–$50\%$ (drop unless mandated) |
 | Skewness $\lvert \gamma_1 \rvert$ | $< 0.5$ | $0.5$–$1.0$ | $> 1.0$ (Yeo–Johnson / non-parametric) |
-| IQR / MAD / Z fences | in bounds | $1.5\times$IQR, MAD $> 3.5$, $\lvert z \rvert > 3$ | $3\times$IQR, $\lvert z \rvert > 4$ |
+| IQR / MAD / Z fences | in bounds | Studio 01 cleaning fences (default $t = 1.5$): $1.5\times$IQR, $1.5\times(1.4826\,\mathrm{MAD})$, $\lvert z \rvert > 1.5$. Intake screen (Studio 00): $\lvert M_i \rvert > 3.5$ on the $0.6745$-scaled modified Z, report-only | $3\times$IQR, $\lvert z \rvert > 4$ (extreme) |
 | Silhouette | $\ge 0.50$ | $0.25$–$0.50$ | $< 0.25$ |
 | VIF | $< 5$ | $5$–$10$ | $> 10$ (prune / PCA) |
 | Significance $\alpha$ | 0.05 | 0.01 | 0.001 |
 | Cohen's $d$ / $\lvert r \rvert$ | $d \ge 0.8$ / $\lvert r \rvert \ge 0.5$ | $d = 0.5$ / $\lvert r \rvert = 0.3$ | $d \le 0.2$ / $\lvert r \rvert \le 0.1$ |
 | Apriori lift | $\ge 1.5$ | $1.1$–$1.5$ | $\le 1.0$ |
-| Disparate Impact | $0.80$–$1.25$ | $0.70$–$0.80$ | $< 0.80$ (adverse) |
-| PSI drift | $< 0.10$ | $0.10$–$0.25$ | $\ge 0.25$ (retrain) |
+| PSI drift | $< 0.10$ | $0.10$–$0.25$ (WARNING also raised by KS $p < 0.05$ even when PSI $< 0.10$) | $\ge 0.25$ (retrain) |
+| Disparate Impact | $\ge 0.80$ (enforced; $\mathrm{DI}\le 1$ by construction) | $0.80$–$1.00$ borderline | $< 0.80$ (adverse — enforced); no upper bound |
 | SPC residual $\lvert z \rvert$ | $< 2.0$ | $2.0$–$3.0$ | $\ge 3.0$ (alarm) |
 | Survival $C$-index | $\ge 0.75$ | $0.65$–$0.75$ | $\le 0.55$ |
 | Surrogate fidelity $R^2$ | $\ge 0.80$ | $0.80$ down to unverified | unverified → inspection only |

@@ -400,10 +400,10 @@ Endpoint: `POST /s09/twin-control`
 
 Solves the constrained receding-horizon quadratic program:
 ```
-u*_{t:t+H} = argmin  Σ ||H x̂_{t+k|t} - r_{t+k}||_Q² + ||u_{t+k}||_R²
+u*_{t:t+H} = argmin  Σ ||x̂_{t+k+1|t} - r_{t+k}||_Q² + ||u_{t+k}||_R²
 subject to u_min ≤ u ≤ u_max
-           x_min ≤ x̂ ≤ x_max        (state safety bounds)
-           x̂_{t+k+1|t} = A x̂_{t+k|t} + B u_{t+k}
+           x_min ≤ x̂ ≤ x_max        (state safety bounds, softened via non-negative slack)
+           x̂_{t+k+1|t} = A x̂_{t+k|t} + B u_{t+k}   (dynamics as equality constraints)
 ```
 
 **Request Schema (`TwinControlReq`)** — the HTTP API exposes only the default
@@ -567,7 +567,7 @@ The C5 engine (`src/omniforge/mlops/root_cause.py`) implements a complete **drif
 ```
 Step 1: DriftDetector (PSI / Wasserstein / JS) on reference vs current
    → per-feature drift status (HEALTHY / WARNING / CRITICAL)
-Step 2: Delta-SHAP attribution (InterpretabilityEngine.explain_shap_local)
+Step 2: Delta-attribution (heuristic prediction-shift ranking via InterpretabilityEngine.explain_shap_local; not a SHAP estimate)
    → prediction-shift per drifted feature
 Step 3: CausalDiscovery structural DAG (PC skeleton + orientation)
    → parent map: {child: set of parents}
@@ -589,7 +589,7 @@ Step 5: Remediation prescriptions
 | `psi` | float \| null | Population Stability Index |
 | `wasserstein_distance` | float \| null | Wasserstein distance |
 | `js_divergence` | float \| null | Jensen-Shannon divergence |
-| `delta_prediction` | float | Delta-SHAP attribution (prediction shift) |
+| `delta_prediction` | float | Delta-attribution (heuristic interventional prediction shift; a ranking signal, not a SHAP estimate) |
 | `abs_delta_prediction` | float | Absolute attribution magnitude |
 | `is_root_cause` | bool | True if classified as root cause |
 | `is_symptom` | bool | True if classified as symptom |
@@ -618,7 +618,7 @@ Step 5: Remediation prescriptions
 
 PC-style constraint-based causal discovery:
 
-1. **PC Skeleton:** Start with complete graph, drop edges where X ⟂ Y \| S (partial correlation CI test, α = 0.05, max conditioning set size = 2)
+1. **PC Skeleton:** Start with complete graph, drop edges where X ⟂ Y \| S (partial correlation CI test, α = 0.05, with a maximum conditioning-set size of `max_cond_set_size` — default 2, capped at 4; set on `DriftRootCauseAnalyzer`)
 2. **Orientation:** Temporal drift onset → drift magnitude → naming heuristics → column order (deterministic tiebreak)
 3. **Cycle Detection & Removal:** DFS-based cycle detection; breaks cycles by removing weakest-orientation edge (smallest \|drift_a − drift_b\|)
 
@@ -681,10 +681,10 @@ Accepts `RootCauseReq`. Splits the active dataframe into reference (first 50%) a
 The C7 controller (`src/omniforge/simulation/closed_loop.py`) implements a constrained receding-horizon Model Predictive Controller for a linear state-space Digital Twin:
 
 ```
-u*_{t:t+H} = argmin  Σ ||H x̂_{t+k|t} - r_{t+k}||_Q² + ||u_{t+k}||_R²
+u*_{t:t+H} = argmin  Σ ||x̂_{t+k+1|t} - r_{t+k}||_Q² + ||u_{t+k}||_R²
 subject to u_min ≤ u ≤ u_max
-           x_min ≤ x̂ ≤ x_max
-           x̂_{t+k+1|t} = A x̂_{t+k|t} + B u_{t+k}
+           x_min ≤ x̂ ≤ x_max   (state bounds softened via non-negative slack)
+           x̂_{t+k+1|t} = A x̂_{t+k|t} + B u_{t+k}   (dynamics as equality constraints)
 ```
 
 Solved with `scipy.optimize.minimize` (SLSQP). Deterministic, offline, air-gapped safe.
@@ -871,9 +871,9 @@ result = registry.invoke("pii_audit", {
 | GMM | Probabilistic elliptical | Overlapping or elongated clusters | Sensitive when features ≫ samples |
 | DBSCAN | Density-based + noise | Arbitrary non-convex shapes, noise isolation | Sensitive to sharp density variations |
 | Agglomerative / Spectral | Hierarchical / Graph Laplacian | Nested hierarchies or non-convex rings (n < 5,000) | Quadratic scaling on large tables |
-| Isolation Forest | Random partition | Fast general-purpose anomaly detector | May miss tiny local density pockets |
-| LOF | Local reachability | Anomalies hiding in varying-density clusters | Sensitive to neighborhood size k |
-| One-Class SVM | Kernel envelope | Tight boundary around clean baseline | Slower on large n |
+
+Isolation Forest, LOF and One-Class SVM are **anomaly detectors**, not clustering
+algorithms; see §9.1. They are already listed there.
 
 ### 9.3 All 17 Statistical & Hypothesis Tests
 
@@ -935,8 +935,8 @@ result = registry.invoke("pii_audit", {
 | Significance (α) | 0.05 (standard) | 0.01 (confirmatory) | 0.001 (safety-critical) |
 | Effect Size (Cohen's d / \|r\|) | d ≥ 0.8 / \|r\| ≥ 0.5 | d = 0.5 / \|r\| = 0.3 | d ≤ 0.2 / \|r\| ≤ 0.1 |
 | Apriori Lift | ≥ 1.5 (strong) | 1.1–1.5 (modest) | ≤ 1.0 (independent) |
-| Disparate Impact | 0.80–1.25 (EEOC compliant) | 0.70–0.80 (borderline) | < 0.80 (adverse impact) |
-| Covariate Drift (PSI) | < 0.10 (stable) | 0.10–0.25 (investigate) | ≥ 0.25 (major — retrain) |
+| Disparate Impact | ≥ 0.80 enforced (min/max selection rates; DI ≤ 1 by construction) | 0.80–1.00 borderline above the floor | < 0.80 (adverse impact — enforced). The customary [0.80, 1.25] policy band refers to the unprivileged/privileged ratio, a different orientation, and is **not** an enforced threshold here |
+| Covariate Drift (PSI) | < 0.10 (stable) | 0.10–0.25 (investigate). WARNING may also be raised by KS p < 0.05 even when PSI < 0.10 | ≥ 0.25 (major — retrain) |
 | SPC Residual Z-Score (S14) | \|Z\| < 2.0 (HEALTHY) | 2.0 ≤ \|Z\| < 3.0 (WARNING) | \|Z\| ≥ 3.0 (CRITICAL_ALARM) |
 | Survival C-Index (S09) | ≥ 0.75 (strong) | 0.65–0.75 (useful) | ≤ 0.55 (near random) |
 

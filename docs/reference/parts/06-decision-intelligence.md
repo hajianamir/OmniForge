@@ -180,8 +180,8 @@ $$
 F_{\text{first stage}} = \frac{(RSS_{\text{restricted}} - RSS_{\text{full}})/1}{RSS_{\text{full}}/(n - k)}
 $$
 
-A partial $F$ below **16.38** — the Stock–Yogo 10% maximal-Wald-size critical value — triggers
-a **weak-instrument warning**. A weak instrument produces biased estimates with
+A partial $F$ below **16.38** — the Stock–Yogo 10% maximal-Wald-size critical value for
+**1 endogenous regressor and 1 excluded instrument** — triggers a **weak-instrument warning**. A weak instrument produces biased estimates with
 misleadingly narrow intervals; the warning is a substantive red flag, not a formality.
 
 ### 30.7 Difference-in-differences
@@ -329,6 +329,9 @@ converted to the Gaussian scale using
 $$
 \rho_G = 2 \sin\!\left(\frac{\pi \rho_S}{6}\right)
 $$
+
+This identity is **exact for Gaussian marginals**; it is an approximation when the true
+(not Gaussian) copula differs.
 
 **Latin hypercube sampling** is available when no correlation matrix is supplied. It
 stratifies each input into $n$ equal-probability strata and shuffles independently, which

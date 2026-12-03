@@ -1052,7 +1052,7 @@ examples.
 | **PCA reconstruction** | $\lVert x - P x \rVert_2^2$ | Anomalies in correlated linear structure |
 | **MAD** | $\lvert x - \operatorname{median} \rvert / (1.4826\,\mathrm{MAD})$ | Robust univariate deviation |
 | **Z-score** | $(x - \bar{x})/\sigma_x$ | Approximately Gaussian data |
-| **Ensemble** | rank-average of several detectors | Default; robust to any single detector's failure |
+| **Ensemble** | mean of per-detector training-ECDF percentile calibrations (rank-equivalent) | Default; robust to any single detector's failure |
 
 ### 11.3 Contamination
 
@@ -2076,12 +2076,15 @@ The $\ell_1$ penalty drives some coefficients exactly to zero, selecting a spars
 ### 19.5 Four-method consensus
 
 Single selectors disagree, and the disagreement is informative. The **4-method consensus**
-selector intersects the top-$k$ sets produced by four base selectors and retains only the
-features on which they agree. Agreement across filter, embedded and wrapper families is a
-stronger signal than any one ranking.
+selector scores every feature under four base selectors, min-max normalises each method's
+scores (pinning perfect-separation features to 1.0), and takes the **mean normalised score
+across the four methods**; the top-$k$ features by that consensus score are selected. The
+four methods therefore *vote with weights* rather than intersecting: a feature absent from
+one method's top-$k$ is not excluded, it is simply scored lower. Agreement across filter,
+embedded and wrapper families still produces a stronger signal than any one ranking.
 
-The trade-off is conservatism: consensus keeps fewer features and may miss a feature only
-one method can see.
+The trade-off is conservatism: a feature only one method ranks highly will score low on the
+mean and may not clear the top-$k$.
 
 ### 19.6 Leakage-safe ranking
 
@@ -3539,8 +3542,8 @@ $$
 F_{\text{first stage}} = \frac{(RSS_{\text{restricted}} - RSS_{\text{full}})/1}{RSS_{\text{full}}/(n - k)}
 $$
 
-A partial $F$ below **16.38** — the Stock–Yogo 10% maximal-Wald-size critical value — triggers
-a **weak-instrument warning**. A weak instrument produces biased estimates with
+A partial $F$ below **16.38** — the Stock–Yogo 10% maximal-Wald-size critical value for
+**1 endogenous regressor and 1 excluded instrument** — triggers a **weak-instrument warning**. A weak instrument produces biased estimates with
 misleadingly narrow intervals; the warning is a substantive red flag, not a formality.
 
 ### 30.7 Difference-in-differences
@@ -3688,6 +3691,9 @@ converted to the Gaussian scale using
 $$
 \rho_G = 2 \sin\!\left(\frac{\pi \rho_S}{6}\right)
 $$
+
+This identity is **exact for Gaussian marginals**; it is an approximation when the true
+(not Gaussian) copula differs.
 
 **Latin hypercube sampling** is available when no correlation matrix is supplied. It
 stratifies each input into $n$ equal-probability strata and shuffles independently, which

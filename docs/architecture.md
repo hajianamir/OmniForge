@@ -264,7 +264,7 @@ src/omniforge/
 
 **External:**
 - `packaging/` — PyInstaller & Inno Setup packaging specs
-- `docker/` — Multi-stage Python 3.15 Docker containers
+- `docker/` — Multi-stage Docker containers built on `python:3.12-slim`
 - `tests/` — Unit tests (338+ tests), including `tests/unit/test_phase6.py` (21 Phase 6 tests)
 - `examples/datasets/` — Sample datasets
 - `notebooks/` — Jupyter notebooks
