@@ -371,3 +371,30 @@ test('packaged Studio 00 displays mixed association and Studio 09 separates cens
   await expect(page.getByText('Included 20 of 20 rows · 0 events · 20 censored.')).toBeVisible();
   await expect(page.getByText('Cox PH requires observed events. All included rows are censored.')).toBeVisible();
 });
+
+test('failed chronological lock shows the audit error and allows a corrected split', async ({ page }) => {
+  await page.addInitScript((key) => localStorage.setItem('omniforge_api_key', key), apiKey!);
+  await page.goto('/');
+  const rows = Array.from({ length: 96 }, (_, i) => [i, Number(i >= 48)].join(','));
+  const csv = ['clock,target', ...rows, ...rows.slice(8, 20), ...rows.slice(76, 88)].join('\n');
+  await page.locator('input[accept=".csv,.tsv,.xlsx,.xls,.xlsm,.parquet,.json"]').setInputFiles({
+    name: 'duplicate-holdout.csv', mimeType: 'text/csv', buffer: Buffer.from(csv),
+  });
+  await expect(page.getByText(/Ingested 'duplicate-holdout.csv'/)).toBeVisible();
+  await page.getByRole('button', { name: 'Split Lock', exact: true }).click();
+  const dialog = page.locator('.modal-panel');
+  await dialog.getByLabel('Strategy').selectOption('time_series');
+  const apply = dialog.getByRole('button', { name: 'Lock Train/Test Split' });
+  await apply.click();
+  await expect(dialog.getByRole('alert')).toContainText(/duplicate/i);
+
+  await dialog.getByLabel('Time column').selectOption('clock');
+  await dialog.getByLabel('Minimum gap (rows)').fill('2');
+  const [accepted] = await Promise.all([
+    page.waitForResponse(r => r.url().endsWith('/split-lock') && r.request().method() === 'POST'),
+    apply.click(),
+  ]);
+  expect(accepted.ok()).toBe(true);
+  expect((await accepted.json()).split_lock).toMatchObject({ time_col: 'clock', gap: 2, audit_report: { passed: true } });
+  await expect(page.getByRole('button', { name: /Split Locked.*Audit passed/ })).toBeVisible();
+});

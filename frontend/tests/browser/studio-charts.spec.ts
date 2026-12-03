@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { expect, test, type Page, type Route } from '@playwright/test';
 
 type Results = Record<string, any>;
@@ -818,6 +819,54 @@ test('Studio 06 distinguishes a higher-ranked reference from the selected model'
   await expect(page.getByText('Test f1_weighted', { exact: true })).toBeVisible();
   await expect(page.getByText(/Rank #1/)).toHaveCount(0);
 });
+
+test('Studio 06 labels weak portable surrogates as inspection downloads', async ({ page }) => {
+  const warning = 'Weak surrogate fidelity (reserved-reference R² below 0.80). Use this approximation for inspection only.';
+  const backend = new MockWorkbench({ s06_automl: {
+    target: 'target', backend_used: 'native', primary_metric: 'accuracy',
+    best_model_name: 'xor_tree', best_score: 1, leaderboard: [],
+    equation: {
+      model_name: 'xor_tree', equation_type: 'exact_decision_rules',
+      formula_plain: 'tree(x)', formula_python: 'def predict_target(row):\n    return 0.5',
+      external_usage_summary: 'Measured R² -0.0382 on 80 reserved reference rows.',
+      portable_formula_warning: warning,
+    },
+  } });
+  await backend.install(page);
+  await page.goto('/');
+  await openStudio(page, '06');
+  await expect(page.getByRole('note').filter({ hasText: warning })).toBeVisible();
+  await expect(page.getByText('Measured R² -0.0382 on 80 reserved reference rows.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Copy PYTHON', exact: true })).toBeDisabled();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Download Inspection .py' }).click(),
+  ]);
+  expect(download.suggestedFilename()).toMatch(/_inspection\.py$/);
+  const file = await readFile((await download.path())!, 'utf8');
+  expect(file).toContain(warning);
+  expect(file).toContain('80 reserved reference rows');
+});
+
+for (const equationType of [undefined, 'legacy_estimate']) {
+  test(`Studio 06 treats ${equationType ?? 'untyped'} saved approximations as inspection-only`, async ({ page }) => {
+    const backend = new MockWorkbench({ s06_automl: {
+      target: 'target', backend_used: 'native', primary_metric: 'accuracy',
+      best_model_name: 'legacy', best_score: 1, leaderboard: [],
+      equation: {
+        model_name: 'legacy', equation_type: equationType, formula_plain: 'y = 1',
+        formula_python: 'def predict_target(row):\n    return 1',
+        surrogate_plain_equation: 'y ≈ 1', surrogate_fidelity_r2: 0.99,
+      },
+    } });
+    await backend.install(page);
+    await page.goto('/');
+    await openStudio(page, '06');
+    await expect(page.getByRole('note').filter({ hasText: 'Surrogate fidelity is unverified' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Download Inspection .py' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Copy PYTHON', exact: true })).toBeDisabled();
+  });
+}
 
 for (const calibrated of [false, true]) {
   test(`Studio 08 distinguishes ${calibrated ? 'rolling-calibrated' : 'native heuristic'} ML forecast bounds`, async ({ page }) => {

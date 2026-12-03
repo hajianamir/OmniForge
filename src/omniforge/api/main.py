@@ -364,6 +364,7 @@ def create_app() -> FastAPI:
             {
                 "domain": plugin.metadata.name,
                 "kpis": kpis,
+                "kpi_availability": plugin.sample_kpi_availability(df_feat, kpis),
                 "n_rows": len(df_feat),
                 "columns": list(df_feat.columns),
                 "preview": df_feat.head(10).to_dict(orient="records"),

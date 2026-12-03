@@ -26,6 +26,7 @@ export interface EquationEntry {
   surrogate_plain_equation?: string | null;
   surrogate_latex_equation?: string | null;
   surrogate_fidelity_r2?: number | null;
+  portable_formula_warning?: string | null;
   surrogate_intercept?: number | null;
   surrogate_coefficients?: Record<string, number>;
   decision_rules_text?: string | null;
@@ -101,6 +102,16 @@ export const MathEquationCard: React.FC<{
   const excelFormula = (eq.formula_excel || '').trim();
   const sqlFormula = (eq.formula_sql || '').trim();
   const cMatlabFormula = (eq.formula_c_matlab || '').trim();
+  const exactFormula = eq.equation_type === 'exact_closed_form' || eq.equation_type === 'constant_rule';
+  const knownApproximation = [
+    'exact_decision_rules', 'architecture_plus_surrogate', 'ensemble_plus_surrogate', 'nonparametric_analytical',
+    'multiclass_softmax_structure', 'multioutput_linear',
+  ].includes(eq.equation_type ?? '');
+  const formulaWarning = eq.portable_formula_warning || (
+    !exactFormula && (!knownApproximation || eq.portable_formula_warning === undefined)
+      ? 'Surrogate fidelity is unverified for this saved report. Use this approximation for inspection only.'
+      : null
+  );
   const hasExternalKit = Boolean(pythonFormula || excelFormula || sqlFormula || cMatlabFormula || latexFormula);
 
   const termsFromTable: StructuredTerm[] = Array.isArray(eq.coefficients_table)
@@ -150,7 +161,8 @@ export const MathEquationCard: React.FC<{
   const downloadStandalonePy = () => {
     const content = [
       '"""',
-      'OmniForge Standalone External Deployment Equation',
+      formulaWarning ? 'OmniForge Standalone Analytical Approximation' : 'OmniForge Standalone External Deployment Equation',
+      formulaWarning || '',
       `Model: ${eq.model_name}`,
       `Target: ${eq.target_name || 'target'}`,
       eq.external_usage_summary ? `Summary: ${eq.external_usage_summary}` : '',
@@ -170,7 +182,7 @@ export const MathEquationCard: React.FC<{
     const a = document.createElement('a');
     const safeName = `${eq.target_name || 'model'}_${eq.model_name}`.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 56);
     a.href = url;
-    a.download = `omniforge_${safeName}_external.py`;
+    a.download = `omniforge_${safeName}_${formulaWarning ? 'inspection' : 'external'}.py`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -237,18 +249,18 @@ export const MathEquationCard: React.FC<{
             {eq.lift_comparison?.status === 'available' && <span className="badge mono">Paired interval: [{eq.lift_comparison.ci_lower?.toFixed(4)}, {eq.lift_comparison.ci_upper?.toFixed(4)}]</span>}
             {eq.lift_comparison?.status === 'unavailable' && <span title={eq.lift_comparison.reason}>Paired interval unavailable</span>}
             {latexFormula && (
-              <button className="btn btn-sm" onClick={() => copyText('latex', latexFormula)}>
+              <button className="btn btn-sm" disabled={Boolean(formulaWarning)} onClick={() => copyText('latex', latexFormula)}>
                 <Copy size={11} /> {copied === 'latex' ? 'Copied LaTeX!' : 'LaTeX'}
               </button>
             )}
             {pythonFormula && (
-              <button className="btn btn-sm" onClick={() => copyText('python', pythonFormula)}>
+              <button className="btn btn-sm" disabled={Boolean(formulaWarning)} onClick={() => copyText('python', pythonFormula)}>
                 <Copy size={11} /> {copied === 'python' ? 'Copied Python!' : 'Python'}
               </button>
             )}
             {hasExternalKit && (
               <button className={`btn btn-sm ${showCode ? 'btn-primary' : ''}`} onClick={() => setShowCode((v) => !v)} title="Show Standalone External Formulas (Python, Excel, SQL, MATLAB/C)">
-                <Code2 size={12} /> {showCode ? 'Hide External Code' : 'Use Outside OmniForge'}
+                <Code2 size={12} /> {showCode ? 'Hide External Code' : formulaWarning ? 'Inspect Formulas' : 'Use Outside OmniForge'}
               </button>
             )}
             {pythonFormula && (
@@ -361,7 +373,9 @@ export const MathEquationCard: React.FC<{
           )}
         </div>
 
-        {/* External Deployment & Portable Formula Kit (Python, Excel, SQL, MATLAB/C, LaTeX) */}
+        {formulaWarning && hasExternalKit && <p role="note" style={{ fontWeight: 700 }}>{formulaWarning}</p>}
+
+        {/* Portable formula kit */}
         {showCode && hasExternalKit && (
           <div
             className="external-formula-kit"
@@ -376,18 +390,18 @@ export const MathEquationCard: React.FC<{
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8, gap: 8 }}>
               <div>
                 <strong style={{ fontSize: 12.5, color: 'var(--accent)' }}>
-                  External Deployment Formula Kit — Use This Relationship Outside OmniForge
+                  {formulaWarning ? 'Portable Formula for Inspection' : 'External Formula Kit'}
                 </strong>
                 {eq.external_usage_summary && (
                   <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>{eq.external_usage_summary}</div>
                 )}
               </div>
               <div className="row" style={{ gap: 6 }}>
-                <button className="btn btn-sm" onClick={() => copyText(codeTab, activeCodeText)}>
+                <button className="btn btn-sm" disabled={Boolean(formulaWarning)} onClick={() => copyText(codeTab, activeCodeText)}>
                   <Copy size={11} /> {copied === codeTab ? 'Copied!' : `Copy ${codeTab.toUpperCase()}`}
                 </button>
                 <button className="btn btn-sm btn-success" onClick={downloadStandalonePy}>
-                  <Download size={11} /> Download Standalone .py
+                  <Download size={11} /> {formulaWarning ? 'Download Inspection .py' : 'Download Standalone .py'}
                 </button>
               </div>
             </div>

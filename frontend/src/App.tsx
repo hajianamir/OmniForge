@@ -165,6 +165,10 @@ export const App: React.FC = () => {
   const [splitStrat, setSplitStrat] = useState('auto');
   const [splitTestSize, setSplitTestSize] = useState(0.2);
   const [splitCvFolds, setSplitCvFolds] = useState(5);
+  const [splitTimeColumn, setSplitTimeColumn] = useState('');
+  const [splitGap, setSplitGap] = useState(0);
+  const [savingSplit, setSavingSplit] = useState(false);
+  const [splitError, setSplitError] = useState('');
 
   // .omniforge Project save/load
   const [projName, setProjName] = useState('omniforge_project');
@@ -256,6 +260,27 @@ export const App: React.FC = () => {
     setToast(text);
     window.setTimeout(() => setToast((cur) => (cur === text ? null : cur)), 4500);
   }, []);
+
+  const saveSplit = async (action: 'lock' | 'unlock') => {
+    setSavingSplit(true);
+    setSplitError('');
+    try {
+      const path = '/api/workbench/split-lock';
+      const result = action === 'lock'
+        ? await apiPost<{ state: WorkspaceState }>(path, {
+          strategy: splitStrat, test_size: splitTestSize, cv_folds: splitCvFolds,
+          ...(splitStrat === 'time_series' && {time_col: splitTimeColumn || null, gap: splitGap}),
+        })
+        : await apiDelete<{ state: WorkspaceState }>(path);
+      syncState(result.state);
+      flash(action === 'lock' ? 'Split Lock audit passed.' : 'Split Lock unlocked.');
+      setModal('none');
+    } catch (err) {
+      setSplitError(toErrorMessage(err));
+    } finally {
+      setSavingSplit(false);
+    }
+  };
 
   const toggleTheme = useCallback(async () => {
     const nextTheme = ws.theme === 'light' ? 'dark' : 'light';
@@ -385,9 +410,9 @@ export const App: React.FC = () => {
               <button className="btn btn-sm" onClick={() => setModal('exclusions')}>
                 Exclusions ({ws.excluded_columns.length})
               </button>
-              <button className={`btn btn-sm ${ws.split_lock?.active && ws.split_lock.passed ? 'btn-success' : ''}`} onClick={() => setModal('split')}>
+              <button className={`btn btn-sm ${ws.split_lock?.active && ws.split_lock.passed ? 'btn-success' : ''}`} onClick={() => { setSplitError(''); setModal('split'); }}>
                 {ws.split_lock?.active ? <Lock size={13} /> : <Unlock size={13} />}
-                {ws.split_lock?.active ? `Split Locked (${ws.split_lock.strategy}) · ${ws.split_lock.passed ? 'Audit passed' : 'Audit warning'}${ws.split_lock.exact_duplicate_leak_count ? ` · ${ws.split_lock.exact_duplicate_leak_count} duplicate leaks` : ''}` : 'Split Lock'}
+                {ws.split_lock?.active ? `Split Locked (${ws.split_lock.strategy}) · ${ws.split_lock.passed ? 'Audit passed' : 'Audit failed'}${ws.split_lock.exact_duplicate_leak_count ? ` · ${ws.split_lock.exact_duplicate_leak_count} duplicate leaks` : ''}` : 'Split Lock'}
               </button>
             </>
           ) : (
@@ -574,7 +599,7 @@ export const App: React.FC = () => {
 
             {modal === 'split' && (
               <div>
-                <p style={{ color: 'var(--text-muted)', marginTop: 0 }}>Lock a deterministic Train/Test partition BEFORE cleaning, clustering, feature engineering, or modeling to guarantee zero data leakage.</p>
+                <p style={{ color: 'var(--text-muted)', marginTop: 0 }}>Reserve evaluation rows before preparing data or fitting models. The split must pass its audit before it can be used.</p>
                 <div className="grid-3" style={{ marginBottom: 14 }}>
                   <label className="field">Strategy
                     <select value={splitStrat} onChange={(e) => setSplitStrat(e.target.value)}>
@@ -591,18 +616,24 @@ export const App: React.FC = () => {
                     <input type="number" min={2} max={10} value={splitCvFolds} onChange={(e) => setSplitCvFolds(Number(e.target.value))} />
                   </label>
                 </div>
+                {splitStrat === 'time_series' && (
+                  <div className="grid-3" style={{ marginBottom: 14 }}>
+                    <label className="field">Time column
+                      <select value={splitTimeColumn} onChange={(e) => setSplitTimeColumn(e.target.value)}>
+                        <option value="">Use dataset row order</option>
+                        {ws.columns.map((c) => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                    </label>
+                    <label className="field">Minimum gap (rows)
+                      <input type="number" min={0} step={1} value={splitGap} onChange={(e) => setSplitGap(Number(e.target.value))} />
+                    </label>
+                  </div>
+                )}
+                {splitError && <div className="alert alert-error" role="alert">{splitError}</div>}
                 <div className="row">
-                  <button className="btn btn-primary" onClick={async () => {
-                    const r = await apiPost<{ state: WorkspaceState }>('/api/workbench/split-lock', { strategy: splitStrat, test_size: splitTestSize, cv_folds: splitCvFolds });
-                    syncState(r.state);
-                    flash(r.state.split_lock?.passed ? 'Split Lock audit passed.' : 'Split locked with an audit warning. Review it before evaluating models.');
-                    setModal('none');
-                  }}>Lock Train/Test Split</button>
+                  <button className="btn btn-primary" disabled={savingSplit} onClick={() => void saveSplit('lock')}>Lock Train/Test Split</button>
                   {ws.split_lock?.active && (
-                    <button className="btn btn-danger" onClick={async () => {
-                      const r = await apiDelete<{ state: WorkspaceState }>('/api/workbench/split-lock');
-                      syncState(r.state); flash('Split Lock unlocked.'); setModal('none');
-                    }}>Unlock Split</button>
+                    <button className="btn btn-danger" disabled={savingSplit} onClick={() => void saveSplit('unlock')}>Unlock Split</button>
                   )}
                 </div>
               </div>

@@ -222,7 +222,7 @@ def test_dataset_update_realigns_explicit_row_ids_even_if_index_is_reset() -> No
 
 
 @pytest.mark.parametrize("invalid_identity", ["duplicate", "unknown", "target_dropped"])
-def test_dataset_update_unlocks_if_membership_cannot_be_safely_preserved(invalid_identity: str) -> None:
+def test_dataset_update_invalidates_if_membership_cannot_be_safely_preserved(invalid_identity: str) -> None:
     state = _state()
     df = state["uap_df"].copy()
     if invalid_identity == "duplicate":
@@ -235,13 +235,13 @@ def test_dataset_update_unlocks_if_membership_cannot_be_safely_preserved(invalid
     else:
         updated = df.drop(columns=["target"])
     update_active_dataset(state, updated, "Cleaning", "Changed dataset", row_index_preserved=True)
-    assert state["uap_split_lock"] is None
-    assert state["uap_split_audit_report"] is None
-    assert any(entry["action"] == "Unlocked split after dataset update" for entry in state["uap_lineage"])
+    assert state["uap_split_lock"]["audit_report"]["passed"] is False
+    assert state["uap_split_audit_report"]["passed"] is False
+    assert any(entry["action"] == "Split Lock invalidated after dataset update" for entry in state["uap_lineage"])
 
 
 @pytest.mark.parametrize("change", ["filtered_reset", "reordered_reset", "unchanged_labels"])
-def test_dataset_update_without_proven_index_identity_unlocks(change: str) -> None:
+def test_dataset_update_without_proven_index_identity_blocks_use(change: str) -> None:
     state = _state()
     df = state["uap_df"]
     if change == "filtered_reset":
@@ -253,8 +253,8 @@ def test_dataset_update_without_proven_index_identity_unlocks(change: str) -> No
     else:
         updated = df.copy()
     update_active_dataset(state, updated, "External transform", "Updated rows")
-    assert state["uap_split_lock"] is None
-    assert state["uap_split_audit_report"] is None
+    assert state["uap_split_lock"]["audit_report"]["passed"] is False
+    assert state["uap_split_audit_report"]["passed"] is False
 
 
 @pytest.mark.parametrize("constraint", ["group", "time"])
@@ -278,8 +278,8 @@ def test_realign_reaudits_group_and_temporal_constraints(constraint: str, violat
             updated.loc[0, "when"] = pd.Timestamp("2025-01-01")
     update_active_dataset(state, updated, "Cleaning", "Changed data", row_index_preserved=True)
     if violation:
-        assert state["uap_split_lock"] is None
-        assert state["uap_split_audit_report"] is None
+        assert state["uap_split_lock"]["audit_report"]["passed"] is False
+        assert state["uap_split_audit_report"]["passed"] is False
     else:
         assert state["uap_split_lock"]["active"]
         assert state["uap_split_audit_report"]["passed"]
@@ -298,14 +298,14 @@ def test_split_with_unknown_or_missing_row_ids_is_not_silently_reinterpreted() -
     with pytest.raises(DataValidationError, match="Active Split Lock is invalid"):
         get_active_split_frames(state)
     update_active_dataset(state, df, "Cleaning", "Changed dataset", row_index_preserved=True)
-    assert state["uap_split_lock"] is None
+    assert state["uap_split_lock"]["audit_report"]["passed"] is False
 
     # A partially populated row-ID lock must not fall back to positional indices.
     state["uap_split_lock"] = {"active": True, "row_id_col": "row_id", "train_indices": list(range(32)), "test_indices": list(range(32, 40))}
     with pytest.raises(DataValidationError, match="Active Split Lock is invalid"):
         get_active_split_frames(state)
     update_active_dataset(state, df, "Cleaning", "Changed dataset", row_index_preserved=True)
-    assert state["uap_split_lock"] is None
+    assert state["uap_split_lock"]["audit_report"]["passed"] is False
 
 
 @pytest.mark.parametrize("problem", ["overlap", "duplicate", "out_of_range"])

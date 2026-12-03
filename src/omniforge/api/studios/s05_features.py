@@ -13,7 +13,11 @@ from omniforge.api.studios.schemas import FeatureEngReq, FeatureSelReq, wb_cache
 from omniforge.core.types import Principal
 from omniforge.features import FeatureConfig, FeatureEngineeringPipeline, FeatureSelector
 from omniforge.features.screening import screen_marginal_features
-from omniforge.ui.state import get_protected_engineered_columns, set_engineered_feature_sources
+from omniforge.ui.state import (
+    get_engineered_feature_names,
+    get_protected_engineered_columns,
+    set_engineered_feature_sources,
+)
 
 router = APIRouter(tags=["workbench-s05"])
 
@@ -38,7 +42,8 @@ def s05_engineer_features(
     study = _wb().get_analysis_dataframe(state, df)
     train_df, _test_df, lock = _wb().get_active_split_frames(state, df)
     controls = {lock.get(key) for key in ("time_col", "group_col", "row_id_col")} if lock is not None else set()
-    fit_columns = [c for c in study.columns if c not in targets and c not in controls]
+    materialized = set(get_engineered_feature_names(df))
+    fit_columns = [c for c in study.columns if c not in targets and c not in controls and c not in materialized]
     mode = req.mode.lower()
     if mode == "complete":
         cfg = FeatureConfig(
@@ -67,6 +72,8 @@ def s05_engineer_features(
             polynomial_degree=req.polynomial_degree,
             extract_datetime_features=req.add_datetime_features,
         )
+    cfg.separate_skew_features = True
+    cfg.reserved_feature_names = [name for name in df.columns if name not in materialized]
     fe = FeatureEngineeringPipeline(cfg)
     # Study-wide features can persist through later splits and model CV.
     # Only estimate target-independent transforms at this boundary.
@@ -75,18 +82,25 @@ def s05_engineer_features(
     split_locked = lock is not None
     new_cols = [c for c in transformed.columns if c not in df.columns]
     fitted_sources = fe.derived_feature_sources()
-    new_sources = {name: fitted_sources[name] for name in new_cols}
+    updated_cols = [
+        name for name in fitted_sources if name in materialized and not transformed[name].equals(df[name])
+    ]
+    issued_cols = [*new_cols, *updated_cols]
+    new_sources = {name: fitted_sources[name] for name in issued_cols}
     protected_features = get_protected_engineered_columns(state, df)
-    if req.commit and new_cols:
-        merged = pd.concat([df, transformed[new_cols]], axis=1)
+    if req.commit and issued_cols:
+        merged = df.copy()
+        if updated_cols:
+            merged[updated_cols] = transformed[updated_cols]
+        merged = pd.concat([merged, transformed[new_cols]], axis=1)
         merged.attrs = df.attrs.copy()
         set_engineered_feature_sources(merged, df, new_sources)
         _wb().update_active_dataset(
             state,
             merged,
             stage="Feature Engineering",
-            action=f"Engineered {len(new_cols)} new features ({mode})",
-            details=", ".join(new_cols[:8]),
+            action=f"Engineered {len(new_cols)} new and refreshed {len(updated_cols)} existing features ({mode})",
+            details=", ".join(issued_cols[:8]),
             preserve_stage="s05_features",
             row_index_preserved=True,  # concatenation retains the input row labels.
         )
@@ -99,6 +113,7 @@ def s05_engineer_features(
             "mode": mode,
             "new_features": new_cols,
             "n_created": len(new_cols),
+            "updated_features": updated_cols,
             "split_locked": split_locked,
             "leakage_warning": (
                 None if split_locked else
@@ -113,6 +128,7 @@ def s05_engineer_features(
                 "excluded_split_controls": [column for column in df.columns if column in controls],
                 "excluded_derived_features": protected_features,
                 "sources": new_sources,
+                **fe.numeric_feature_parameters(),
             },
         },
     )

@@ -242,8 +242,8 @@ def test_workbench_s01_clean_honest_steps_and_forensic_deleted_records() -> None
     hdr = {"X-Session-ID": "phase1-s01-honest-audit"}
 
     # Build a 20-row dataset with 1 exact duplicate and 1 extreme IQR outlier
-    rows = [{"Sensor Val": float(10 + (i % 5)), "Category": "A" if i % 2 == 0 else "B", "Target": float(i % 2)} for i in range(18)]
-    rows.append(dict(rows[0]))  # exact duplicate at index 18
+    rows = [{"Sensor Val": float(10 + i / 4), "Category": "A" if i % 2 == 0 else "B", "Target": float(i % 2)} for i in range(18)]
+    rows.append(dict(rows[2]))  # both copies are in training for the fixture seed
     rows.append({"Sensor Val": 99999.0, "Category": "A", "Target": 1.0})  # extreme outlier at index 19
     df = pd.DataFrame(rows)
 
@@ -278,7 +278,9 @@ def test_workbench_s01_clean_honest_steps_and_forensic_deleted_records() -> None
     assert noop_rep["steps_executed"] == []
 
     # Case 2: Enable Split Lock + Deduplication + Outlier Removal + Column Standardization
-    assert client.post("/api/workbench/split-lock", headers=hdr, json={"strategy": "random", "test_size": 0.25, "cv_folds": 3}).status_code == 200
+    split = client.post("/api/workbench/split-lock", headers=hdr, json={"strategy": "random", "test_size": 0.25, "cv_folds": 3})
+    assert split.status_code == 200, split.text
+    assert {2, 18, 19} <= set(split.json()["split_lock"]["train_indices"])
     r_clean = client.post(
         "/api/workbench/s01/clean",
         headers=hdr,

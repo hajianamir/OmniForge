@@ -37,27 +37,29 @@ def _strong_association_tx() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def test_association_rule_miner_fdr_fields() -> None:
-    """mine_transactions returns hypergeometric p-values with BH FDR q-values and significance flags."""
+def test_association_rule_miner_confirmation_fields() -> None:
+    """Independent basket confirmation returns hypergeometric and Holm p-values."""
     tx = _strong_association_tx()
     report = AssociationRuleMiner().mine_transactions(
-        tx, transaction_col="tid", item_col="item", min_support=0.05, min_confidence=0.5, min_lift=1.0
+        tx, transaction_col="tid", item_col="item", min_support=0.05, min_confidence=0.5, min_lift=1.0,
+        validation_df=_strong_association_tx().assign(tid=lambda rows: rows["tid"] + 100),
     )
     assert report["n_rules"] > 0
     rules = report["rules"]
-    # Every rule carries the Webb (2007) hypergeometric p-value and BH FDR outputs.
+    # Every rule carries its raw and familywise-adjusted validation p-values.
     for rule in rules:
         assert "p_value" in rule and isinstance(rule["p_value"], float)
-        assert "fdr_q_value" in rule and isinstance(rule["fdr_q_value"], float)
+        assert "holm_adjusted_p_value" in rule and isinstance(rule["holm_adjusted_p_value"], float)
         assert "significant" in rule and isinstance(rule["significant"], bool)
-        assert 0.0 <= rule["fdr_q_value"] <= 1.0
+        assert 0.0 <= rule["holm_adjusted_p_value"] <= 1.0
 
 
 def test_association_rule_miner_strong_rule_significant() -> None:
-    """A strong eggs => bread rule surfaces as significant (BH FDR < 0.05)."""
+    """A strong eggs => bread rule is significant on independent validation baskets."""
     tx = _strong_association_tx()
     rules = AssociationRuleMiner().mine_transactions(
-        tx, transaction_col="tid", item_col="item", min_support=0.05, min_confidence=0.5, min_lift=1.0
+        tx, transaction_col="tid", item_col="item", min_support=0.05, min_confidence=0.5, min_lift=1.0,
+        validation_df=_strong_association_tx().assign(tid=lambda rows: rows["tid"] + 100),
     )["rules"]
     # mine_transactions emits single-item antecedents/consequents (lists).
     egg_to_bread = [
@@ -71,8 +73,7 @@ def test_association_rule_miner_strong_rule_significant() -> None:
     assert top["lift"] > 1.0
     assert top["significant"] is True
     assert top["p_value"] < 0.05
-    assert top["fdr_q_value"] < 0.05
-    assert top["fdr_q_value"] < 0.05
+    assert top["holm_adjusted_p_value"] < 0.05
 
 
 def test_feature_store_ttl_enforcement(tmp_path: Path) -> None:

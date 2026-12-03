@@ -20,6 +20,65 @@ from omniforge.models.time_series.deep_forecast import DeepForecaster
 from omniforge.models.time_series.ml_forecast import MLForecaster
 
 
+def test_studio08_requires_an_explicit_unlock_before_using_reserved_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    request = {
+        "target_col": "outcome", "order": "time_column", "time_col": "clock",
+        "horizon": 3, "epochs": 5, "interval_evaluation_origins": 2,
+    }
+    monkeypatch.setattr("omniforge.models.time_series.deep_forecast.is_package_available", lambda _: False)
+    monkeypatch.setattr("omniforge.models.deep.mlp.is_package_available", lambda _: False)
+    frame = pd.DataFrame({"clock": np.arange(64), "outcome": 10 + np.arange(64) * 0.6})
+    perturbed = frame.copy()
+    perturbed.loc[52:57, "outcome"] += np.arange(1, 7) * 200
+
+    def reject_fit(*args: object, **kwargs: object) -> None:
+        pytest.fail("Forecasting must not fit any model while Split Lock is active.")
+
+    with TestClient(create_app(), headers={"X-API-Key": get_api_key()}) as client:
+        for fixture in (frame, perturbed):
+            headers = {"X-Session-ID": uuid4().hex}
+            upload = client.post("/api/workbench/s01/upload", headers=headers, files={
+                "file": ("forecast.csv", fixture.to_csv(index=False), "text/csv"),
+            })
+            assert upload.status_code == 200, upload.text
+            locked = client.post("/api/workbench/split-lock", headers=headers, json={
+                "strategy": "time_series", "time_col": "clock", "target_col": "outcome", "test_size": 0.1875,
+            })
+            assert locked.status_code == 200, locked.text
+            assert locked.json()["split_lock"]["test_indices"] == list(range(52, 64))
+            with monkeypatch.context() as patch:
+                patch.setattr(ForecastingEngine, "forecast", reject_fit)
+                response = client.post("/api/workbench/s08/forecast", headers=headers, json=request)
+            assert response.status_code == 409, response.text
+            assert "Unlock the Workbench split" in response.text
+            assert "s08_forecast" not in client.get("/api/workbench/results", headers=headers).json()["results"]
+
+        unlocked = client.delete("/api/workbench/split-lock", headers=headers)
+        assert unlocked.status_code == 200, unlocked.text
+        forecast = client.post("/api/workbench/s08/forecast", headers=headers, json=request)
+        assert forecast.status_code == 200, forecast.text
+        assert forecast.json()["time_axis"]["rows_used"] == 64
+        assert forecast.json()["comparison"]["evaluation_start_position"] == 58
+
+        previous = client.get("/api/workbench/results", headers=headers).json()["results"]["s08_forecast"]
+        fit_forecast = ForecastingEngine.forecast
+
+        def forecast_then_lock(engine: ForecastingEngine, *args: object, **kwargs: object) -> object:
+            result = fit_forecast(engine, *args, **kwargs)
+            locked = client.post("/api/workbench/split-lock", headers=headers, json={
+                "strategy": "time_series", "time_col": "clock", "target_col": "outcome", "test_size": 0.1875,
+            })
+            assert locked.status_code == 200, locked.text
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ForecastingEngine, "forecast", forecast_then_lock)
+            conflicted = client.post("/api/workbench/s08/forecast", headers=headers, json={**request, "horizon": 4})
+        assert conflicted.status_code == 409, conflicted.text
+        assert "split changed during forecasting" in conflicted.text
+        assert client.get("/api/workbench/results", headers=headers).json()["results"]["s08_forecast"] == previous
+
+
 def test_studio08_rejects_placeholder_clock_and_unsupported_architecture() -> None:
     with TestClient(create_app(), headers={"X-API-Key": get_api_key(), "X-Session-ID": uuid4().hex}) as client:
         frame = pd.DataFrame({"clock": np.arange(24), "outcome": np.arange(24, dtype=float)})

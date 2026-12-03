@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata
+from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata, SampleKPIInputs
 
 
 class ManufacturingDomainPlugin(BaseDomainPlugin):
@@ -19,6 +19,9 @@ class ManufacturingDomainPlugin(BaseDomainPlugin):
         kpis=["oee_score", "failure_rate", "mean_vibration_rms", "yield_pct"],
         kpi_definitions={
             "yield_pct": "100 × sum(good_units) / sum(total_units) across complete batches with valid unit counts and positive total production.",
+        },
+        sample_kpi_inputs={
+            "yield_pct": SampleKPIInputs(columns=["good_units", "total_units"]),
         },
         recommended_models=["anomaly_detector", "gradient_boosting", "cox_ph", "digital_twin"],
         default_target="machine_failure",
@@ -58,6 +61,11 @@ class ManufacturingDomainPlugin(BaseDomainPlugin):
         wear = rng.uniform(0, 240, n_samples)
         logit = -5.5 + 0.9 * vib + 0.015 * wear + 0.04 * (proc_temp - amb_temp)
         failure = (rng.uniform(size=n_samples) < 1.0 / (1.0 + np.exp(-logit))).astype(int)
+        availability = rng.uniform(0.85, 0.99, n_samples)
+        performance = rng.uniform(0.82, 0.98, n_samples)
+        target_quality = rng.uniform(0.92, 0.999, n_samples)
+        total_units = rng.integers(100, 1501, n_samples)
+        good_units = np.rint(total_units * target_quality).astype(int)
         return pd.DataFrame(
             {
                 "rpm": np.round(rpm, 1),
@@ -66,9 +74,11 @@ class ManufacturingDomainPlugin(BaseDomainPlugin):
                 "process_temp_c": np.round(proc_temp, 2),
                 "ambient_temp_c": np.round(amb_temp, 2),
                 "tool_wear_min": np.round(wear, 1),
-                "availability": np.round(rng.uniform(0.85, 0.99, n_samples), 3),
-                "performance": np.round(rng.uniform(0.82, 0.98, n_samples), 3),
-                "quality_rate": np.round(rng.uniform(0.92, 0.999, n_samples), 4),
+                "availability": np.round(availability, 3),
+                "performance": np.round(performance, 3),
+                "quality_rate": np.round(good_units / total_units, 4),
+                "good_units": good_units,
+                "total_units": total_units,
                 "machine_failure": failure,
             }
         )

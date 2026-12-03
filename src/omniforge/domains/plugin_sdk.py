@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import re
 from abc import ABC, abstractmethod
 from importlib import metadata as importlib_metadata
@@ -23,6 +24,13 @@ from omniforge.domains.validation import DomainValidationEvidence, validate_doma
 logger = get_logger(__name__)
 
 
+class SampleKPIInputs(BaseModel):
+    """Prerequisites for a KPI that may be unavailable in a catalog sample."""
+
+    columns: list[str] = Field(default_factory=list)
+    predictions: str | None = None
+
+
 class DomainMetadata(BaseModel):
     """Metadata describing an industry domain plugin."""
 
@@ -33,6 +41,7 @@ class DomainMetadata(BaseModel):
     compliance_frameworks: list[str] = Field(default_factory=list)
     kpis: list[str] = Field(default_factory=list)
     kpi_definitions: dict[str, str] = Field(default_factory=dict)
+    sample_kpi_inputs: dict[str, SampleKPIInputs] = Field(default_factory=dict)
     recommended_models: list[str] = Field(default_factory=list)
     default_target: str = "target"
     config_file: str | None = None
@@ -86,6 +95,28 @@ class BaseDomainPlugin(ABC):
     @abstractmethod
     def generate_sample_dataset(self, n_samples: int = 200, random_state: int = 42) -> pd.DataFrame:
         """Generate a realistic domain-specific synthetic dataset for onboarding, demos, and testing."""
+
+    def sample_kpi_availability(
+        self, df: pd.DataFrame, values: dict[str, float]
+    ) -> dict[str, dict[str, Any]]:
+        """Account for every declared KPI in a sample without model predictions."""
+        availability: dict[str, dict[str, Any]] = {}
+        for kpi in self.metadata.kpis:
+            value = values.get(kpi)
+            if value is not None and math.isfinite(value):
+                availability[kpi] = {"status": "available", "value": value}
+                continue
+
+            inputs = self.metadata.sample_kpi_inputs.get(kpi, SampleKPIInputs())
+            missing_inputs = [column for column in inputs.columns if column not in df.columns]
+            if inputs.predictions is not None:
+                missing_inputs.append(inputs.predictions)
+            availability[kpi] = {
+                "status": "unavailable",
+                "reason": "missing_inputs" if missing_inputs else "no_finite_value",
+                "missing_inputs": missing_inputs,
+            }
+        return availability
 
     def summary(self) -> dict[str, Any]:
         """Return JSON-serializable plugin metadata summary."""

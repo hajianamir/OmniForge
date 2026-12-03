@@ -24,7 +24,7 @@ from omniforge.automl.backends import AutoMLBackendHub, probe_automl_backends
 from omniforge.core.exceptions import DataValidationError, EvaluationError, FeatureEngineeringError
 from omniforge.core.utils import model_supports_class_probabilities, to_json_object
 from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig, SplitStrategyType
-from omniforge.evaluation.equations import ModelEquationExtractor
+from omniforge.evaluation.equations import ModelEquationExtractor, portable_formula_warning
 from omniforge.evaluation.metrics import (
     is_classification_model,
     validate_model_probabilities,
@@ -180,6 +180,7 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
         if lock:
             evaluation.update({
                 "split_lock_strategy": strategy,
+                "split_lock_audit": lock.get("audit_report"),
                 "split_lock_gap": lock.get("gap", 0) if strategy == "time_series" else None,
             })
         partition = evaluation.get("best_score_partition", "test")
@@ -321,6 +322,7 @@ def s06_export_external_formula(
     summary = str(eq.get("external_usage_summary") or "")
     r2_val = eq.get("surrogate_fidelity_r2")
     rules = str(eq.get("decision_rules_text") or "")
+    warning = portable_formula_warning(str(eq.get("equation_type") or ""), r2_val, eq.get("surrogate_validation") or {})
 
     script_parts = [
         "OmniForge — Standalone External Deployment Equation & Scoring Module",
@@ -345,6 +347,9 @@ def s06_export_external_formula(
         "MATLAB / C / PLC Structured-Text Formula:",
         "\n".join(f"  {ln}" for ln in cm_code.splitlines()),
     ]
+    if warning:
+        script_parts.insert(1, warning)
+        script_parts[0] = "OmniForge — Standalone Analytical Approximation"
     if rules:
         script_parts.extend(["", "Representative Decision Tree Rules:", rules])
     if not py_code.strip():
@@ -356,10 +361,11 @@ def s06_export_external_formula(
         raise HTTPException(status_code=422, detail="The saved equation cannot be exported as valid Python. Regenerate the equation.") from exc
     payload_bytes = script.encode("utf-8")
     safe_fname = "".join(ch if (ch.isascii() and ch.isalnum()) or ch in "_-" else "_" for ch in f"omniforge_{target_name}_{model_name}")[:60]
+    purpose = "inspection" if warning else "external"
     return StreamingResponse(
         io.BytesIO(payload_bytes),
         media_type="text/x-python",
-        headers={"Content-Disposition": f'attachment; filename="{safe_fname}_external.py"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_fname}_{purpose}.py"'},
     )
 
 
@@ -713,11 +719,19 @@ def _prediction_frame(state: dict[str, Any], frame: pd.DataFrame) -> pd.DataFram
             return preprocessor.transform(frame)
         except (FeatureEngineeringError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail="The supplied values do not match the fitted input schema.") from exc
-    # Older saved workspaces may only contain already-encoded numeric feature names.
-    # Preserve their historic scoring behavior until they are retrained.
+    # Older artifacts lack the raw-input preparation and require prepared features.
     feat_cols = state.get("uap_active_feature_cols") or []
-    aligned = frame.reindex(columns=feat_cols)
-    return aligned.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    absent = [column for column in feat_cols if column not in frame.columns]
+    if absent:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Missing prepared model inputs: {', '.join(absent)}. Retrain to enable fitted raw-input preparation.",
+        )
+    aligned = frame.loc[:, feat_cols].apply(pd.to_numeric, errors="coerce")
+    invalid = aligned.columns[~np.isfinite(aligned.to_numpy(dtype=float, na_value=np.nan)).all(axis=0)]
+    if len(invalid):
+        raise HTTPException(status_code=422, detail=f"Prepared model inputs must be finite numbers: {', '.join(invalid)}.")
+    return aligned
 
 
 @router.post("/s06/predict-single", dependencies=[Depends(require_permission("model:read"))])

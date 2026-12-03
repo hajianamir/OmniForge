@@ -170,6 +170,8 @@ export const Studio01Data: React.FC<StudioProps & { sectionMode?: 'ingestion' | 
   const [dropConstCols, setDropConstCols] = useState(true);
   const [stdColNames, setStdColNames] = useState(false);
   const cleanPreview = studioCache.s01_clean ?? null;
+  const [percentageUnits, setPercentageUnits] = useState<Record<string, string>>({});
+  const percentageColumns = Object.keys(cleanPreview?.cleaning_report?.percentage_policies ?? {}).filter((column) => ws.columns.includes(column));
 
   useEffect(() => {
     apiGet<SampleCatalogResponse>('/api/workbench/s01/catalog')
@@ -319,6 +321,8 @@ export const Studio01Data: React.FC<StudioProps & { sectionMode?: 'ingestion' | 
         lowercase_strings: lowercaseStr,
         strip_html: stripHtml,
         infer_types: inferTypes,
+        percentage_units: Object.fromEntries(percentageColumns.filter((column) => percentageUnits[column] && (useMode !== 'custom' || inferTypes))
+          .map((column) => [column, percentageUnits[column]])),
         drop_high_missing_cols: dropHighMissing,
         missing_col_threshold: missingColThresh,
         add_missing_indicators: addMissingFlags,
@@ -660,6 +664,15 @@ export const Studio01Data: React.FC<StudioProps & { sectionMode?: 'ingestion' | 
             </button>
           </div>
 
+          {percentageColumns.map((column) => (
+            <label className="field" key={column}>Percentage column {column} · units of values without a % sign
+              <select value={percentageUnits[column] ?? ''} onChange={(event) => setPercentageUnits((current) => ({ ...current, [column]: event.target.value }))}>
+                <option value="">Preserve source values</option>
+                <option value="fraction">Fractions (0.25 means 25%)</option>
+                <option value="percentage_points">Percentage points (25 means 25%)</option>
+              </select>
+            </label>
+          ))}
           {cleanPreview?.cleaning_report?.outlier_policy && (
             <p>Outlier policy: {cleanPreview.cleaning_report.outlier_policy.method}, action {cleanPreview.cleaning_report.outlier_policy.action}{Object.entries(cleanPreview.cleaning_report.outlier_policy.parameters ?? {}).map(([key, value]) => `, ${key.replace(/_/g, ' ')} ${value}`)}.</p>
           )}
@@ -1302,6 +1315,7 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
               {mineRes.association_rules && (
                 <div className="card">
                   <div className="card-title">Apriori Association Rules ({mineRes.association_rules.rules?.length || 0} rules discovered)</div>
+                  <p className="muted">Exploratory rules ranked by lift, confidence, and support. Statistical confirmation requires an independent validation cohort.</p>
                   <SimpleTable title="Association Rules (Antecedent → Consequent)" rows={mineRes.association_rules.rules || []} />
                 </div>
               )}

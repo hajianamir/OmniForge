@@ -51,7 +51,7 @@ def test_advanced_mining_discloses_actual_limits() -> None:
 
 
 def test_locked_deep_holdout_reports_unstratifiable_cap_fallback() -> None:
-    frame = pd.DataFrame({"feature": np.arange(300) % 17, "outcome": [i % 2 for i in range(240)] + [0] * 59 + [1]})
+    frame = pd.DataFrame({"feature": np.arange(300) / 300, "outcome": [i % 2 for i in range(240)] + [0] * 59 + [1]})
     client = _data(frame)
     locked = client.post("/api/workbench/split-lock", json={"strategy": "time_series", "test_size": 0.20})
     assert locked.status_code == 200, locked.text
@@ -88,16 +88,24 @@ def test_cpcv_legacy_and_canonical_have_distinct_default_and_empty_contracts() -
     assert not list(CombinatorialPurgedKFold(n_splits=3, n_test_groups=1, purge_gap=20, embargo_gap=20).split(frame))
 
 
-def test_mining_families_include_ties_and_filter_before_bh() -> None:
+def test_transaction_rules_require_validation_and_subgroups_adjust_bh() -> None:
     baskets = [(i, item) for i in range(10) for item in (["a", "b"] if i < 4 else ["a"] if i < 6 else ["c"])]
     frame = pd.DataFrame(baskets, columns=["transaction", "item"])
     mine = AssociationRuleMiner.mine_transactions
     all_rules = mine(frame, "transaction", "item", min_support=0.2, min_lift=1.0, max_rules=10)["rules"]
     assert {(tuple(row["antecedent"]), tuple(row["consequent"])) for row in all_rules} == {(("a",), ("b",)), (("b",), ("a",))}
-    p = stats.hypergeom.sf(3, 10, 6, 4)
-    for row in all_rules:
+    assert all(row["inference_status"] == "exploratory_only" and row["significant"] is None for row in all_rules)
+    validation = pd.DataFrame(
+        [(i, item) for i in range(30) for item in (["a", "b"] if i < 12 else ["a"] if i < 18 else ["c"])],
+        columns=["transaction", "item"],
+    )
+    confirmed = mine(frame, "transaction", "item", min_support=0.2, validation_df=validation)
+    p = stats.hypergeom.sf(11, 30, 18, 12)
+    for row in confirmed["rules"]:
         assert row["correction_family_size"] == 2
-        assert row["fdr_q_value"] == pytest.approx(p, abs=1e-8)
+        assert row["p_value"] == pytest.approx(p)
+        assert row["holm_adjusted_p_value"] == pytest.approx(2 * p)
+        assert row["significant"] is True
     assert mine(frame, "transaction", "item", min_support=0.2, max_rules=1)["rules"][0] == all_rules[0]
     assert mine(frame, "transaction", "item", min_support=0.2, min_confidence=0.9)["n_rules"] == 1
     assert mine(frame, "transaction", "item", min_support=0.8)["rules"] == []
@@ -121,8 +129,17 @@ def test_tabular_rule_family_has_explicit_membership_before_display_limit() -> N
     assert {(r["antecedent"], r["consequent"]) for r in rules} == {
         ("a=1", "b=1"), ("b=1", "a=1"), ("a=0", "b=0"), ("b=0", "a=0"),
     }
-    expected = stats.hypergeom.sf(3, 10, 6, 4)
-    assert all(row["correction_family_size"] == 4 and row["fdr_q_value"] == pytest.approx(expected, abs=1e-8) for row in rules)
+    assert all(row["p_value"] is None and row["significant"] is None for row in rules)
+    validation = frame.loc[frame.index.repeat(3)].reset_index(drop=True)
+    confirmed = engine.mine(frame, min_support=0.3, min_confidence=0.6, min_lift=1.01, validation_df=validation)
+    expected = stats.hypergeom.sf(11, 30, 18, 12)
+    assert all(
+        row["correction_family_size"] == 4 and row["holm_adjusted_p_value"] == pytest.approx(4 * expected)
+        for row in confirmed["rules"]
+    )
+    assert engine.mine(
+        frame, min_support=0.3, min_confidence=0.6, min_lift=1.01, max_rules=1, validation_df=validation,
+    )["rules"] == confirmed["rules"][:1]
     assert engine.mine(frame, min_support=0.3, min_confidence=0.6, min_lift=1.01, max_rules=1)["rules"] == rules[:1]
 
 

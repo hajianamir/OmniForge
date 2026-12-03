@@ -32,7 +32,7 @@ from omniforge.core.performance import (
 from omniforge.core.task_inference import infer_supervised_task
 from omniforge.core.types import ModelStage, Principal, TaskType
 from omniforge.core.utils import compute_dataframe_checksum, sanitize_spreadsheet_frame, to_json_object, to_json_safe
-from omniforge.data.cleaning import CleaningConfig, DataCleaner
+from omniforge.data.cleaning import FRACTION_COLUMNS_ATTR, CleaningConfig, DataCleaner, normalize_percentage_column
 from omniforge.data.connectors import (
     access_inspect_database,
     access_load_table,
@@ -1135,6 +1135,11 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
         drop_const = req.drop_constant_columns
         std_col_names = req.standardize_column_names
 
+    if req.percentage_units:
+        invalid = set(req.percentage_units) - (set(df.columns) - set(protected_columns))
+        if invalid or not cfg.infer_types:
+            raise HTTPException(status_code=422, detail="Percentage declarations require type inference and eligible predictor columns.")
+    cfg.percentage_units = req.percentage_units
     cfg.causal_time_series = bool(locked_time)
     cfg.time_column = locked_time
     cleaner = DataCleaner(cfg)
@@ -1145,7 +1150,11 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
         cleaned = recombine_split_frames(cleaned_tr, cleaned_te, work_in.index)
         reserved = work_in.loc[~work_in.index.isin(train_df.index.union(test_df.index))]
         if not reserved.empty:
-            cleaned = recombine_split_frames(cleaned, reserved.reindex(columns=cleaned.columns), work_in.index)
+            gap_rows = reserved.reindex(columns=cleaned.columns).copy()
+            for column, bare_unit in req.percentage_units.items():
+                if column in gap_rows.columns:
+                    normalize_percentage_column(gap_rows, column, bare_unit)
+            cleaned = recombine_split_frames(cleaned, gap_rows, work_in.index)
         rep_dict = rep_tr.model_dump()
         rep_dict["columns_added"] = list(dict.fromkeys([*rep_tr.columns_added, *rep_te.columns_added]))
         rep_dict["rows_reserved_by_split"] = len(reserved)
@@ -1242,6 +1251,8 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     audit_only = [rename_map.get(c, c) for c in [*get_audit_only_columns(state, df), *rep_dict["columns_added"]]]
     set_audit_only_columns(cleaned, audit_only)
     mark_unresolved_number_columns(cleaned, [rename_map.get(c, c) for c in unresolved_number_columns(df)])
+    normalized = dict.fromkeys([*df.attrs.get(FRACTION_COLUMNS_ATTR, []), *req.percentage_units])
+    cleaned.attrs[FRACTION_COLUMNS_ATTR] = [rename_map.get(c, c) for c in normalized if rename_map.get(c, c) in cleaned]
     rep_dict["audit_only_columns"] = get_audit_only_columns(state, cleaned)
     rep_dict["rows_before"] = int(len(df))
     rep_dict["rows_after"] = int(len(cleaned))
@@ -1249,6 +1260,21 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     rep_dict["cols_after"] = int(cleaned.shape[1])
     rep_dict["missing_before"] = int(df.isna().sum().sum())
     rep_dict["missing_after"] = int(cleaned.isna().sum().sum())
+    rep_dict.update({
+        "checksum_scope": "active_dataset", "input_shape": df.shape, "output_shape": cleaned.shape,
+        "input_checksum": compute_dataframe_checksum(df), "output_checksum": compute_dataframe_checksum(cleaned),
+        "missing_values_before": rep_dict["missing_before"], "missing_values_after": rep_dict["missing_after"],
+    })
+    if test_df is not None and lock is not None:
+        rep_dict["partitions"] = {}
+        for name, partition in (("train", train_df), ("test", test_df), ("reserved", reserved)):
+            output_partition = cleaned.loc[cleaned.index.isin(partition.index)]
+            rep_dict["partitions"][name] = {
+                "input_shape": partition.shape, "output_shape": output_partition.shape,
+                "input_checksum": compute_dataframe_checksum(partition),
+                "output_checksum": compute_dataframe_checksum(output_partition),
+                "fitted_here": name == "train",
+            }
     rep_dict["split_safe_used"] = split_safe_used
     rep_dict["steps_executed"] = executed_codes
 

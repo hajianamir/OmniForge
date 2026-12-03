@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from omniforge.data.validation import ValidationRule
-from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata
+from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata, SampleKPIInputs
 
 
 class HealthcareDomainPlugin(BaseDomainPlugin):
@@ -20,6 +20,9 @@ class HealthcareDomainPlugin(BaseDomainPlugin):
         kpis=["readmission_rate", "mean_length_of_stay_days", "high_risk_cohort_pct"],
         kpi_definitions={
             "high_risk_cohort_pct": "Percentage of supplied patient-level risk predictions at or above 0.5.",
+        },
+        sample_kpi_inputs={
+            "high_risk_cohort_pct": SampleKPIInputs(predictions="patient_risk_predictions"),
         },
         recommended_models=["logistic_regression", "random_forest", "cox_ph", "kaplan_meier"],
         default_target="readmitted_30d",

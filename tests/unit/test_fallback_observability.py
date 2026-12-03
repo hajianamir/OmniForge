@@ -199,7 +199,7 @@ def test_binning_failure_keeps_already_built_items(monkeypatch: pytest.MonkeyPat
         if values.name == "bad_numeric":
             return SimpleNamespace(cat=SimpleNamespace(
                 categories=[0, 1], rename_categories=lambda labels: PartiallyFailingBins()
-            ))
+            )), np.array([0, 10, 19])
         return original_qcut(values, *args, **kwargs)
 
     log = Mock()

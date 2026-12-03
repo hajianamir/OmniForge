@@ -78,7 +78,7 @@ def test_temporal_lock_realign_invalidates_when_gap_rows_are_removed() -> None:
 
     update_active_dataset(state, frame.drop(index=14), "Cleaning", "Remove one gap row", row_index_preserved=True)
 
-    assert state["uap_split_lock"] is None
+    assert state["uap_split_lock"]["audit_report"]["passed"] is False
 
 
 def test_workbench_refuses_infeasible_temporal_lock_without_replacing_previous() -> None:
@@ -108,3 +108,16 @@ def test_scoped_projection_keeps_clock_out_of_features_and_preserves_the_lock() 
     assert train.columns.tolist() == test.columns.tolist() == ["value"]
     assert train.index.tolist() == lock["train_indices"]
     assert test.index.tolist() == lock["test_indices"]
+
+
+
+def test_temporal_cv_never_splits_equal_numeric_clocks() -> None:
+    frame = pd.DataFrame({"clock": np.repeat(np.arange(12), 5), "row": np.arange(60)})
+    splitter = LeakageSafeSplitter(SplitConfig(strategy="time_series", time_col="clock", gap=3, cv_folds=3))
+    cv, groups = splitter.build_cv_splitter(frame, frame["row"], is_classification=False)
+    folds = list(cv.split(frame, frame["row"], groups))
+    assert len(folds) == 3
+    for train, test in folds:
+        assert frame["clock"].iloc[train].max() < frame["clock"].iloc[test].min()
+        assert test.min() - train.max() - 1 >= 3
+        assert len(test) % 5 == len(train) % 5 == 0

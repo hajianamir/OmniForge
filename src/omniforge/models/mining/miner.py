@@ -21,6 +21,48 @@ from omniforge.core.utils import to_json_safe
 logger = get_logger(__name__)
 
 
+def _confirm_rules(
+    rules: list[dict[str, Any]],
+    rule_items: list[tuple[tuple[int, ...], int]],
+    validation_masks: list[np.ndarray | None],
+    validation_rows: int | None,
+    family: str,
+) -> None:
+    from omniforge.eda.statistics import StatisticalAnalyzer
+
+    p_values: list[float] = []
+    for rule, (antecedent, consequent) in zip(rules, rule_items, strict=True):
+        p_value = None
+        status = "exploratory_only" if validation_rows is None else "validation_unavailable"
+        antecedent_masks = [validation_masks[index] for index in antecedent] if validation_rows else []
+        observed_masks = [mask for mask in antecedent_masks if mask is not None]
+        right = validation_masks[consequent] if validation_rows else None
+        if validation_rows and right is not None and len(observed_masks) == len(antecedent):
+            left = np.logical_and.reduce(observed_masks)
+            left_count = int(np.count_nonzero(left))
+            right_count = int(np.count_nonzero(right))
+            if 0 < left_count < validation_rows and 0 < right_count < validation_rows:
+                joint_count = int(np.count_nonzero(left & right))
+                p_value = float(stats.hypergeom.sf(joint_count - 1, validation_rows, right_count, left_count))
+                status = "tested_on_independent_validation"
+        p_values.append(1.0 if p_value is None else p_value)
+        rule.update(
+            inference_status=status,
+            p_value=p_value,
+            holm_adjusted_p_value=None,
+            significant=None,
+            validation_rows=validation_rows,
+            correction_family=family if validation_rows is not None else None,
+            correction_family_size=len(rules) if validation_rows is not None else None,
+        )
+    if validation_rows is not None:
+        adjusted = StatisticalAnalyzer.adjust_p_values(p_values, method="holm")
+        for rule, adjusted_p in zip(rules, adjusted, strict=True):
+            if rule["p_value"] is not None:
+                rule["holm_adjusted_p_value"] = adjusted_p
+                rule["significant"] = adjusted_p <= 0.05
+
+
 class AssociationRuleMiner:
     """Frequent Pattern & Association Rule Miner (Apriori-style) for mixed tabular datasets.
 
@@ -37,8 +79,18 @@ class AssociationRuleMiner:
         min_lift: float = 1.15,
         max_items: int = 24,
         max_rules: int = 50,
+        validation_df: pd.DataFrame | None = None,
     ) -> dict[str, Any]:
-        """Mine frequent itemsets and association rules on tabular data."""
+        """Mine exploratory rules and optionally confirm them on independent validation rows.
+
+        The caller must supply untouched, independent and identically distributed validation
+        observations. The validation frame must use the same schema. Missing values
+        and values outside discovery quantile bounds do not match a predicate.
+        Discovery predicates and all candidates are frozen before testing for positive
+        association at familywise alpha 0.05.
+        """
+        if validation_df is df:
+            raise DataValidationError("Rule confirmation requires a separate independent cohort.")
         sample_df, sampled = smart_sample_df(df, max_rows=10_000)
         n = len(sample_df)
         scope: dict[str, Any] = {
@@ -51,40 +103,71 @@ class AssociationRuleMiner:
             "item_limit": max_items,
             "pair_seed_limit_for_triples": 120,
             "interpretation": "exploratory",
+            "rule_inference": "independent_validation_holm" if validation_df is not None else "exploratory_only",
         }
         if n < 10:
             return {"analysis_scope": scope, "n_transactions": n, "frequent_itemsets": [], "rules": [], "summary": "Insufficient rows for rule mining."}
 
         # Build binary item matrix from top categoricals + discretized numerics
         item_cols: dict[tuple[str, str], np.ndarray] = {}
+        validation_items: dict[tuple[str, str], np.ndarray] = {}
+
+        def register(
+            item: tuple[str, str], mask: pd.Series, validation_mask: pd.Series | None
+        ) -> None:
+            item_cols[item] = mask.to_numpy(dtype=bool, na_value=False)
+            if validation_mask is not None:
+                validation_items[item] = validation_mask.to_numpy(dtype=bool, na_value=False)
         for column_index, col in enumerate(list(sample_df.columns)[:16]):
             if len(item_cols) >= max_items:
                 break
             scope["visited_columns"].append(col)
             ser = sample_df[col]
+            validation = validation_df[col] if validation_df is not None and col in validation_df else None
             if pd.api.types.is_numeric_dtype(ser):
+                validation_numeric = (
+                    pd.to_numeric(validation, errors="coerce").replace([np.inf, -np.inf], np.nan)
+                    if validation is not None
+                    else None
+                )
                 clean = pd.to_numeric(ser, errors="coerce").replace([np.inf, -np.inf], np.nan)
                 if clean.nunique(dropna=True) <= 2:
                     vals = clean.dropna().unique()
                     for v in vals[:2]:
-                        item_cols[col, str(v)] = clean.eq(v).to_numpy(dtype=bool, na_value=False)
+                        register(
+                            (col, str(v)), clean.eq(v),
+                            validation_numeric.eq(v) if validation_numeric is not None else None,
+                        )
                 elif clean.notna().sum() >= 10:
                     try:
-                        q_raw = pd.qcut(clean, q=3, duplicates="drop")
+                        q_raw, breaks = pd.qcut(clean, q=3, duplicates="drop", retbins=True)
                         n_bins = len(q_raw.cat.categories)
                         if n_bins >= 2:
                             lvl_labels = ["Low", "High"] if n_bins == 2 else ["Low", "Mid", "High"][:n_bins]
                             q = q_raw.cat.rename_categories(lvl_labels)
+                            validation_binned = (
+                                pd.cut(validation_numeric, breaks, labels=lvl_labels, include_lowest=True)
+                                if validation_numeric is not None else None
+                            )
                             for lvl in q.cat.categories:
-                                item_cols[col, str(lvl)] = (q == lvl).to_numpy(dtype=bool)
+                                register(
+                                    (col, str(lvl)), q == lvl,
+                                    validation_binned == lvl if validation_binned is not None else None,
+                                )
                         else:
                             # Heavily tied/zero-inflated numeric column: split around median/mode boundary
                             med_v = float(clean.median())
-                            low_mask = (clean <= med_v).to_numpy(dtype=bool)
-                            high_mask = (clean > med_v).to_numpy(dtype=bool)
+                            low_mask = clean.le(med_v)
+                            high_mask = clean.gt(med_v)
                             if low_mask.any() and high_mask.any():
-                                item_cols[col, "Low"] = low_mask
-                                item_cols[col, "High"] = high_mask
+                                register(
+                                    (col, "Low"), low_mask,
+                                    validation_numeric.le(med_v) if validation_numeric is not None else None,
+                                )
+                                register(
+                                    (col, "High"), high_mask,
+                                    validation_numeric.gt(med_v) if validation_numeric is not None else None,
+                                )
                     except Exception as exc:
                         # Dataset headers and exception messages may contain private content.
                         logger.warning(
@@ -96,9 +179,13 @@ class AssociationRuleMiner:
             else:
                 levels = ser.astype("string")
                 top_cats = levels.value_counts().head(4)
+                validation_levels = validation.astype("string") if validation is not None else None
                 for cat_val, cnt in top_cats.items():
                     if cnt / n >= min_support:
-                        item_cols[col, str(cat_val)] = levels.eq(cat_val).to_numpy(dtype=bool, na_value=False)
+                        register(
+                            (col, str(cat_val)), levels.eq(cat_val),
+                            validation_levels.eq(cat_val) if validation_levels is not None else None,
+                        )
 
         if len(item_cols) < 2:
             return {"analysis_scope": scope, "n_transactions": n, "frequent_itemsets": [], "rules": [], "summary": "Not enough frequent items found."}
@@ -146,6 +233,7 @@ class AssociationRuleMiner:
 
         all_freq = {**freq1, **freq2, **freq3}
         rules: list[dict[str, Any]] = []
+        rule_items: list[tuple[tuple[int, ...], int]] = []
 
         # Generate rules from 2-itemsets and 3-itemsets
         for itemset, supp_ab in {**freq2, **freq3}.items():
@@ -169,12 +257,7 @@ class AssociationRuleMiner:
                 ant_str = " AND ".join(labels[x] for x in ant)
                 cons_str = labels[cons_idx]
                 cnt_ab = int(round(supp_ab * n))
-                cnt_a = max(cnt_ab, int(round(supp_a * n)))
-                cnt_b = max(cnt_ab, int(round(supp_b * n)))
-                # Webb (2007, Machine Learning) exact one-sided hypergeometric p-value for positive rule association
-                p_hyper = float(stats.hypergeom.sf(max(cnt_ab - 1, 0), n, min(cnt_b, n), min(cnt_a, n)))
-                if not np.isfinite(p_hyper):
-                    p_hyper = 1.0
+                rule_items.append((ant, cons_idx))
                 rules.append(
                     {
                         "antecedent": ant_str,
@@ -189,19 +272,14 @@ class AssociationRuleMiner:
                         "count": cnt_ab,
                         "antecedent_items": [{"column": items[x][0], "value": items[x][1]} for x in ant],
                         "consequent_item": {"column": items[cons_idx][0], "value": items[cons_idx][1]},
-                        "p_value": p_hyper,
                     }
                 )
 
-        if rules:
-            from omniforge.eda.statistics import StatisticalAnalyzer
-
-            q_vals = StatisticalAnalyzer.adjust_p_values([float(r["p_value"]) for r in rules], method="fdr_bh")
-            for r_row, q_v in zip(rules, q_vals, strict=False):
-                r_row["correction_family"] = "frequent_itemset_rule_candidates"
-                r_row["correction_family_size"] = len(rules)
-                r_row["fdr_q_value"] = float(q_v)
-                r_row["significant"] = bool(q_v < 0.05)
+        _confirm_rules(
+            rules, rule_items, [validation_items.get(item) for item in items],
+            len(validation_df) if validation_df is not None else None,
+            "tabular_discovery_rule_candidates",
+        )
 
         rules.sort(key=lambda r: (r["lift"], r["confidence"], r["support"]), reverse=True)
         itemsets_out = [
@@ -242,8 +320,15 @@ class AssociationRuleMiner:
         min_confidence: float = 0.4,
         min_lift: float = 1.0,
         max_rules: int = 50,
+        validation_df: pd.DataFrame | None = None,
     ) -> dict[str, Any]:
-        """Transaction-ID-aware association rule mining with full item keys (no truncation)."""
+        """Mine basket rules and optionally confirm on untouched, IID validation baskets.
+
+        Each transaction in either frame represents a single observation. The caller
+        must ensure the validation baskets are independent of the discovery baskets.
+        """
+        if validation_df is df:
+            raise DataValidationError("Rule confirmation requires a separate independent cohort.")
         from collections import Counter
         from itertools import combinations
 
@@ -252,11 +337,19 @@ class AssociationRuleMiner:
                 f"Columns '{transaction_col}' and '{item_col}' must exist in DataFrame.",
                 suggestions=["Check the required transaction/item columns or numeric projection features."],
             )
-        grouped = (
-            df[[transaction_col, item_col]]
-            .dropna()
-            .groupby(transaction_col)[item_col]
-            .apply(lambda s: frozenset(str(v) for v in s))
+        def baskets(frame: pd.DataFrame) -> pd.Series:
+            return (
+                frame[[transaction_col, item_col]]
+                .dropna()
+                .groupby(transaction_col)[item_col]
+                .apply(lambda values: frozenset(str(value) for value in values))
+            )
+
+        grouped = baskets(df)
+        validation_baskets = (
+            baskets(validation_df)
+            if validation_df is not None and {transaction_col, item_col}.issubset(validation_df.columns)
+            else None
         )
         n_tx = len(grouped)
         if n_tx == 0:
@@ -269,6 +362,7 @@ class AssociationRuleMiner:
 
         freq_1 = {it: cnt / n_tx for it, cnt in item_counts.items() if (cnt / n_tx) >= min_support}
         freq_items = sorted(freq_1.keys())
+        item_indices = {item: index for index, item in enumerate(freq_items)}
         pair_counts: Counter[tuple[str, str]] = Counter()
         for basket in grouped:
             present = sorted(it for it in basket if it in freq_1)
@@ -276,6 +370,7 @@ class AssociationRuleMiner:
                 pair_counts[(a, b)] += 1
 
         rules: list[dict[str, Any]] = []
+        rule_items: list[tuple[tuple[int, ...], int]] = []
         for (a, b), cnt in pair_counts.items():
             sup_ab = cnt / n_tx
             if sup_ab < min_support:
@@ -285,11 +380,7 @@ class AssociationRuleMiner:
                 conf = sup_ab / max(s_ant, 1e-12)
                 lift = conf / max(s_con, 1e-12)
                 if conf >= min_confidence and lift >= min_lift:
-                    cnt_ant = int(item_counts[ant])
-                    cnt_con = int(item_counts[con])
-                    p_hyper = float(stats.hypergeom.sf(max(int(cnt) - 1, 0), n_tx, min(cnt_con, n_tx), min(cnt_ant, n_tx)))
-                    if not np.isfinite(p_hyper):
-                        p_hyper = 1.0
+                    rule_items.append(((item_indices[ant],), item_indices[con]))
                     rules.append(
                         {
                             "antecedent": [ant],
@@ -298,18 +389,18 @@ class AssociationRuleMiner:
                             "confidence": round(conf, 6),
                             "lift": round(lift, 6),
                             "count": int(cnt),
-                            "p_value": p_hyper,
                         }
                     )
-        if rules:
-            from omniforge.eda.statistics import StatisticalAnalyzer
-
-            q_vals = StatisticalAnalyzer.adjust_p_values([float(r["p_value"]) for r in rules], method="fdr_bh")
-            for r_row, q_v in zip(rules, q_vals, strict=False):
-                r_row["correction_family"] = "transaction_rule_candidates"
-                r_row["correction_family_size"] = len(rules)
-                r_row["fdr_q_value"] = float(q_v)
-                r_row["significant"] = bool(q_v < 0.05)
+        _confirm_rules(
+            rules,
+            rule_items,
+            [
+                validation_baskets.map(lambda basket, item=item: item in basket).to_numpy(dtype=bool)
+                for item in freq_items
+            ] if validation_baskets is not None else [],
+            len(validation_baskets) if validation_baskets is not None else (0 if validation_df is not None else None),
+            "transaction_discovery_rule_candidates",
+        )
         rules.sort(key=lambda r: (r["lift"], r["confidence"], r["support"]), reverse=True)
         return {
             "n_transactions": int(n_tx),

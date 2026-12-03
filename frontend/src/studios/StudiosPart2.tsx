@@ -870,6 +870,9 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
 
       {tab === 'forecast' && (
         <div className="card">
+          {ws.split_lock?.active && (
+            <p role="status">Forecasting uses its own chronological evaluation. Open Split Lock and choose Unlock Split before forecasting. Unlocking clears models fitted under the split.</p>
+          )}
           <div className="row" style={{ marginBottom: 14 }}>
             <label className="field">Target Series
               <select value={forecastTarget} onChange={(e) => setTargetCol(e.target.value)}>
@@ -920,11 +923,11 @@ export const Studio08Decision: React.FC<StudioProps> = ({ ws, onSync, studioCach
                 {[1, 3, 5, 10].map((count) => <option key={count} value={count}>{count}</option>)}
               </select>
             </label>
-            <button className="btn btn-primary" disabled={busy || !forecastTarget || !forecastOrder || (forecastOrder === 'time_column' && !selectedForecastTime)} onClick={runForecast}>
+            <button className="btn btn-primary" disabled={busy || ws.split_lock?.active || !forecastTarget || !forecastOrder || (forecastOrder === 'time_column' && !selectedForecastTime)} onClick={runForecast}>
               {busy ? <span className="spinner" /> : null} Forecast Now
             </button>
           </div>
-          {foreRes && (
+          {!ws.split_lock?.active && foreRes && (
             <>
               {foreRes.time_axis && <p>{foreRes.time_axis.rows_used.toLocaleString()} of {foreRes.time_axis.rows_available.toLocaleString()} study rows ordered by {foreRes.time_axis.column || 'row position'}. Cadence {foreRes.time_axis.cadence || 'unavailable'}.</p>}
               {deepExecution && (

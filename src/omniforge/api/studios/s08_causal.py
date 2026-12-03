@@ -30,6 +30,12 @@ def _wb() -> Any:
 def s08_forecast(req: ForecastReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
+    lock = state.get("uap_split_lock")
+    if isinstance(lock, dict) and lock.get("active"):
+        raise HTTPException(
+            status_code=409,
+            detail="Forecasting uses its own chronological evaluation. Unlock the Workbench split before forecasting.",
+        )
     df = _wb().get_analysis_dataframe(state, _wb()._require_df(state))
     if req.target_col not in df.columns:
         raise HTTPException(status_code=400, detail=f"Column '{req.target_col}' not found.")
@@ -66,6 +72,8 @@ def s08_forecast(req: ForecastReq, x_session_id: str | None = Header(default="de
         "time_axis": result.metadata["time_axis"],
     }
     fc_record = {"classical": cl_dump, **forecast}
+    if state.get("uap_split_lock") is not lock:
+        raise HTTPException(status_code=409, detail="The Workbench split changed during forecasting. Start a new forecast.")
     state["uap_forecast_report"] = fc_record
     state["uap_forecast_result"] = fc_record
     _wb().record_lineage(

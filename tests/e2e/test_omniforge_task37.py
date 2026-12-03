@@ -222,7 +222,11 @@ def test_api_s06_export_formula_and_s14_equations_and_root_cause() -> None:
     r_dl = client.get("/api/workbench/s06/export-formula")
     assert r_dl.status_code == 200, r_dl.text
     py_code = r_dl.text
-    assert "Standalone External Deployment Equation" in py_code
+    if eq.get("portable_formula_warning"):
+        assert "Standalone Analytical Approximation" in py_code
+        assert eq["portable_formula_warning"] in py_code
+    else:
+        assert "Standalone External Deployment Equation" in py_code
     assert "def predict_" in py_code
     ast.parse(py_code)
 

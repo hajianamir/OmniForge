@@ -17,7 +17,7 @@ from omniforge.core.logging import get_logger
 from omniforge.core.types import TaskType
 from omniforge.data.format_audit import DataFormatAuditor
 from omniforge.data.intake_audit import InitialIntakeAuditor
-from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig, temporal_partition_gaps, temporal_row_order
+from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig, temporal_row_order
 
 logger = get_logger(__name__)
 
@@ -538,6 +538,11 @@ def get_audit_only_columns(state: dict[str, Any], df: pd.DataFrame | None = None
     return [c for c in dict.fromkeys([*columns, *_legacy_engineered_outcomes(state, frame)]) if c in frame.columns]
 
 
+def get_engineered_feature_names(frame: pd.DataFrame) -> list[str]:
+    """Columns previously materialized by the feature studio."""
+    return [name for name in frame.attrs.get(_ENGINEERED_SOURCES_ATTR, {}) if name in frame.columns]
+
+
 def set_engineered_feature_sources(
     updated: pd.DataFrame, previous: pd.DataFrame, sources: dict[str, tuple[str, ...]],
 ) -> None:
@@ -972,6 +977,37 @@ def _locked_row_id_sets(lock: dict[str, Any]) -> tuple[set[Any], set[Any]] | Non
     return train_set, test_set
 
 
+def _reject_failed_split_audit(audit: dict[str, Any]) -> None:
+    if audit.get("passed") is True and audit.get("exact_duplicate_leak_count", 0) == 0:
+        return
+    issues = audit.get("warnings") or ["The lock did not pass the required leakage checks."]
+    raise DataValidationError(
+        "Split Lock audit failed. " + " ".join(issues),
+        suggestions=["Resolve the reported leakage and rebuild the Split Lock."],
+    )
+
+
+def _verify_locked_partitions(lock: dict[str, Any], frame: pd.DataFrame, train: list[int], test: list[int]) -> dict[str, Any]:
+    gap = lock.get("gap", 0)
+    if isinstance(gap, bool) or not isinstance(gap, (int, np.integer)) or gap < 0:
+        raise DataValidationError("The Split Lock has an invalid temporal gap.")
+    config = SplitConfig(
+        group_col=lock.get("group_col"), time_col=lock.get("time_col"), gap=int(gap),
+        strict_duplicates=True,
+    )
+    strategy = lock.get("strategy") or "random"
+    for control in ("group_col", "time_col"):
+        if (control == "group_col" and strategy == "group" and not lock.get(control)) or (
+            lock.get(control) is not None and lock[control] not in frame.columns
+        ):
+            raise DataValidationError("A Split Lock control column is unavailable.")
+    audit = LeakageSafeSplitter(config).verify_no_leakage(
+        frame, train_idx=np.asarray(train, dtype=int), test_idx=np.asarray(test, dtype=int), strategy_used=strategy,
+    ).model_dump()
+    _reject_failed_split_audit(audit)
+    return audit
+
+
 def _realign_split_lock(
     lock: dict[str, Any], previous: pd.DataFrame, updated: pd.DataFrame, *, row_index_preserved: bool,
 ) -> dict[str, Any] | None:
@@ -1034,20 +1070,9 @@ def _realign_split_lock(
 
     # An audit calculated on the old rows/columns cannot describe the new data.
     try:
-        config = SplitConfig(
-            group_col=lock.get("group_col"), time_col=lock.get("time_col"), gap=lock.get("gap", 0),
-            strict_duplicates=True,
-        )
-        audit = LeakageSafeSplitter(config).verify_no_leakage(
-            updated,
-            train_idx=np.asarray(train_idx, dtype=int),
-            test_idx=np.asarray(test_idx, dtype=int),
-            strategy_used=str(lock.get("strategy") or "random"),
-        )
-        if not audit.passed:
-            logger.warning("split_lock_reaudit_not_passed", warnings=audit.warnings)
-            return None
-        result["audit_report"] = audit.model_dump()
+        if isinstance(lock.get("audit_report"), dict):
+            _reject_failed_split_audit(lock["audit_report"])
+        result["audit_report"] = _verify_locked_partitions(lock, updated, train_idx, test_idx)
     except Exception as exc:
         logger.warning("split_lock_reaudit_failed", error=str(exc))
         return None
@@ -1123,8 +1148,14 @@ def update_active_dataset(
     if preserved_lock is not None:
         state["uap_split_lock"] = preserved_lock
         state["uap_split_audit_report"] = preserved_lock.get("audit_report")
-    elif had_lock:
-        record_lineage(state, "Split Lock", "Unlocked split after dataset update", "Row identity, split membership or leakage audit could not be safely preserved.")
+    elif had_lock and isinstance(prev_lock, dict):
+        detail = "The dataset update did not preserve the locked partition identities or leakage checks."
+        state["uap_split_lock"] = {
+            **{key: prev_lock.get(key) for key in ("strategy", "time_col", "group_col", "target_col", "gap", "test_size", "cv_folds")},
+            "active": True, "audit_report": {"passed": False, "warnings": [detail]},
+        }
+        state["uap_split_audit_report"] = state["uap_split_lock"]["audit_report"]
+        record_lineage(state, "Split Lock", "Split Lock invalidated after dataset update", detail)
     run_format_audit(state, updated)
     try:
         state["uap_intake_audit"] = InitialIntakeAuditor().audit(updated, target_col=state.get("uap_target"))
@@ -1340,6 +1371,8 @@ def lock_leakage_safe_split(
         strict_duplicates=True,
     )
     res = LeakageSafeSplitter(cfg).split(df, target_col=resolved_target)
+    audit = res.audit_report.model_dump() if res.audit_report is not None else {}
+    _reject_failed_split_audit(audit)
     if res.strategy_used == "time_series" and (len(res.train_indices) < 5 or len(res.test_indices) < 2):
         raise DataValidationError(
             "The requested temporal gap and test size must leave at least five training and two test rows for Split Lock.",
@@ -1360,7 +1393,7 @@ def lock_leakage_safe_split(
         "test_indices": list(res.test_indices),
         "n_train": int(len(res.train_indices)),
         "n_test": int(len(res.test_indices)),
-        "audit_report": (res.audit_report.model_dump() if res.audit_report is not None else {}),
+        "audit_report": audit,
         "locked_at": datetime.now().strftime("%H:%M:%S"),
     }
     _invalidate_split_results(state)
@@ -1372,7 +1405,7 @@ def lock_leakage_safe_split(
         "Split Lock",
         f"Locked {res.strategy_used.upper()} split",
         f"Train={len(res.train_indices):,} | Test={len(res.test_indices):,} | CV={cv_folds}-fold | "
-        f"Audit={'PASS' if (res.audit_report is not None and res.audit_report.passed) else 'WARN'}",
+        "Audit=PASS",
     )
     return lock_payload
 
@@ -1396,6 +1429,9 @@ def get_active_split_frames(state: dict[str, Any], df: pd.DataFrame | None = Non
     lock = state.get("uap_split_lock")
     if not isinstance(lock, dict) or not lock.get("active"):
         return active_df, None, None
+    saved_audit = lock.get("audit_report")
+    if isinstance(saved_audit, dict):
+        _reject_failed_split_audit(saved_audit)
     # A study projection can omit identity and clock columns. Use the original
     # metadata only for an index-aligned projection; return the requested columns.
     full_frame = state.get("uap_df")
@@ -1447,16 +1483,9 @@ def get_active_split_frames(state: dict[str, Any], df: pd.DataFrame | None = Non
                 "Active Split Lock is invalid or corrupted (invalid or overlapping train/test indices).",
                 suggestions=["Clear and rebuild the Split Lock from the active dataset."],
             )
+    _verify_locked_partitions(lock, metadata_frame, tr_idx, te_idx)
     if lock.get("strategy") == "time_series":
-        requested_gap = lock.get("gap", 0)
-        time_col = lock.get("time_col")
-        order = temporal_row_order(active_df if time_col in active_df else metadata_frame, time_col)
-        [observed_gap] = temporal_partition_gaps(order, np.asarray(tr_idx, dtype=int), np.asarray(te_idx, dtype=int))
-        if isinstance(requested_gap, bool) or not isinstance(requested_gap, (int, np.integer)) or not 0 <= requested_gap <= observed_gap:
-            raise DataValidationError(
-                "Active Split Lock is invalid: the saved partitions do not preserve the requested temporal gap.",
-                suggestions=["Clear and rebuild the Split Lock from the active dataset."],
-            )
+        order = temporal_row_order(metadata_frame, lock.get("time_col"))
         tr_idx = order[np.isin(order, tr_idx)].tolist()
         te_idx = order[np.isin(order, te_idx)].tolist()
     return active_df.iloc[tr_idx].copy(), active_df.iloc[te_idx].copy(), lock
@@ -1666,6 +1695,7 @@ def restore_workspace_project_bytes(
         state.setdefault("uap_excluded_columns", [])
         state.setdefault("uap_deleted_records_log", [])
         get_selected_targets(state, state["uap_df"])
+        get_active_split_frames(state, state["uap_df"])
         if not state.get("uap_format_audit"):
             run_format_audit(state, state["uap_df"])
 

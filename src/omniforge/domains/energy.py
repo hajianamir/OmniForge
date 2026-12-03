@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from omniforge.data.validation import ValidationRule
-from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata
+from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata, SampleKPIInputs
 
 
 class EnergyDomainPlugin(BaseDomainPlugin):
@@ -21,6 +21,9 @@ class EnergyDomainPlugin(BaseDomainPlugin):
         kpi_definitions={
             "grid_carbon_intensity_g_kwh": "1000 × sum(grid_emissions_kg_co2e) / sum(electricity_delivered_kwh), in gCO₂e/kWh across complete records with positive total delivered energy.",
             "mean_net_load_mw": "Mean of load_mw − solar_mw − wind_mw across complete observations.",
+        },
+        sample_kpi_inputs={
+            "grid_carbon_intensity_g_kwh": SampleKPIInputs(columns=["grid_emissions_kg_co2e", "electricity_delivered_kwh"]),
         },
         recommended_models=["forecasting_engine", "gradient_boosting", "linear_programming"],
         default_target="load_mw",
@@ -84,13 +87,20 @@ class EnergyDomainPlugin(BaseDomainPlugin):
         solar = np.maximum(0.0, 45.0 * np.sin(np.pi * (hours % 24) / 24.0) + rng.normal(0, 3.0, n_samples))
         wind = np.maximum(0.0, rng.normal(25.0, 8.0, n_samples))
         load = 120.0 + 3.5 * np.abs(temp - 18.0) + 20.0 * np.sin(2 * np.pi * hours / 24.0) + rng.normal(0, 4.0, n_samples)
+        load = np.round(np.maximum(load, 10.0), 2)
+        solar = np.round(solar, 2)
+        wind = np.round(wind, 2)
+        # Each synthetic observation covers one hour. Residual load uses fossil generation.
+        fossil_generation_kwh = np.maximum(load - solar - wind, 0.0) * 1000
         return pd.DataFrame(
             {
                 "timestamp": pd.date_range("2025-01-01", periods=n_samples, freq="h"),
                 "temperature_c": np.round(temp, 2),
-                "solar_mw": np.round(solar, 2),
-                "wind_mw": np.round(wind, 2),
-                "load_mw": np.round(np.maximum(load, 10.0), 2),
+                "solar_mw": solar,
+                "wind_mw": wind,
+                "load_mw": load,
+                "electricity_delivered_kwh": load * 1000,
+                "grid_emissions_kg_co2e": np.round(fossil_generation_kwh * 0.45, 2),
             }
         )
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata
+from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata, SampleKPIInputs
 
 
 class RetailDomainPlugin(BaseDomainPlugin):
@@ -20,6 +20,9 @@ class RetailDomainPlugin(BaseDomainPlugin):
         kpi_definitions={
             "repeat_purchase_rate": "Fraction of purchasing customer rows (order_count > 0) with more than one order. Each row represents one customer over the reporting period.",
             "gross_margin_pct": "100 × (total sales_revenue − total cost_of_goods_sold) / total sales_revenue across complete records with positive total revenue.",
+        },
+        sample_kpi_inputs={
+            "gross_margin_pct": SampleKPIInputs(columns=["sales_revenue", "cost_of_goods_sold"]),
         },
         recommended_models=["hybrid_recommender", "gradient_boosting", "forecasting_engine"],
         default_target="converted",
@@ -61,13 +64,16 @@ class RetailDomainPlugin(BaseDomainPlugin):
         monetary = orders * unit_price * rng.uniform(0.8, 1.4, n_samples)
         logit = -1.2 - 0.015 * recency + 0.35 * orders - 0.004 * unit_price
         converted = (rng.uniform(size=n_samples) < 1.0 / (1.0 + np.exp(-logit))).astype(int)
+        sales_revenue = np.round(monetary, 2)
         return pd.DataFrame(
             {
                 "recency_days": recency,
                 "order_count": orders,
                 "unit_price": np.round(unit_price, 2),
                 "unit_cost": np.round(unit_cost, 2),
-                "monetary_total": np.round(monetary, 2),
+                "monetary_total": sales_revenue,
+                "sales_revenue": sales_revenue,
+                "cost_of_goods_sold": np.round(orders * unit_cost, 2),
                 "converted": converted,
             }
         )

@@ -80,7 +80,9 @@ Each studio follows the pattern: `POST /api/workbench/sXX/<action>` with an `X-S
 }
 ```
 
-**Response:** Cleaned data summary, deleted records audit, quality report.
+The optional `percentage_units` object maps a predictor name to the convention for bare numbers. A value of `fraction` reads `0.25` as 25%. A value of `percentage_points` reads `25` as 25%. Both declarations convert marked values such as `25%` to 0.25 and issue the column in fractional units. With no declaration, columns containing percentage suffixes during fitting retain their text representation. Studio 01 exposes the choices after a cleaning preview.
+
+The cleaning report's top-level shapes, missing counts and SHA-256 checksums describe the input active dataset and the final output dataset. With a locked split, `partitions` records the training, test and reserved cohorts separately, including which cohort supplied the fitted cleaning parameters.
 
 ---
 
@@ -131,11 +133,12 @@ Risk uses `structural_risk_index`, `risk_band`, and `tail_risk_table`.
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/s05/features` | POST | Feature creation & selection |
+| `/s05/engineer` | POST | Preview or materialize engineered features |
+| `/s05/select` | POST | Score or select predictors |
 
-**Request:** `engineering_steps` (skew correction, interactions, polynomials, datetime), `selector_method` (variance, mutual_info, f_test, lasso, tree, rfe, consensus).
+The engineering request accepts `mode`, `correct_skew`, `add_interactions`, `add_polynomials`, `polynomial_degree`, `add_datetime_features` and `commit`. In custom mode, these switches control the transformations individually. Eligible skewed predictors receive a separate Yeo–Johnson column. Pairwise ratios use signed division and keep missing results and an invalidity indicator for undefined observations.
 
-**Response:** Engineered feature names, selection scores, transformed data preview.
+The engineering response identifies newly generated and refreshed feature names. Its feature provenance records source columns, fit scope, fitted Yeo–Johnson powers and signed-ratio columns.
 
 ---
 
@@ -171,7 +174,7 @@ Risk uses `structural_risk_index`, `risk_band`, and `tail_risk_table`.
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/s08/forecast` | POST | Classical and deep forecasting with explicit `order: row_order` or a regular `time_col`; backend, interval method, and common later-window evidence |
+| `/s08/forecast` | POST | Classical and deep forecasting with explicit `order: row_order` or a regular `time_col`, with backend, interval method, and common later-window evidence. Returns HTTP 409 while Workbench Split Lock is active. |
 | `/s08/causal` | POST | Causal ATE (IPW/AIPW/PSM/DML/IV/DiD) |
 | `/s08/optimize` | POST | Markowitz portfolio optimization from explicitly selected price or return series |
 
@@ -548,13 +551,37 @@ bounded statistical scan; individual tests can use fewer observations due to mis
 Quality and baseline partitions are separate. The available hypothesis ledger is one predeclared
 family (`studio03_global_evaluable_ledger`), rather than per-method families; its method and
 size are returned. Studio 04's battery identifies `studio04_evaluable_battery`; a single selected
-exploratory test does not get a battery-wide adjustment. Mining families represent the candidate
-rules or subgroups tested, before the top-N display truncation, not the universe of all rules.
+exploratory test does not get a battery-wide adjustment. Studio 02 association-rule rankings are exploratory. In the SDK, pass independent IID
+validation observations via `validation_df` to confirm the rules selected on discovery
+data. For basket mining, independence applies at the transaction level. Exact one-sided
+tests use frozen item definitions and Holm adjustment over the entire selected family
+before the display limit. Discovery-only runs leave inferential values unavailable.
 
 ### Split, validation, and deep evaluation notes
 
-Split Locks store zero-based row positions and report cross-partition exact duplicates as an
-explicit audit failure. A failed audit does not itself repartition the dataset. Request-schema
+Split Locks store zero-based row positions. A proposed lock with cross-partition exact duplicates
+is rejected before installation. A prior valid lock remains active after a failed replacement.
+An explicit time column keeps equal instants together at train and test boundaries. Use the
+achieved partition counts when a timestamp group spans the requested boundary. Request-schema
 validation returns HTTP 422 with `error_code: REQUEST_VALIDATION_ERROR`, `trace_id`, and a
 sanitized `detail` list without submitted values. Studio 06's deep benchmark reports its
 holdout sampling method and classification counts before and after any row cap.
+
+
+### Domain sample KPI availability
+
+`GET /api/v1/domains/{name}/sample` returns computed metrics in `kpis` and
+an entry for every catalog KPI in `kpi_availability`. An available entry contains
+`status: available` and its finite numeric `value`. An unavailable entry contains
+`status: unavailable`, a `reason`, and `missing_inputs`. For example, the
+finance sample identifies the required default-risk predictions before it can
+report expected loss. The domain catalog exposes these prerequisites in
+`sample_kpi_inputs`.
+
+### Studio 06 portable scores
+
+Legacy artifacts without a fitted preprocessor require every prepared feature as a finite
+numeric input. Single and batch scoring report HTTP 422 for incomplete or malformed
+input. Non-exact formulas with unverified fidelity or reserved-reference R² below 0.80
+carry an inspection-only warning. The standalone inspection download preserves that
+warning and the measured reference scope.

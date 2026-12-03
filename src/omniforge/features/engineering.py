@@ -23,6 +23,8 @@ class FeatureConfig(BaseModel):
     scale_numeric: str = "standard"  # standard, robust, minmax, none
     correct_skew: bool = False
     skew_threshold: float = 1.5
+    separate_skew_features: bool = False
+    reserved_feature_names: list[str] = Field(default_factory=list)
     max_onehot_cardinality: int = 12
     categorical_encoding: str = "auto"  # auto, onehot, frequency, target
     target_encoding_smoothing: float = 10.0
@@ -65,6 +67,9 @@ class _FittedFeatureState:
     column_medians: dict[str, float] = field(default_factory=dict)
     output_columns: list[str] = field(default_factory=list)
     derived_sources: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    generated_names: dict[tuple[str, tuple[str, ...]], str] = field(default_factory=dict)
+    ratio_columns: set[str] = field(default_factory=set)
+    skew_features: dict[str, float] = field(default_factory=dict)
     train_row_count: int = 0
     time_origin_ns: float | None = None
     time_step_ns: float | None = None
@@ -285,6 +290,14 @@ class FeatureEngineeringPipeline:
             raise FeatureEngineeringError("Fit the feature pipeline before reading its generated feature sources.")
         return dict(getattr(self._state, "derived_sources", {}))
 
+    def numeric_feature_parameters(self) -> dict[str, Any]:
+        """Report fitted Yeo–Johnson powers and the columns calculated with signed division."""
+        return {
+            "yeo_johnson_lambda": dict(getattr(self._state, "skew_features", {})),
+            "signed_ratios": sorted(getattr(self._state, "ratio_columns", set())),
+            "yeo_johnson_fill_medians": dict(self._state.skewed_medians),
+        }
+
     def fit_transform(self, X: pd.DataFrame, y: pd.Series | np.ndarray | None = None) -> pd.DataFrame:
         """Fit pipeline on ``X`` (and optional ``y``) and return leak-free OOF-encoded training features."""
         self.fit(X, y)
@@ -318,10 +331,25 @@ class FeatureEngineeringPipeline:
         out = pd.DataFrame(index=X.index)
         excluded = set(self.config.exclude_columns)
 
-        def derived(name: str, values: Any, *sources: str) -> None:
+        names = getattr(self._state, "generated_names", None)
+        reserved = set(X.columns) | set(getattr(self.config, "reserved_feature_names", []))
+
+        def derived(name: str, values: Any, *sources: str) -> str:
+            if names is not None:
+                key = (name, sources)
+                if fit_medians:
+                    candidate = name
+                    suffix = 2
+                    while candidate in reserved:
+                        candidate = f"{name}_{suffix}"
+                        suffix += 1
+                    names[key] = candidate
+                    reserved.add(candidate)
+                name = names[key]
             out[name] = values
             if fit_medians:
                 self._state.derived_sources[name] = sources
+            return name
 
         # Preserve excluded columns as-is when present
         for col in self.config.exclude_columns:
@@ -342,7 +370,14 @@ class FeatureEngineeringPipeline:
                     filled = num_df[present].copy()
                     for c in present:
                         filled[c] = filled[c].fillna(self._state.skewed_medians.get(c, 0.0))
-                    num_df[present] = self._state.power_transformer.transform(filled)
+                    corrected = self._state.power_transformer.transform(filled)
+                    if getattr(self.config, "separate_skew_features", False):
+                        for j, source in enumerate(present):
+                            feature = derived(f"{source}__yeo_johnson", corrected[:, j], source)
+                            if fit_medians:
+                                self._state.skew_features[feature] = float(self._state.power_transformer.lambdas_[j])
+                    else:
+                        num_df[present] = corrected
             for col in num_df.columns:
                 out[col] = num_df[col]
 
@@ -362,8 +397,8 @@ class FeatureEngineeringPipeline:
                 derived(f"{col}_quarter", dt.dt.quarter.fillna(1).astype(np.int16), col)
                 derived(f"{col}_is_weekend", (dt.dt.day_of_week >= 5).fillna(False).astype(np.int8), col)
                 if self.config.add_cyclical_time:
-                    month_angle = 2.0 * np.pi * out[f"{col}_month"] / 12.0
-                    day_angle = 2.0 * np.pi * out[f"{col}_dayofweek"] / 7.0
+                    month_angle = 2.0 * np.pi * dt.dt.month.fillna(0) / 12.0
+                    day_angle = 2.0 * np.pi * dt.dt.day_of_week.fillna(0) / 7.0
                     derived(f"{col}_month_sin", np.sin(month_angle), col)
                     derived(f"{col}_month_cos", np.cos(month_angle), col)
                     derived(f"{col}_dow_sin", np.sin(day_angle), col)
@@ -403,7 +438,17 @@ class FeatureEngineeringPipeline:
                     med_b = self._state.raw_numeric_medians.get(col_b, 0.0)
                     vb = out[col_b].fillna(med_b).astype(float)
                     derived(f"{col_a}_x_{col_b}", va * vb, col_a, col_b)
-                    derived(f"{col_a}_div_{col_b}", va / (np.abs(vb) + 1e-6), col_a, col_b)
+                    ratio_name = f"{col_a}_div_{col_b}"
+                    if names is None:  # Keep inference compatible with fitted pipelines serialized before signed ratios.
+                        derived(ratio_name, va / (np.abs(vb) + 1e-6), col_a, col_b)
+                    else:
+                        operands_observed = X.reindex(columns=[col_a, col_b]).notna().all(axis=1)
+                        ratio = (va / vb.where(vb != 0)).where(operands_observed)
+                        valid = np.isfinite(ratio) & np.isfinite(va) & np.isfinite(vb)
+                        actual = derived(ratio_name, ratio.where(valid), col_a, col_b)
+                        derived(f"{ratio_name}__invalid", ~valid, col_a, col_b)
+                        if fit_medians:
+                            self._state.ratio_columns.add(actual)
 
         # Polynomial terms
         if self.config.create_polynomials and self._state.interaction_cols:
@@ -504,7 +549,7 @@ class FeatureEngineeringPipeline:
                 self._state.column_medians[col_s] = med
             else:
                 med = self._state.column_medians.get(col_s, 0.0)
-            if out[col].isna().any():
+            if out[col].isna().any() and col_s not in getattr(self._state, "ratio_columns", set()):
                 out[col] = out[col].fillna(med)
 
         if apply_scaling and self._state.scaler is not None and self._state.scaled_cols:

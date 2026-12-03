@@ -105,6 +105,8 @@ def s03_run_diagnostics(
         f"Tests={len(report.hypothesis_ledger)} | Targets={len(targets)}",
     )
     rep_dict = report.model_dump() if hasattr(report, "model_dump") else dataclasses.asdict(report)
+    if lock is not None:
+        rep_dict["split_lock_audit"] = lock.get("audit_report")
     rep_dict["total_tests"] = report.total_tests
     rep_dict["significant_tests"] = report.significant_tests
     return wb_cache_and_respond(state, sid, "s03_diagnostics", {"report": rep_dict})

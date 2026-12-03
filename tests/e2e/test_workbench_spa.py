@@ -104,11 +104,7 @@ def test_spa_static_bundle_gzip_and_all_13_studios_e2e() -> None:
         "target_col": num_cols[0], "order": "row_order", "horizon": 6, "deep_arch": "tft", "epochs": 8,
         "interval_calibration_origins": 1, "interval_evaluation_origins": 3,
     }, headers=hdr)
-    assert r_fc.status_code == 200 and len(r_fc.json()["deep_forecast"]) == 6
-    classical = r_fc.json()["classical_summary"]
-    assert classical["champion_model"] and len(classical["forecast"]) == 6
-    assert classical["metadata"]["champion_interval_calibration"]["status"] == "insufficient_history_or_origins"
-    assert classical["metadata"]["champion_interval_calibration"]["requested_evaluation_origins"] == 3
+    assert r_fc.status_code == 409, r_fc.text
     r_opt = client.post("/api/workbench/s08/optimize", json={
         "asset_cols": ["loan_amount", "collateral_value"], "input_mode": "prices", "order": "row_order",
     }, headers=hdr)
@@ -150,7 +146,7 @@ def test_spa_static_bundle_gzip_and_all_13_studios_e2e() -> None:
     # 15. Portable .uap Workspace Save & Restore Roundtrip, including charts
     # alongside the fitted models produced by the full workflow.
     before_save = client.get("/api/workbench/results", headers=hdr).json()["results"]
-    chart_keys = ("s04_eda", "s07_explain", "s08_forecast", "s09_graph", "s12_report")
+    chart_keys = ("s04_eda", "s07_explain", "s09_graph", "s12_report")
     assert all(key in before_save for key in chart_keys)
     r_save = client.post("/api/workbench/workspace/save", data={"project_name": "e2e_roundtrip"}, headers=hdr)
     assert r_save.status_code == 200 and len(r_save.content) > 200

@@ -113,6 +113,24 @@ def _safe_identifier(name: str) -> str:
     return cleaned
 
 
+def portable_formula_warning(equation_type: str, fidelity: float | None, validation: dict[str, Any]) -> str | None:
+    """Classify agreement on reserved reference rows for portable surrogates."""
+    if equation_type in {"exact_closed_form", "constant_rule"}:
+        return None
+    n_evaluation = validation.get("n_evaluation")
+    if (
+        validation.get("scope") != "randomly_reserved_reference_rows"
+        or type(n_evaluation) is not int
+        or n_evaluation <= 0
+        or fidelity is None
+        or not math.isfinite(fidelity)
+    ):
+        return "Surrogate fidelity is unverified. Use this approximation for inspection only."
+    if fidelity < 0.8:
+        return "Weak surrogate fidelity (reserved-reference R² below 0.80). Use this approximation for inspection only."
+    return None
+
+
 def _build_external_deployment_formulas(
     *,
     model_name: str,
@@ -208,6 +226,9 @@ def _build_external_deployment_formulas(
         f"    sample = {{{sample_dict}}}",
         f"    print({f'Predicted {target_name}:'!r}, predict_{safe_tgt}(sample))",
     ])
+    warning = portable_formula_warning(equation_type, surrogate_r2, validation)
+    if warning:
+        py_lines.insert(1, f"# {warning}")
     formula_python = "\n".join(py_lines)
 
     # 2. Microsoft Excel Formula (with Column Mapping Guide)
@@ -334,6 +355,7 @@ class ModelEquationReport(BaseModel):
     surrogate_latex_equation: str | None = None
     surrogate_fidelity_r2: float | None = None
     surrogate_validation: dict[str, Any] = Field(default_factory=dict)
+    portable_formula_warning: str | None = None
     response_class: str | int | float | bool | None = None
     formula_c: str = ""
     formula_matlab: str = ""
@@ -348,6 +370,9 @@ class ModelEquationReport(BaseModel):
 
     @model_validator(mode="after")
     def _sync_formula_aliases(self) -> ModelEquationReport:
+        self.portable_formula_warning = portable_formula_warning(
+            self.equation_type, self.surrogate_fidelity_r2, self.surrogate_validation,
+        )
         if self.response_class is None:
             self.response_class = self.surrogate_validation.get("response_class")
         if not self.formula_plain:

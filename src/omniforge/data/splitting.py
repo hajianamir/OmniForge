@@ -35,8 +35,7 @@ logger = get_logger(__name__)
 SplitStrategyType = Literal["auto", "stratified", "random", "group", "time_series"]
 
 
-def temporal_row_order(frame: pd.DataFrame, time_col: str | None) -> np.ndarray:
-    """Return stable chronological row positions, preserving numeric clock precision."""
+def _temporal_clock(frame: pd.DataFrame, time_col: str | None) -> np.ndarray:
     if time_col is None:
         return np.arange(len(frame), dtype=int)
     if time_col not in frame.columns:
@@ -57,7 +56,21 @@ def temporal_row_order(frame: pd.DataFrame, time_col: str | None) -> np.ndarray:
             "The temporal column contains missing, nonfinite, or unrecognized values.",
             suggestions=["Provide a complete numeric or timestamp column, or use explicitly ordered rows."],
         )
-    return np.argsort(values.to_numpy(), kind="stable")
+    return np.asarray(values.to_numpy())
+
+
+def temporal_row_order(frame: pd.DataFrame, time_col: str | None) -> np.ndarray:
+    """Return stable chronological row positions, preserving numeric clock precision."""
+    return np.argsort(_temporal_clock(frame, time_col), kind="stable")
+
+
+def _clock_boundaries(values: np.ndarray, order: np.ndarray) -> np.ndarray:
+    clock = values[order]
+    return np.concatenate(([0], np.flatnonzero(clock[1:] != clock[:-1]) + 1, [len(clock)]))
+
+
+def _group_boundary(boundaries: np.ndarray, position: int) -> int:
+    return int(boundaries[max(0, int(np.searchsorted(boundaries, position, side="right")) - 1)])
 
 
 def temporal_partition_gaps(order: np.ndarray, *partitions: np.ndarray) -> list[int]:
@@ -76,9 +89,19 @@ class _ChronologicalTimeSeriesSplit(TimeSeriesSplit):
         self.time_col = time_col
 
     def split(self, X: Any, y: Any = None, groups: Any = None) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-        order = temporal_row_order(X, self.time_col)
-        for train, test in super().split(order, y, groups):
-            yield order[train], order[test]
+        values = _temporal_clock(X, self.time_col)
+        order = np.argsort(values, kind="stable")
+        boundaries = _clock_boundaries(values, order)
+        for _, test in super().split(order, y, groups):
+            start = _group_boundary(boundaries, int(test[0]))
+            end = _group_boundary(boundaries, int(test[-1]) + 1)
+            train_end = _group_boundary(boundaries, start - self.gap)
+            if train_end < 2 or start == end:
+                raise DataValidationError(
+                    "Chronological cross-validation cannot keep equal timestamps together with the requested folds and gap.",
+                    suggestions=["Reduce the number of folds or gap, or provide more distinct timestamps."],
+                )
+            yield order[:train_end], order[start:end]
 
 
 class SplitConfig(BaseModel):
@@ -174,19 +197,21 @@ class LeakageSafeSplitter:
         test_idx: np.ndarray
 
         if strategy == "time_series":
-            sorted_pos = temporal_row_order(work, self.config.time_col)
+            clock = _temporal_clock(work, self.config.time_col)
+            sorted_pos = np.argsort(clock, kind="stable")
+            boundaries = _clock_boundaries(clock, sorted_pos)
             n_test = max(1, int(round(n * self.config.test_size)))
             gap = self.config.gap
-            test_start = n - n_test
-            evaluation_end = test_start - gap
+            test_start = _group_boundary(boundaries, n - n_test)
+            evaluation_end = _group_boundary(boundaries, test_start - gap)
             train_end = evaluation_end
             if self.config.val_size > 0.0:
                 n_val = max(1, int(round(evaluation_end * self.config.val_size)))
-                val_start = evaluation_end - n_val
-                train_end = val_start - gap
-            if train_end < 2:
+                val_start = _group_boundary(boundaries, evaluation_end - n_val)
+                train_end = _group_boundary(boundaries, val_start - gap)
+            if train_end < 2 or (self.config.val_size > 0.0 and val_start == evaluation_end):
                 raise DataValidationError(
-                    f"The requested temporal gap of {gap} rows and evaluation sizes leave fewer than two training rows.",
+                    f"The requested temporal gap of {gap} rows and evaluation sizes cannot preserve timestamp groups and minimum partition sizes.",
                     suggestions=["Reduce the gap or evaluation sizes, or provide more chronological rows."],
                 )
             if self.config.val_size > 0.0:
@@ -360,13 +385,19 @@ class LeakageSafeSplitter:
         temporal_gap_valid = True
         temporal_boundary = ""
         if strategy_used == "time_series":
-            order = temporal_row_order(df, self.config.time_col)
+            values = _temporal_clock(df, self.config.time_col)
+            order = np.argsort(values, kind="stable")
             validation = val_idx if val_idx is not None else np.array([], dtype=int)
-            gaps = temporal_partition_gaps(order, train_idx, validation, test_idx)
-            temporal_valid = bool(len(train_idx) and len(test_idx) and all(gap >= 0 for gap in gaps))
+            partitions = [part for part in (train_idx, validation, test_idx) if len(part)]
+            gaps = temporal_partition_gaps(order, *partitions)
+            clocks = [(values[part].min(), values[part].max()) for part in partitions]
+            strict_boundaries = all(earlier[1] < later[0] for earlier, later in zip(clocks, clocks[1:], strict=False))
+            temporal_valid = bool(len(train_idx) and len(test_idx) and strict_boundaries)
             temporal_gap_valid = temporal_valid and all(gap >= self.config.gap for gap in gaps)
             clock = self.config.time_col or "row order"
-            temporal_boundary = f"Chronological order by {clock}; rows between successive partitions: {gaps}"
+            temporal_boundary = f"Chronological order by {clock}; boundaries: {clocks}; withheld rows: {gaps}"
+            if not temporal_valid:
+                warnings.append("Chronological partitions overlap in time or share a boundary timestamp.")
             checks.extend([
                 {"check": "Chronological Order", "passed": temporal_valid, "details": temporal_boundary},
                 {
@@ -405,6 +436,7 @@ class LeakageSafeSplitter:
 
         # Cross-boundary exact duplicate row check across ALL split pairs (train∩val, train∩test, val∩test)
         dup_leaks = 0
+        duplicate_audit_completed = False
         try:
             tr_hashes = set(pd.util.hash_pandas_object(df.iloc[train_idx], index=False).tolist())
             va_list = (
@@ -429,14 +461,17 @@ class LeakageSafeSplitter:
                     ),
                 }
             )
+            duplicate_audit_completed = True
             if dup_leaks > 0:
                 warnings.append(
                     f"{dup_leaks} cross-split duplicate row(s) detected "
                     f"(train∩val={dup_tr_va}, train∩test={dup_tr_te}, val∩test={dup_va_te}); "
                     "run deduplication before splitting."
                 )
-        except Exception as exc:
-            logger.debug("duplicate_hash_audit_skipped", error=str(exc))
+        except (TypeError, ValueError) as exc:
+            logger.debug("duplicate_hash_audit_failed", error_type=type(exc).__name__)
+            warnings.append("The cross-split exact duplicate audit could not evaluate these rows.")
+            checks.append({"check": "Zero Cross-Split Exact Duplicate Rows", "passed": False, "details": warnings[-1]})
 
         enforce_strict_dups = self.config.strict_duplicates if strict_duplicates is None else bool(strict_duplicates)
         passed = (
@@ -444,7 +479,7 @@ class LeakageSafeSplitter:
             and (group_overlap == 0)
             and temporal_valid
             and temporal_gap_valid
-            and (dup_leaks == 0 if enforce_strict_dups else True)
+            and (duplicate_audit_completed and dup_leaks == 0 if enforce_strict_dups else True)
         )
         return LeakageAuditReport(
             passed=passed,

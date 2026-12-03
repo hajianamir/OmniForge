@@ -161,7 +161,7 @@ jobs:
           curl -fsS http://127.0.0.1:8501/health >/dev/null
           export OMNIFORGE_BROWSER_API_KEY="$OMNIFORGE_API_KEY"
           export PLAYWRIGHT_BASE_URL=http://127.0.0.1:8501
-          npm --prefix frontend run test:browser -- tests/browser/live-workspace.spec.ts --workers=2
+          npm --prefix frontend run test:browser -- tests/browser/live-workspace.spec.ts tests/browser/studio01-percentage-units.spec.ts tests/browser/studio08-forecast-contract.spec.ts --workers=2
       # tests/e2e also runs inside the main pytest matrix; this job additionally verifies
       # the SPA builds from lock-pinned sources and that the served assets are fresh.
       - name: Run e2e suite (API, CLI, workbench SPA)

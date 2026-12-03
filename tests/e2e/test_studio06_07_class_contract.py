@@ -88,7 +88,7 @@ def test_single_prediction_probabilities_are_paired_with_the_fitted_classes() ->
     with TestClient(create_app(), headers={"X-API-Key": get_api_key()}) as client:
         for order in (["low", "high"], ["high", "low"]):
             _, headers = _session(FixtureClassifier(order))
-            result = client.post(f"{PREFIX}/s06/predict-single", json={"record": {"x": 2.0}}, headers=headers)
+            result = client.post(f"{PREFIX}/s06/predict-single", json={"record": {"x": 2.0, "noise": 1}}, headers=headers)
             assert result.status_code == 200, result.text
             body = result.json()
             assert body["prediction"] == "high"
@@ -103,7 +103,7 @@ def test_single_prediction_probabilities_are_paired_with_the_fitted_classes() ->
 def test_single_prediction_keeps_valid_labels_when_probability_output_is_invalid(fault: str) -> None:
     _, headers = _session(FixtureClassifier(probability_fault=fault))
     with TestClient(create_app(), headers={"X-API-Key": get_api_key()}) as client:
-        result = client.post(f"{PREFIX}/s06/predict-single", json={"record": {"x": 2.0}}, headers=headers)
+        result = client.post(f"{PREFIX}/s06/predict-single", json={"record": {"x": 2.0, "noise": 1}}, headers=headers)
     assert result.status_code == 200, result.text
     body = result.json()
     assert body["prediction"] == "high"
@@ -116,9 +116,10 @@ def test_single_prediction_keeps_valid_labels_when_probability_output_is_invalid
 def test_single_prediction_and_explain_reject_invalid_predicted_labels(fault: str) -> None:
     _, headers = _session(FixtureClassifier(label_fault=fault))
     with TestClient(create_app(), headers={"X-API-Key": get_api_key()}) as client:
-        single = client.post(f"{PREFIX}/s06/predict-single", json={"record": {"x": 2.0}}, headers=headers)
+        single = client.post(f"{PREFIX}/s06/predict-single", json={"record": {"x": 2.0, "noise": 1}}, headers=headers)
         explain = client.post(f"{PREFIX}/s07/explain", json={"row_index": 2}, headers=headers)
     assert single.status_code == explain.status_code == 422
+    assert "prepared model inputs" not in single.json()["detail"]
 
 
 def test_explanations_explain_the_same_class_when_columns_are_permuted() -> None:

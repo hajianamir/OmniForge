@@ -15,6 +15,9 @@ test('Studio 08 submits its selected clock and displays the executed forecast co
     name: 'forecast-clock.csv', mimeType: 'text/csv', buffer: Buffer.from(lines.join('\n')),
   });
   await expect(page.getByText(/Ingested 'forecast-clock.csv'/)).toBeVisible();
+  await page.getByRole('button', { name: 'Split Lock', exact: true }).click();
+  await page.getByRole('button', { name: 'Lock Train/Test Split' }).click();
+  await expect(page.getByRole('button', { name: /Split Locked/ })).toBeVisible();
   await page.locator('[data-studio="08"]').click();
 
   const submit = page.getByRole('button', { name: 'Forecast Now' });
@@ -22,6 +25,11 @@ test('Studio 08 submits its selected clock and displays the executed forecast co
   await page.getByRole('combobox', { name: 'Forecast order' }).selectOption('time_column');
   await page.getByRole('combobox', { name: 'Time column', exact: true }).selectOption('clock');
   await page.getByRole('spinbutton', { name: 'Horizon' }).fill('3');
+  await expect(page.getByRole('status').filter({ hasText: 'Unlock Split before forecasting' })).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await page.getByRole('button', { name: /Split Locked/ }).click();
+  await page.getByRole('button', { name: 'Unlock Split', exact: true }).click();
+  await expect(submit).toBeEnabled();
   const [response] = await Promise.all([
     page.waitForResponse((result) => result.url().endsWith('/s08/forecast')),
     submit.click(),

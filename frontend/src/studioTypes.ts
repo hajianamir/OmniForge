@@ -97,6 +97,7 @@ export interface NumberParsePreview {
 }
 
 export interface CleaningReport {
+  percentage_policies?: Record<string, string>;
   outlier_policy?: { method: string; action: string; parameters: Record<string, number> };
   rows_before?: number;
   rows_after?: number;

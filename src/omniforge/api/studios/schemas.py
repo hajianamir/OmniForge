@@ -53,6 +53,7 @@ class CleanReq(BaseModel):
     lowercase_strings: bool = False
     strip_html: bool = True
     infer_types: bool = True
+    percentage_units: dict[str, Literal["fraction", "percentage_points"]] = Field(default_factory=dict)
     drop_high_missing_cols: bool = True
     missing_col_threshold: float = Field(default=0.90, ge=0.2, le=1.0)
     add_missing_indicators: bool = False

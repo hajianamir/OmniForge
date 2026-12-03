@@ -100,3 +100,69 @@ def test_agricultural_water_efficiency_respects_measured_volume_and_coverage() -
     assert ag.compute_domain_kpis(plots)["water_use_efficiency"] == pytest.approx(4)
     assert "water_use_efficiency" not in ag.compute_domain_kpis(plots.assign(rainfall_mm=0, irrigation_mm=0))
     assert "per hectare per mm" in ag.summary()["kpi_definitions"]["water_use_efficiency"]
+
+
+@pytest.mark.parametrize(
+    ("domain", "columns", "predictions", "expected"),
+    [
+        (
+            "energy",
+            {"grid_emissions_kg_co2e": [2.0, 40.0], "electricity_delivered_kwh": [10.0, 100.0]},
+            None,
+            {"grid_carbon_intensity_g_kwh": 42000 / 110},
+        ),
+        (
+            "finance",
+            {"loan_amount": [50.0, 150.0]},
+            [0.2, 0.4],
+            {"expected_loss_total": 31.5, "expected_loss_ratio": 31.5 / 200},
+        ),
+        (
+            "healthcare",
+            {"length_of_stay_days": [3, 4, 5]},
+            [0.49, 0.50, 0.9],
+            {"high_risk_cohort_pct": 66.67},
+        ),
+        (
+            "manufacturing",
+            {"good_units": [2, 60], "total_units": [10, 90]},
+            None,
+            {"yield_pct": 62.0},
+        ),
+        (
+            "retail",
+            {"sales_revenue": [20.0, 80.0], "cost_of_goods_sold": [15.0, 50.0]},
+            None,
+            {"gross_margin_pct": 35.0},
+        ),
+    ],
+)
+def test_conditional_catalog_metrics_with_independent_expected_values(
+    domain: str,
+    columns: dict[str, list[float]],
+    predictions: list[float] | None,
+    expected: dict[str, float],
+) -> None:
+    plugin = registry.get(domain)
+    metrics = plugin.compute_domain_kpis(
+        pd.DataFrame(columns), predictions=None if predictions is None else np.array(predictions),
+    )
+    for key, value in expected.items():
+        assert metrics[key] == pytest.approx(value)
+
+
+def test_kpi_availability_identifies_missing_inputs_and_undefined_values() -> None:
+    plugin = registry.get("energy")
+    missing = pd.DataFrame({"electricity_delivered_kwh": [5.0]})
+    key = "grid_carbon_intensity_g_kwh"
+    assert plugin.sample_kpi_availability(missing, {})[key] == {
+        "status": "unavailable",
+        "reason": "missing_inputs",
+        "missing_inputs": ["grid_emissions_kg_co2e"],
+    }
+    no_delivery = pd.DataFrame({"electricity_delivered_kwh": [0.0], "grid_emissions_kg_co2e": [0.0]})
+    assert plugin.sample_kpi_availability(no_delivery, plugin.compute_domain_kpis(no_delivery))[key] == {
+        "status": "unavailable",
+        "reason": "no_finite_value",
+        "missing_inputs": [],
+    }

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -33,6 +33,23 @@ _MULTI_SPACE_RE = re.compile(r"\s+")
 _CURRENCY_RE = re.compile(r"^[\s$€£¥+-]*\d+(?:\.\d+)?%?[\s]*$")
 
 
+FRACTION_COLUMNS_ATTR = "omniforge.fraction_columns"
+
+
+def normalize_percentage_column(frame: pd.DataFrame, column: str, bare_unit: str) -> None:
+    """Convert one declared column in place, retaining the normalized unit across repeated cleaning."""
+    normalized = list(frame.attrs.get(FRACTION_COLUMNS_ATTR, []))
+    if column in normalized:
+        return
+    text = frame[column].astype("string").str.strip()
+    marked = text.str.endswith("%").fillna(False)
+    numbers = pd.to_numeric(text.str.removesuffix("%").str.strip(), errors="coerce")
+    if (text.notna() & numbers.isna()).any():
+        raise DataCleaningError(f"Column '{column}' contains invalid tokens for the declared percentage unit.")
+    frame[column] = (numbers / 100 if bare_unit == "percentage_points" else numbers.mask(marked, numbers / 100)).astype(float)
+    frame.attrs[FRACTION_COLUMNS_ATTR] = [*normalized, column]
+
+
 class CleaningConfig(BaseModel):
     """Configuration controlling all stages of :class:`DataCleaner`."""
 
@@ -41,6 +58,7 @@ class CleaningConfig(BaseModel):
     lowercase_strings: bool = False
     strip_html: bool = True
     infer_types: bool = True
+    percentage_units: dict[str, Literal["fraction", "percentage_points"]] = Field(default_factory=dict)
     drop_high_missing_cols: bool = True
     missing_col_threshold: float = Field(default=0.95, ge=0.0, le=1.0)
     numeric_imputation: str = "median"  # mean, median, constant, knn, iterative, missforest, ffill, bfill, interpolate, none
@@ -104,6 +122,7 @@ class CleaningReport(BaseModel):
     columns_dropped: list[str] = Field(default_factory=list)
     columns_added: list[str] = Field(default_factory=list)
     type_conversions: dict[str, dict[str, str]] = Field(default_factory=dict)
+    percentage_policies: dict[str, str] = Field(default_factory=dict)
     missing_values_before: int = 0
     missing_values_after: int = 0
     imputed_columns: dict[str, int] = Field(default_factory=dict)
@@ -142,6 +161,7 @@ class _FittedCleanerState:
     detector_fitted: bool = False
     multivariate_columns: list[str] = field(default_factory=list)
     multivariate_medians: dict[str, float] = field(default_factory=dict)
+    percentage_policies: dict[str, str] = field(default_factory=dict)
     inferred_numeric_cols: list[str] = field(default_factory=list)
     inferred_datetime_cols: list[str] = field(default_factory=list)
 
@@ -609,6 +629,7 @@ class DataCleaner:
             columns_dropped=dropped_present,
             columns_added=added_cols,
             type_conversions=type_conversions,
+            percentage_policies=dict(getattr(self._state, "percentage_policies", {})),
             missing_values_before=missing_before,
             missing_values_after=missing_after,
             imputed_columns=imputed_counts,
@@ -679,6 +700,24 @@ class DataCleaner:
         for col in df.columns:
             if col in excluded or col in preserved:
                 continue
+            declared = getattr(self.config, "percentage_units", {}).get(col)
+            policies = getattr(self._state, "percentage_policies", {})
+            is_text = not pd.api.types.is_numeric_dtype(df[col])
+            text = df[col].astype("string").str.strip() if declared or is_text else None
+            if text is not None and (declared or text.str.endswith("%").any() or col in policies):
+                if not declared:
+                    if not fit_mode and (col in self._state.inferred_numeric_cols or col in self._state.numeric_fill_values):
+                        raise DataCleaningError(f"Column '{col}' contains an undeclared percent unit after fitting as numeric. "
+                                                "Declare how bare values are expressed before cleaning.")
+                    if fit_mode:
+                        policies[col] = "preserved_text_undeclared_unit"
+                    continue
+                original_dtype = str(df[col].dtype)
+                normalize_percentage_column(df, col, declared)
+                if fit_mode:
+                    policies[col] = f"bare_{declared}_to_fraction"
+                conversions[str(col)] = {"from": original_dtype, "to": str(df[col].dtype), "output_unit": "fraction"}
+                continue
             if not (pd.api.types.is_object_dtype(df[col]) or pd.api.types.is_string_dtype(df[col])):
                 continue
             non_null = df[col].dropna().astype(str)
@@ -688,7 +727,7 @@ class DataCleaner:
                 continue
             orig_dtype = str(df[col].dtype)
 
-            # Attempt numeric coercion (including currency/percentage formatted strings)
+            # Attempt numeric coercion (including currency-formatted strings)
             should_numeric = (
                 col in self._state.inferred_numeric_cols
                 if not fit_mode
@@ -696,7 +735,7 @@ class DataCleaner:
             )
             if should_numeric:
                 df[col] = pd.to_numeric(
-                    df[col].astype(str).str.replace(r"[$€£¥\s%]", "", regex=True), errors="coerce"
+                    df[col].astype(str).str.replace(r"[$€£¥\s]", "", regex=True), errors="coerce"
                 )
                 if fit_mode and str(col) not in self._state.inferred_numeric_cols:
                     self._state.inferred_numeric_cols.append(str(col))

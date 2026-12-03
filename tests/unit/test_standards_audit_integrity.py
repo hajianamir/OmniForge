@@ -6,10 +6,12 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 from omniforge.api.auth import get_api_key
 from omniforge.api.main import create_app
+from omniforge.core.exceptions import DataValidationError
 from omniforge.data.cleaning import robust_mahalanobis_outliers
 from omniforge.eda.diagnostics import UniversalDiagnosticsSuite
 from omniforge.models.baselines import ForecastingBaseline
@@ -39,9 +41,10 @@ def test_naive_forecast_does_not_claim_conformal_coverage() -> None:
 
 def test_split_lock_does_not_pass_with_exact_cross_partition_duplicates() -> None:
     frame = pd.DataFrame({'predictor': [10] * 40, 'target': [3] * 40})
-    audit = lock_leakage_safe_split({}, frame, strategy='random', target_col='target')['audit_report']
-    assert audit['exact_duplicate_leak_count'] > 0
-    assert not audit['passed']
+    state = {}
+    with pytest.raises(DataValidationError, match='8 cross-split duplicate'):
+        lock_leakage_safe_split(state, frame, strategy='random', target_col='target')
+    assert 'uap_split_lock' not in state
 
 
 def test_request_validation_has_safe_envelope() -> None:

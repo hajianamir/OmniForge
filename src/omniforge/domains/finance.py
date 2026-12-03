@@ -8,7 +8,7 @@ import pandas as pd
 from omniforge.core.exceptions import DataValidationError
 from omniforge.core.tail_risk import empirical_tail_risk
 from omniforge.data.validation import ValidationRule
-from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata
+from omniforge.domains.plugin_sdk import BaseDomainPlugin, DomainMetadata, SampleKPIInputs
 
 
 class FinanceDomainPlugin(BaseDomainPlugin):
@@ -24,6 +24,10 @@ class FinanceDomainPlugin(BaseDomainPlugin):
             "expected_loss_total": "Sum of default probability × 0.45 loss given default × loan_amount, in common exposure currency units. Requires one finite probability per loan.",
             "expected_loss_ratio": "Expected loss total divided by positive total loan_amount, using the unrounded loss.",
             "sharpe_ratio": "Mean finite daily return divided by sample standard deviation, multiplied by √252. Assumes zero risk-free return. Requires at least three observed returns with nonzero volatility.",
+        },
+        sample_kpi_inputs={
+            "expected_loss_ratio": SampleKPIInputs(columns=["loan_amount"], predictions="default_probability_predictions"),
+            "expected_loss_total": SampleKPIInputs(columns=["loan_amount"], predictions="default_probability_predictions"),
         },
         recommended_models=["gradient_boosting", "random_forest", "logistic_regression", "markowitz_optimizer"],
         default_target="default_flag",
