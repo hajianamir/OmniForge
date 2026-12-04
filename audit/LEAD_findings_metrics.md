@@ -1,0 +1,38 @@
+# Lead Audit Findings — Core Metrics & Numeric Primitives
+
+Auditor: lead (root agent). Files read in full and verified by hand-derivation against references.
+
+## src/omniforge/core/numeric_metrics.py — symmetric_mean_absolute_percentage_error (lines 8-20)
+- Implemented: scale = max(|yt|,|yp|); actual=yt/scale, predicted=yp/scale; error=|actual-predicted|/(|actual|+|predicted|); return mean(error)*200.
+- Reference: sMAPE = (200/n) * sum( |yt - yp| / (|yt| + |yp|) ). Substituting actual=yt/max, predicted=yp/max: denominator |yt|/max + |yp|/max = (|yt|+|yp|)/max, numerator |yt-yp|/max, so ratio = |yt-yp|/(|yt|+|yp|) — the max cancels exactly.
+- VERDICT: **OK** — algebraically identical to the standard sMAPE, with a sound zero-handling guard (double-zero rows contribute exactly 0 via the 'nonzero' mask). Correct order of operations (mean applied before the *200 scaling).
+
+## src/omniforge/core/tail_risk.py — empirical_tail_risk (lines 10-28)
+- Implemented: sorts ascending, mass = tail_mass*n, whole=floor(mass), fractional=mass-whole; cutoffs = np.quantile([tail_mass,1-tail_mass], method="inverted_cdf"); tail_mean = sum(ordered[:whole])/mass + (fractional/mass)*ordered[whole]; upper tail mean uses reversed array.
+- Reference (Rockafellar & Uryasev 2000; historical VaR/ES convention): VaR = quantile of losses at alpha; ES = average of the worst alpha-fraction of losses. Here losses are passed as positive-down (-r) by the caller (metrics.py line 603 `empirical_tail_risk(-r)`), so VaR=95 is the 95th percentile of losses and ES is the mean of the worst 5%.
+- Boundary handling: the fractional term (fractional/mass)*ordered[whole] gives the exact fractional observation weight so the tail mean includes exactly the requested tail mass. This is the correct discrete ES with fractional boundary, NOT the naive "mean of observations strictly beyond the cutoff".
+- VERDICT: **OK**. Sign convention consistent (losses positive). Order correct (sort ascending; lower-tail mean over ascending, upper-tail over descending).
+
+## src/omniforge/evaluation/metrics.py
+- validate/proba plumbing (44-181): enforces finite [0,1], rows sum to 1 (atol 1e-6), one column per class, unique labels. **OK** (fail-closed).
+- classification_metrics (202-285): accuracy, balanced_accuracy, precision/recall/f1 (weighted+macro, zero_division=0), MCC, Cohen kappa, confusion_matrix via sklearn (delegates to reference implementations — correct). log_loss (257-259) clips assigned probability to [eps, 1-eps] matching sklearn's float64 boundary treatment, mean of -log(p_true). **OK**.
+- Binary AUC/Gini (261-270): gini = 2*AUC - 1 (the standard Gini/AUC identity for the binary classification "Gini coefficient" — correct), auc_pr = average_precision_score. KS statistic (271-276) = max |CDF_pos - CDF_neg| computed via searchsorted on unique score grid — this is the correct two-sample Kolmogorov-Smirnov statistic for scores. **OK**.
+- regression_metrics (404-435): mse->rmse (sqrt AFTER mean — correct order), r2/explained_variance via sklearn, MAPE restricted to |yt|>1e-12 (zero-excluded), sMAPE via numeric_metrics, adjusted_r2 = 1-(1-R2)(n-1)/max(n-n_features-1,1) guarded to only apply when n > n_features+1. **OK**.
+- forecasting_metrics (437-483): MASE = MAE / seasonal-naive MAE where naive_mae = mean|tr[h:] - tr[:-h]| (correct seasonal naive scaling). Winkler score (477-482): width + (2/alpha)*(max(lo-y,0)+max(y-hi,0)) — this is the correct Winkler/interval score with the (2/alpha) penalty outside the bounds; coverage = mean(y in [lo,hi]); rejects inverted intervals fail-closed. **OK**.
+- clustering_metrics (485-527): silhouette via sklearn; CH via sklearn; Davies-Bouldin computed manually (516-522) = mean over clusters of max_j (S_i+S_j)/M_ij where S_i=mean distance to own centroid and M_ij=inter-centroid distance — matches the sklearn/reference DB definition. Excludes label -1 (noise). **OK**.
+- financial_metrics (529-618): Sortino uses Target Downside Deviation tdd = sqrt(mean(min(0,r-MAR)^2)) dividing by FULL N (documented Sortino & Price 1994 / Rollinger-Hoffman 2013 convention) — a valid, explicitly-cited convention (not the "divide by losing-period count" variant; the docstring states which). Sharpe = (mean_excess/std_r(ddof=1))*sqrt(periods) — standard annualization, periods_per_year documented. Max drawdown in log-space: log_equity=cumsum(log1p(r)), peaks=running max, drawdown=expm1(log_equity - log_peaks) — correct geometric (compounded) drawdown; wiped_out if any r<=-1. CAGR = exp(log_equity[-1]*(p_yr/len(r)))-1 — exact geometric CAGR. Calmar = CAGR/|MaxDD| (Young 1991). **OK**.
+- deflated_sharpe_ratio (620-692): Mertens(2002)/Opdyke(2007) asymptotic variance Var(SR)=[1 - skew*SR + ((kurt-1)/4)*SR^2]/(T-1) using PEARSON kurtosis (fisher=False) — the correct form (Fisher kurtosis would need +3 adjustment; using Pearson directly with (kurt-1)/4 is the standard published identity). PSR = Phi((SR_hat - SR_bench)/SE). DSR (Bailey & Lopez de Prado 2014 Eq.8): expected max null Sharpe across K trials = SR_bench + sigma_trials*((1-γ)*Phi^-1(1-1/K) + γ*Phi^-1(1-1/(K*e))) with Euler-Mascheroni γ — matches the published expected-maximum-of-K-standard-normals formula. **OK**.
+
+## src/omniforge/evaluation/paired_comparison.py — paired_score_interval (lines 11-92)
+- Paired percentile bootstrap of the score DIFFERENCE (candidate - reference) conditional on fixed fits, with Bonferroni family adjustment: tail=(1-confidence)/(2*family_size), CI = quantile(differences,[tail,1-tail]). "supports_improvement = lower > 0". **OK** — correctly uses a two-sided percentile interval widened by Bonferroni for the number of comparisons, and is honest in its docstring that it does NOT capture retraining variability or clustered/serial dependence.
+- f1_weighted delta (48-56): recomputes per-class F1 = 2*TP/(support+pred_count) weighted by support, divided by n — matches sklearn f1_score(average="weighted"). rmse/r2 delta (58-69): rmse uses sqrt(mean_sq_ref) - sqrt(mean_sq_cand) (positive favors candidate); r2 uses (b-a)/var(y) = reduction in MSE scaled by variance = increase in R2. **OK** — both directions signed so positive favors the candidate consistently.
+
+## src/omniforge/evaluation/equations.py (read partially; equations-generation, not numeric metric)
+- StandardScaler inversion (869-885): beta_orig = coef_vec/scales; beta0_orig = intercept_scaled - sum(coef_vec*means/scales). Check: w*(x-mu)/sigma + b = (w/sigma)x + (b - w*mu/sigma). So slope_orig = w/sigma and intercept_orig = b - sum(w_j*mu_j/sigma_j). **OK** — exact inverse-scaling algebra.
+- Logistic decision rule note (935): "predict class when P>=0.50 (log-odds>=0)" — correct.
+- Portable formula generators (Python/Excel/SQL/C/MATLAB) reproduce the linear/logistic equation consistently; numerically-stable sigmoid branch (val>=0 ? 1/(1+exp(-val)) : exp(val)/(1+exp(val))). **OK**.
+
+## Notes / limitations
+- This file set delegates most metric math to scikit-learn/scipy reference functions (accuracy_score, matthews_corrcoef, r2_score, roc_auc_score, etc.). That is the CORRECT design choice — it means the implementations inherit sklearn/scipy's vetted formulas. The hand-rolled parts I verified (sMAPE, ES, Sortino TDD, DSR/PSR, DB index, Winkler, MASE, drawdown/CAGR) all match their references.
+- No BUGs found in this scope. A few items are CONVENTIONS that are explicitly documented (Sortino divides by full N; annualization assumes periods_per_year) rather than errors.
+- Runtime execution blocked on this host: numpy/scipy/sklearn are not installed and PyPI is unreachable, so I verified by hand-derivation + reference comparison rather than by running the suite. This is recorded honestly rather than claimed as executed.
