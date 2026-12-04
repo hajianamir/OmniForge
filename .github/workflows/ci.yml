@@ -193,6 +193,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the hash-locked image
         run: docker build -f docker/Dockerfile -t omniforge:ci-registry .
+      - name: Verify runtime dependency metadata
+        run: docker run --rm --network none --entrypoint python omniforge:ci-registry -m pip check
+      - name: Read a genuine legacy workbook inside the image
+        run: |
+          docker run --rm -i --network none --entrypoint python \
+            --mount "type=bind,source=$PWD/tests/fixtures/legacy_readings.xls,target=/tmp/legacy_readings.xls,readonly" \
+            omniforge:ci-registry - /tmp/legacy_readings.xls < scripts/smoke_legacy_excel.py
       - name: Replace the container and verify registry data and fairness evidence
         run: python3 scripts/smoke_docker_registry.py omniforge:ci-registry
       - name: Verify the Python lock and inventory Debian packages

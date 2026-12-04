@@ -10,6 +10,21 @@ name: Windows installer
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "installer/**"
+      - "scripts/build_bootstrap.py"
+      - "scripts/build_locks.py"
+      - "scripts/check_iss.py"
+      - "scripts/smoke_legacy_excel.py"
+      - "locks/**"
+      - "pyproject.toml"
+      - "tests/fixtures/legacy_readings.xls"
+      - "tests/unit/test_capability_packs.py"
+      - "tests/unit/test_installer_iss.py"
+      - ".github/workflows/windows-installer.yml"
   push:
     branches:
       - main
@@ -23,6 +38,9 @@ on:
       - "locks/**"
       - "pyproject.toml"
       - ".github/workflows/windows-installer.yml"
+
+permissions:
+  contents: read
 
 concurrency:
   group: windows-installer-${{ github.ref }}
@@ -39,6 +57,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -123,6 +143,12 @@ jobs:
           VENV="$RUNNER_TEMP/omniforge-advanced/venv/Scripts/python.exe"
           "$VENV" -c "import sys; sys.path.insert(0,'src'); import omniforge; print('omniforge', omniforge.__version__)"
           "$VENV" -c "import fastapi, pandas, sklearn, statsmodels, xgboost, optuna; print('advanced and both optional packs imported')"
+
+      - name: Read a genuine legacy workbook with the provisioned runtime
+        env:
+          PYTHONPATH: ${{ github.workspace }}/dist/omniforge-bootstrap/app/src
+        run: |
+          & "$env:RUNNER_TEMP\omniforge-advanced\venv\Scripts\python.exe" scripts/smoke_legacy_excel.py tests/fixtures/legacy_readings.xls
 
       # ---------------------------------------------------------------- Inno
       - name: Install Inno Setup 6
