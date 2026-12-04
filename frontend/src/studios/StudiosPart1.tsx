@@ -710,8 +710,16 @@ export const Studio01Data: React.FC<StudioProps & { sectionMode?: 'ingestion' | 
           {Object.entries(cleanPreview?.cleaning_report?.rare_category_grouping ?? {}).map(([column, audit]) => (
             <p key={column}>{column} · {audit.grouped_rows} values grouped as {audit.bucket}, including {audit.unseen_rows} unseen. Threshold {(audit.threshold * 100).toLocaleString()}% across {audit.training_observed_rows} observed training values.</p>
           ))}
+          {Object.keys(cleanPreview?.cleaning_report?.numeric_imputation_by_column ?? {}).length > 0 && (
+            <details>
+              <summary>Applied numeric imputation (requested: {cleanPreview?.cleaning_report?.requested_numeric_imputation?.replace(/_/g, ' ') ?? 'not recorded'})</summary>
+              <SimpleTable title="Cells filled by method" rows={Object.entries(cleanPreview?.cleaning_report?.numeric_imputation_by_column ?? {}).flatMap(([column, methods]) =>
+                Object.entries(methods).map(([method, cells]) => ({ column, method: method.replace(/_/g, ' '), cells })),
+              )} />
+            </details>
+          )}
           {cleanPreview?.cleaning_report?.outlier_policy && (
-            <p>Outlier policy: {cleanPreview.cleaning_report.outlier_policy.method}, action {cleanPreview.cleaning_report.outlier_policy.action}{Object.entries(cleanPreview.cleaning_report.outlier_policy.parameters ?? {}).map(([key, value]) => `, ${key.replace(/_/g, ' ')} ${value}`)}.</p>
+            <p>Outlier policy: {cleanPreview.cleaning_report.outlier_policy.method}, action {cleanPreview.cleaning_report.outlier_policy.action.replace(/_/g, ' ')}{Object.entries(cleanPreview.cleaning_report.outlier_policy.parameters ?? {}).map(([key, value]) => `, ${key.replace(/_/g, ' ')} ${value}`)}.</p>
           )}
           {cleanPreview?.cleaning_report && (
             <div className="kpi-grid" style={{ marginTop: 12 }}>

@@ -48,7 +48,10 @@ def test_spa_static_bundle_gzip_and_all_13_studios_e2e() -> None:
     r_lock = client.post("/api/workbench/split-lock", json={"strategy": "auto", "test_size": 0.2, "cv_folds": 3}, headers=hdr)
     assert r_lock.status_code == 200 and r_lock.json()["state"]["split_lock"]["active"] is True
 
-    r_clean = client.post("/api/workbench/s01/clean", json={"drop_duplicates": True, "handle_outliers": "clip"}, headers=hdr)
+    r_clean = client.post("/api/workbench/s01/clean", headers=hdr, json={
+        "drop_duplicates": False, "handle_outliers": "flag", "infer_types": False,
+        "impute_numeric": "constant", "impute_categorical": "constant",
+    })
     assert r_clean.status_code == 200
 
     # 3. Studio 02: Clustering Preview (PREVIEW ONLY) + Anomaly Screening + Commit
@@ -247,6 +250,7 @@ def test_dirty_upload_benchmark_csv_and_structured_json_errors(
             "target": rng.integers(0, 2, size=120).tolist(),
         }
     )
+    unique_source = dirty_df.copy()
     dirty_df = pd.concat([dirty_df, dirty_df.iloc[:2]], ignore_index=True)
 
     r_up = client.post(
@@ -266,6 +270,16 @@ def test_dirty_upload_benchmark_csv_and_structured_json_errors(
     assert client.post("/api/workbench/exclusions", json={"excluded_columns": ["date_col"], "reason": "Scope test"}, headers=hdr).status_code == 200
     assert client.post("/api/workbench/exclusions", json={"excluded_columns": []}, headers=hdr).status_code == 200
     assert client.post("/api/workbench/s03/run", json={"mode": "all", "alpha": 0.05}, headers=hdr).status_code == 200
+
+    rejected = client.post("/api/workbench/s06/automl", json={"backend": "multi_layer_stacker"}, headers=hdr)
+    assert rejected.status_code == 400 and "cleaning fit" in rejected.text
+    # Keep the dirty/cleaned study intact; train on the fixture before duplicate injection.
+    hdr = {"X-Session-ID": f"raw-model-{uuid.uuid4().hex[:8]}"}
+    uploaded = client.post("/api/workbench/s01/upload", headers=hdr, files={
+        "file": ("raw-model.csv", unique_source.to_csv(index=False), "text/csv"),
+    })
+    assert uploaded.status_code == 200, uploaded.text
+    assert client.post("/api/workbench/targets", json={"targets": ["target"]}, headers=hdr).status_code == 200
 
     assert client.post(
         "/api/workbench/s06/automl",

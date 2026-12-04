@@ -33,7 +33,11 @@ from sklearn.metrics import (
 )
 
 from omniforge.core.exceptions import EvaluationError
-from omniforge.core.numeric_metrics import seasonal_mean_absolute_scaled_error, symmetric_mean_absolute_percentage_error
+from omniforge.core.numeric_metrics import (
+    compounded_log_wealth,
+    seasonal_mean_absolute_scaled_error,
+    symmetric_mean_absolute_percentage_error,
+)
 from omniforge.core.tail_risk import empirical_tail_risk
 from omniforge.core.types import TaskType
 from omniforge.core.utils import model_supports_class_probabilities
@@ -41,7 +45,7 @@ from omniforge.core.utils import model_supports_class_probabilities
 _EULER_MASCHERONI = 0.5772156649015329
 
 
-def _validate_probabilities(proba: np.ndarray) -> tuple[np.ndarray, int, bool]:
+def _validate_probabilities(proba: np.ndarray | pd.Series | pd.DataFrame) -> tuple[np.ndarray, int, bool]:
     try:
         raw = np.asarray(proba)
         if np.iscomplexobj(raw):
@@ -80,12 +84,50 @@ def _probability_label_indices(
     return class_order, observed_indices
 
 
+def _align_labeled_rows(
+    values: Any, expected_index: pd.Index | None, expected_rows: int,
+) -> Any:
+    """Align a labeled permutation; reject ambiguous, missing or foreign row identities."""
+    if isinstance(values, (pd.Series, pd.DataFrame)) and expected_index is not None:
+        actual = values.index
+        if not actual.is_unique or not expected_index.is_unique or len(actual) != len(expected_index):
+            raise EvaluationError("Evaluation row identities must be unique and match the requested observations.")
+        if not actual.equals(expected_index):
+            positions = actual.get_indexer(expected_index)
+            if (positions < 0).any():
+                raise EvaluationError("Evaluation row identities do not match the requested observations.")
+            values = values.iloc[positions]
+    try:
+        row_count = len(values)
+    except TypeError as exc:
+        raise EvaluationError("Supply one result per evaluation observation.") from exc
+    if row_count != expected_rows:
+        raise EvaluationError("Supply one result per evaluation observation.")
+    return values
+
+
 def validate_class_probabilities(
-    y_true: np.ndarray, y_proba: np.ndarray, *, classes: np.ndarray | list[Any] | None = None,
+    y_true: np.ndarray | pd.Series, y_proba: np.ndarray | pd.DataFrame | pd.Series, *,
+    classes: np.ndarray | list[Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return valid probability columns, their class labels, and the true class indices."""
+    observed = np.asarray(y_true)
+    if observed.ndim != 1:
+        raise EvaluationError("Supply a one-dimensional series of observed classes.")
+    y_proba = _align_labeled_rows(y_proba, y_true.index if isinstance(y_true, pd.Series) else None, len(observed))
     proba, n_classes, binary_vector = _validate_probabilities(y_proba)
-    class_order, observed_indices = _probability_label_indices(y_true, len(proba), n_classes, classes)
+    if isinstance(y_proba, pd.DataFrame) and classes is None and not binary_vector:
+        classes = y_proba.columns.to_numpy()
+    class_order, observed_indices = _probability_label_indices(observed, len(proba), n_classes, classes)
+    if isinstance(y_proba, pd.DataFrame):
+        labels = y_proba.columns
+        desired = pd.Index(class_order[-1:] if binary_vector else class_order)
+        if not labels.is_unique or len(labels) != len(desired):
+            raise EvaluationError("Probability column labels must identify the fitted classes exactly once.")
+        positions = labels.get_indexer(desired)
+        if (positions < 0).any():
+            raise EvaluationError("Probability column labels do not match the fitted classes.")
+        proba = proba[:, positions]
     if binary_vector:
         positive = proba.ravel()
         proba = np.column_stack((1.0 - positive, positive))
@@ -201,21 +243,23 @@ class MetricsEvaluator:
 
     @staticmethod
     def classification_metrics(
-        y_true: np.ndarray,
-        y_pred: np.ndarray,
-        y_proba: np.ndarray | None = None,
+        y_true: np.ndarray | pd.Series,
+        y_pred: np.ndarray | pd.Series,
+        y_proba: np.ndarray | pd.Series | pd.DataFrame | None = None,
         *,
         classes: np.ndarray | list[Any] | None = None,
     ) -> dict[str, Any]:
         """Score labels and valid probabilities in the supplied estimator class order.
 
-        If the class order is omitted, all columns must correspond to the sorted
-        observed labels. A probability vector or single column denotes the
-        second class in the supplied or inferred order. Binary scores use the
-        greater class label as positive regardless of column order.
+        Pandas predictions are aligned to unique outcome row labels when both
+        inputs are labeled. Labeled probability columns are matched by class;
+        unlabeled arrays use supplied class order or sorted observed labels.
+        A probability vector or single column denotes the second class in
+        that order. Binary scores use the greater class label as positive.
         """
         yt = np.asarray(y_true)
-        yp = np.asarray(y_pred)
+        aligned = _align_labeled_rows(y_pred, y_true.index if isinstance(y_true, pd.Series) else None, len(y_true))
+        yp = np.asarray(aligned)
         observed_labels = np.unique(yt)
         all_labels = np.unique(np.concatenate([yt, yp])) if len(yt) > 0 else observed_labels
 
@@ -247,7 +291,7 @@ class MetricsEvaluator:
         if y_proba is None:
             return metrics
         try:
-            proba, class_order, observed = validate_class_probabilities(yt, y_proba, classes=classes)
+            proba, class_order, observed = validate_class_probabilities(y_true, y_proba, classes=classes)
         except EvaluationError as exc:
             metrics["probability_error"] = exc.message
             return metrics
@@ -286,10 +330,12 @@ class MetricsEvaluator:
 
     @staticmethod
     def evaluate_classifier(
-        model: Any, X: pd.DataFrame | np.ndarray, y_true: np.ndarray,
+        model: Any, X: pd.DataFrame | np.ndarray, y_true: np.ndarray | pd.Series,
     ) -> dict[str, Any]:
-        """Score a fitted classifier and retain label metrics when probability scoring fails."""
-        y_pred = model.predict(X)
+        """Score rows in feature order; labeled outputs must cover that cohort exactly."""
+        index = X.index if isinstance(X, pd.DataFrame) else y_true.index if isinstance(y_true, pd.Series) else None
+        y_true = _align_labeled_rows(y_true, index, len(X))
+        y_pred = _align_labeled_rows(model.predict(X), index, len(X))
         probabilities = None
         try:
             classes = getattr(model, "classes_", None)
@@ -298,8 +344,12 @@ class MetricsEvaluator:
             elif classes is None:
                 reason = "The estimator does not expose a fitted probability-column class order."
             else:
-                probabilities = model.predict_proba(X)
+                prediction = model.predict_proba(X)
+                if prediction is not None:
+                    probabilities = _align_labeled_rows(prediction, index, len(X))
                 reason = "The estimator did not emit class probabilities."
+        except EvaluationError as exc:
+            reason = exc.message
         except Exception:
             reason = "The estimator could not supply class probabilities for these observations."
         if probabilities is not None:
@@ -310,8 +360,8 @@ class MetricsEvaluator:
 
     @staticmethod
     def calibration_metrics(
-        y_true: np.ndarray,
-        y_proba: np.ndarray,
+        y_true: np.ndarray | pd.Series,
+        y_proba: np.ndarray | pd.DataFrame | pd.Series,
         *,
         n_bins: int = 10,
         strategy: str = "uniform",
@@ -537,6 +587,7 @@ class MetricsEvaluator:
         periods_per_year: int = 252,
         *,
         mar: float = 0.0,
+        _log_equity: np.ndarray | None = None,
     ) -> dict[str, float]:
         """Compute risk-adjusted financial performance metrics from periodic returns.
 
@@ -583,15 +634,14 @@ class MetricsEvaluator:
             sortino = 0.0
 
         # Log-space cumulative equity starting at initial wealth W_0 = 1.0 (log W_0 = 0.0)
-        if np.any(r <= -1.0):
-            max_dd = cagr = -1.0
-        else:
-            log_equity = np.concatenate(([0.0], np.cumsum(np.log1p(r))))
-            log_peaks = np.maximum.accumulate(log_equity)
-            max_dd = float(np.min(np.expm1(log_equity - log_peaks)))
-            ann_log_growth = float(log_equity[-1]) * (p_yr / len(r))
-            with np.errstate(over="ignore"):
-                cagr = float(np.expm1(ann_log_growth))
+        # Trading can supply its equivalent, price-derived path to preserve tiny
+        # positive growth factors which round to a simple return of -1.
+        log_equity = compounded_log_wealth(r) if _log_equity is None else _log_equity
+        log_peaks = np.maximum.accumulate(log_equity)
+        max_dd = float(np.min(np.expm1(log_equity - log_peaks)))
+        ann_log_growth = float(log_equity[-1]) * (p_yr / len(r))
+        with np.errstate(over="ignore"):
+            cagr = float(np.expm1(ann_log_growth))
 
         # Young (1991) Calmar Ratio: CAGR / |MaxDD|
         if abs(max_dd) > 1e-12:

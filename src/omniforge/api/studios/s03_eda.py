@@ -18,7 +18,7 @@ from omniforge.eda.diagnostics import (
     StatisticalCriteriaConfig,
     UniversalDiagnosticsSuite,
 )
-from omniforge.ui.state import clear_supervisory_evaluation
+from omniforge.ui.state import clear_supervisory_evaluation, verify_model_fit_scope
 
 router = APIRouter(tags=["workbench-s03"])
 
@@ -88,6 +88,7 @@ def s03_run_diagnostics(
         authorize_principal(principal, "model:train")
     report = suite.run(
         df, target_cols=targets, selected_modules=modules, criteria=criteria, baseline_partitions=partitions,
+        baseline_fit_guard=lambda columns, rows: verify_model_fit_scope(active, columns, rows),
         sequential_clock=clock, ignored_columns=[*req.ignored_columns, *controls], baseline_split_strategy=lock.get("strategy") if lock else None,
     )
     state["uap_diag_report"] = report

@@ -393,7 +393,7 @@ class _StackingScope:
 
 
 class _FoldTransform(Protocol):
-    def fit_transform(self, X: pd.DataFrame) -> pd.DataFrame: ...
+    def fit_transform(self, X: pd.DataFrame, y: np.ndarray) -> pd.DataFrame: ...
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame: ...
 
@@ -404,9 +404,9 @@ class _StackFoldPreprocessor:
     def __init__(self, stage_transform: _FoldTransform) -> None:
         self.stage_transform = stage_transform
 
-    def fit_transform(self, X: pd.DataFrame) -> np.ndarray:
+    def fit_transform(self, X: pd.DataFrame, y: np.ndarray) -> np.ndarray:
         self.feature_names_in_ = X.columns.to_numpy()
-        transformed = self.stage_transform.fit_transform(X)
+        transformed = self.stage_transform.fit_transform(X, y)
         if not transformed.index.equals(X.index):
             raise AutoMLError("Fold transformations must preserve training row identities and order.")
         self.base = _build_preprocessor(transformed)
@@ -446,8 +446,8 @@ class MultiLayerStackingAutoML:
                 "L1_Logistic": LogisticRegression(max_iter=500, random_state=self.random_seed),
                 "L1_RandomForest": RandomForestClassifier(n_estimators=120, random_state=self.random_seed, n_jobs=jobs),
                 "L1_ExtraTrees": ExtraTreesClassifier(n_estimators=120, random_state=self.random_seed, n_jobs=jobs),
-                "L1_HistGBM": HistGradientBoostingClassifier(max_iter=140, random_state=self.random_seed),
-                "L1_MLP": MLPClassifier(hidden_layer_sizes=(64, 32), max_iter=120, early_stopping=True, random_state=self.random_seed),
+                "L1_HistGBM": HistGradientBoostingClassifier(max_iter=140, early_stopping=False, random_state=self.random_seed),
+                "L1_MLP": MLPClassifier(hidden_layer_sizes=(64, 32), max_iter=120, early_stopping=False, random_state=self.random_seed),
             }
             if is_package_available("lightgbm"):
                 from lightgbm import LGBMClassifier
@@ -458,8 +458,8 @@ class MultiLayerStackingAutoML:
             "L1_Ridge": Ridge(alpha=1.0),
             "L1_RandomForest": RandomForestRegressor(n_estimators=120, random_state=self.random_seed, n_jobs=jobs),
             "L1_ExtraTrees": ExtraTreesRegressor(n_estimators=120, random_state=self.random_seed, n_jobs=jobs),
-            "L1_HistGBM": HistGradientBoostingRegressor(max_iter=140, random_state=self.random_seed),
-            "L1_MLP": MLPRegressor(hidden_layer_sizes=(64, 32), max_iter=120, early_stopping=True, random_state=self.random_seed),
+            "L1_HistGBM": HistGradientBoostingRegressor(max_iter=140, early_stopping=False, random_state=self.random_seed),
+            "L1_MLP": MLPRegressor(hidden_layer_sizes=(64, 32), max_iter=120, early_stopping=False, random_state=self.random_seed),
         }
         if is_package_available("lightgbm"):
             from lightgbm import LGBMRegressor
@@ -533,12 +533,12 @@ class MultiLayerStackingAutoML:
         classes: np.ndarray | None, inner_folds: list[tuple[np.ndarray, np.ndarray]],
     ) -> _StackingScope:
         pre = _stack_preprocessor(X, self.fold_transform_factory)
-        train_matrix = pre.fit_transform(X)
+        train_matrix = pre.fit_transform(X, y)
         eval_matrix = pre.transform(X_eval)
         inner_matrices = []
         for train, valid in inner_folds:
             transformer = _stack_preprocessor(X.iloc[train], self.fold_transform_factory)
-            inner_matrices.append((transformer.fit_transform(X.iloc[train]), transformer.transform(X.iloc[valid])))
+            inner_matrices.append((transformer.fit_transform(X.iloc[train], y[train]), transformer.transform(X.iloc[valid])))
         scope = _StackingScope(pre, train_matrix, eval_matrix)
         for name, proto in specs.items():
             try:
@@ -648,10 +648,10 @@ class MultiLayerStackingAutoML:
             validation = np.hstack([final.eval_matrix, *[final.eval_preds[name] for name in stack_features]])
             l2_specs = (
                 {
-                    "L2_Stack_HistGBM": HistGradientBoostingClassifier(max_iter=100, max_depth=5, random_state=self.random_seed),
+                    "L2_Stack_HistGBM": HistGradientBoostingClassifier(max_iter=100, max_depth=5, early_stopping=False, random_state=self.random_seed),
                     "L2_Stack_Logistic": LogisticRegression(C=0.5, max_iter=500, random_state=self.random_seed),
                 } if is_clf else {
-                    "L2_Stack_HistGBM": HistGradientBoostingRegressor(max_iter=100, max_depth=5, random_state=self.random_seed),
+                    "L2_Stack_HistGBM": HistGradientBoostingRegressor(max_iter=100, max_depth=5, early_stopping=False, random_state=self.random_seed),
                     "L2_Stack_Ridge": Ridge(alpha=5.0),
                 }
             )
@@ -1014,6 +1014,7 @@ class AutoMLBackendHub:
         time_budget_seconds: float = 60.0,
         cv_folds: int = 3,
         split_strategy: SplitStrategyType = "auto",
+        strict_native_duplicates: bool = False,
         fallback_to_native: bool = True,
         random_seed: int = 42,
         max_carbon_grams_co2e: float | None = None,
@@ -1052,6 +1053,7 @@ class AutoMLBackendHub:
                 time_budget_seconds=time_budget_seconds,
                 cv_folds=cv_folds,
                 split_strategy=split_strategy,
+                strict_duplicates=strict_native_duplicates,
                 gap=gap,
                 random_seed=random_seed,
                 max_carbon_grams_co2e=max_carbon_grams_co2e,
@@ -1145,7 +1147,7 @@ class AutoMLBackendHub:
         ) -> MultiBackendAutoMLResult:
             # Fit baseline preprocessing on the same development rows as the selected adapter.
             preprocessor = _stack_preprocessor(X_tr, fold_transform_factory)
-            X_train_values = preprocessor.fit_transform(X_tr)
+            X_train_values = preprocessor.fit_transform(X_tr, y_tr.to_numpy())
             baseline_columns = preprocessor.get_feature_names_out()
             X_train_matrix = pd.DataFrame(X_train_values, columns=baseline_columns, index=X_tr.index)
             X_validation_matrix = pd.DataFrame(preprocessor.transform(X_va), columns=baseline_columns, index=X_va.index)
@@ -1176,6 +1178,7 @@ class AutoMLBackendHub:
             validation_evidence: BaselineEvidence = {}
             validation_baselines, baseline_models = benchmark(
                 X_train_matrix, y_tr, X_validation_matrix, y_va, random_seed=random_seed, evidence=validation_evidence,
+                fixed_hyperparameters=exec_backend == "multi_layer_stacker",
             )
 
             def score_baselines(

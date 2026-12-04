@@ -226,6 +226,16 @@ def test_cleaning_clustering_provenance_and_stage_persistence() -> None:
     assert r_res1.status_code == 200
     assert "s01_clean" in r_res1.json()["results"]
 
+    # Verify Studio 03 Diagnostics operates on the certified CLEANED data before row removal
+    r_s03 = client.post("/api/workbench/s03/run", headers=hdr, json={"mode": "all"})
+    assert r_s03.status_code == 200, r_s03.text
+    s03_rep = r_s03.json()["report"]
+    # Check baseline equations include Non-Parametric Analytical models!
+    eqs = s03_rep.get("baseline_equations", {}).get("target_y", [])
+    assert len(eqs) >= 4
+    paradigms = {e.get("model_paradigm") for e in eqs}
+    assert "Non-Parametric Analytical" in paradigms
+
     # Studio 02 Clustering — find the isolated fault cluster & delete its rows
     r_cl = client.post(
         "/api/workbench/s02/clustering",
@@ -268,34 +278,43 @@ def test_cleaning_clustering_provenance_and_stage_persistence() -> None:
     # Restore exclusion
     client.post("/api/workbench/exclusions", headers=hdr, json={"excluded_columns": []})
 
-    # Verify Studio 03 Diagnostics operates on CLEANED + CLUSTER-SCREENED data (NOT raw!)
+    # A later cluster removal cannot certify inherited learned cleaning.
     r_s03 = client.post("/api/workbench/s03/run", headers=hdr, json={"mode": "all"})
-    assert r_s03.status_code == 200, r_s03.text
-    s03_rep = r_s03.json()["report"]
-    # Check baseline equations include Non-Parametric Analytical models!
-    eqs = s03_rep.get("baseline_equations", {}).get("target_y", [])
-    assert len(eqs) >= 4
-    paradigms = {e.get("model_paradigm") for e in eqs}
-    assert "Non-Parametric Analytical" in paradigms
+    assert r_s03.status_code == 400 and "Split Lock audit failed" in r_s03.text
 
     # Verify Studio 04 EDA uses CLEANED + CLUSTER-SCREENED rows (n_rows == expected_after_cl)
     r_s04 = client.post("/api/workbench/s04/eda", headers=hdr)
     assert r_s04.status_code == 200, r_s04.text
+    # Nested training cannot use the inherited fit after removing its rows.
+    rejected = client.post("/api/workbench/s06/nonparametric", headers=hdr, json={"target": "target_y"})
+    assert rejected.status_code == 400 and "Split Lock audit failed" in rejected.text
+
+    # Run the nested workflow in a separate study using the original records
+    # before the fixture injected duplicates and fault rows.
+    model_headers = {"X-Session-Id": f"{sid}-raw-model"}
+    upload = client.post("/api/workbench/s01/upload", headers=model_headers, files={
+        "file": ("model-source.csv", df_dirty.iloc[:180].to_csv(index=False), "text/csv"),
+    })
+    assert upload.status_code == 200, upload.text
+    model_lock = client.post("/api/workbench/split-lock", headers=model_headers, json={
+        "strategy": "random", "target_col": "target_y", "test_size": .2,
+    })
+    assert model_lock.status_code == 200, model_lock.text
     # Check Studio 06 Non-Parametric Analytical Endpoint directly
     r_np = client.post(
         "/api/workbench/s06/nonparametric",
-        headers=hdr,
-        json={"models": ["gam_spline", "nadaraya_watson", "kernel_ridge_rbf", "weighted_knn", "isotonic"]},
+        headers=model_headers,
+        json={"target": "target_y", "models": ["gam_spline", "nadaraya_watson", "kernel_ridge_rbf", "weighted_knn", "isotonic"]},
     )
     assert r_np.status_code == 200, r_np.text
     np_data = r_np.json()
-    assert np_data["n_samples"] == cl_commit["state"]["split_lock"]["n_train"]
-    assert np_data["n_samples"] < expected_after_cl
+    assert np_data["n_samples"] == model_lock.json()["split_lock"]["n_train"]
+    assert np_data["n_samples"] < len(df_dirty.iloc[:180])
     assert len(np_data["equations"]) >= 4
     assert len(np_data["spline_components"]) >= 2
 
     # Verify Non-Parametric models appear in Studio 14 Supervisory Model Catalog!
-    r_s14_m = client.get("/api/workbench/s14/models", headers=hdr)
+    r_s14_m = client.get("/api/workbench/s14/models", headers=model_headers)
     assert r_s14_m.status_code == 200
     np_in_s14 = [m for m in r_s14_m.json()["models"] if m["family"] == "Non-Parametric Analytical"]
     assert len(np_in_s14) >= 4
@@ -303,10 +322,21 @@ def test_cleaning_clustering_provenance_and_stage_persistence() -> None:
     # Score a live supervisory batch using a Non-Parametric Analytical model!
     r_s14_eval = client.post(
         "/api/workbench/s14/evaluate-demo-batch",
-        headers=hdr,
+        headers=model_headers,
         json={"model_id": np_in_s14[0]["model_id"], "n_rows": 30, "inject_fault_pct": 10.0},
     )
     assert r_s14_eval.status_code == 200, r_s14_eval.text
+
+    # The nested-model and evaluation caches also survive their own signed roundtrip.
+    modeled = client.post("/api/workbench/workspace/save", headers=model_headers, data={"project_name": "raw-model"})
+    assert modeled.status_code == 200, modeled.text
+    restored_model_headers = {"X-Session-Id": f"{sid}-model-restored"}
+    restored_model = client.post("/api/workbench/workspace/load", headers=restored_model_headers, files={
+        "file": ("model.omniforge", modeled.content, "application/octet-stream"),
+    })
+    assert restored_model.status_code == 200, restored_model.text
+    model_cache = client.get("/api/workbench/results", headers=restored_model_headers).json()["results"]
+    assert {"s06_nonparametric", "s14_supervisory"} <= model_cache.keys()
 
     # Verify internal session state has exact processed data vs untouched raw data.
     # (Workbench HTTP sessions are namespaced per authenticated principal to prevent BOLA,
@@ -325,7 +355,8 @@ def test_cleaning_clustering_provenance_and_stage_persistence() -> None:
     assert r_all_res.status_code == 200
     cached = r_all_res.json()["results"]
     assert "s02_clustering" not in cached  # invalidated when the study scope changed
-    for key in ("s01_clean", "s03_diagnostics", "s04_eda", "s06_nonparametric", "s14_supervisory"):
+    assert "s03_diagnostics" not in cached
+    for key in ("s01_clean", "s04_eda"):
         assert key in cached, f"Missing persisted result key: {key}"
 
     # Verify .omniforge Save & Restore preserves valid results and committed provenance across sessions.
@@ -351,7 +382,8 @@ def test_cleaning_clustering_provenance_and_stage_persistence() -> None:
     assert r_res2.status_code == 200
     cached2 = r_res2.json()["results"]
     assert "s02_clustering" not in cached2
-    for key in ("s01_clean", "s03_diagnostics", "s04_eda", "s06_nonparametric", "s14_supervisory"):
+    assert "s03_diagnostics" not in cached2
+    for key in ("s01_clean", "s04_eda"):
         assert key in cached2, f"Restored .omniforge session missing persisted key: {key}"
 
 

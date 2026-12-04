@@ -7,6 +7,7 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, Field, model_validator
 from pydantic_core import PydanticCustomError
 
+from omniforge.data.splitting import SplitStrategyType
 from omniforge.eda.diagnostics import EXECUTABLE_MODULES, CorrelationMethod, OutlierMethod, ParametricMode
 from omniforge.eda.statistics import MultipleTestingMethod, NormalityMethod
 from omniforge.models.time_series.deep_forecast import DeepForecastArchitecture
@@ -28,7 +29,7 @@ class ExclusionsReq(BaseModel):
 
 
 class SplitLockReq(BaseModel):
-    strategy: str = "auto"
+    strategy: SplitStrategyType = "auto"
     test_size: float = Field(default=0.2, ge=0.05, le=0.5)
     cv_folds: int = Field(default=5, ge=2, le=10)
     time_col: str | None = None
@@ -47,7 +48,7 @@ class CleanReq(BaseModel):
     drop_duplicates: bool = True
     handle_outliers: str = "flag"
     outlier_method: str = "iqr"
-    outlier_threshold: float = 1.5
+    outlier_threshold: float = Field(default=1.5, gt=0.0, allow_inf_nan=False)
     contamination: float = Field(default=0.05, gt=0.0, lt=0.5)
     standardize_missing_tokens: bool = True
     clean_strings: bool = True
@@ -196,12 +197,13 @@ class FeatureSelReq(BaseModel):
 
     mode: str = "custom"  # custom | auto | complete
     method: str = "mutual_info"
-    top_k: int = 10
+    top_k: int = Field(default=10, ge=1)
     target: str | None = None
     commit: bool = False
 
 
 class AutoMLRunReq(BaseModel):
+    prepared_selection_id: str | None = Field(default=None, min_length=1, max_length=64)
     ignored_columns: list[str] = Field(default_factory=list)
     target: str | None = None
     backend: str = "omniforge_native"

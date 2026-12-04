@@ -30,6 +30,7 @@ class FeatureConfig(BaseModel):
     target_encoding_smoothing: float = 10.0
     create_interactions: bool = False
     max_interaction_features: int = 5
+    stable_unranked_interactions: bool = False
     create_polynomials: bool = False
     polynomial_degree: int = 2
     extract_datetime_features: bool = True
@@ -221,8 +222,11 @@ class FeatureEngineeringPipeline:
 
         # Interaction / polynomial selection: pick highest-variance numeric features
         if (self.config.create_interactions or self.config.create_polynomials) and len(self._state.numeric_cols) >= 1:
-            variances = X[self._state.numeric_cols].var(numeric_only=True).sort_values(ascending=False)
-            self._state.interaction_cols = [str(c) for c in variances.index[: self.config.max_interaction_features]]
+            if self.config.stable_unranked_interactions and len(self._state.numeric_cols) <= self.config.max_interaction_features:
+                self._state.interaction_cols = list(self._state.numeric_cols)
+            else:
+                variances = X[self._state.numeric_cols].var(numeric_only=True).sort_values(ascending=False)
+                self._state.interaction_cols = [str(c) for c in variances.index[: self.config.max_interaction_features]]
 
         # Skew correction
         if self.config.correct_skew and self._state.numeric_cols:
@@ -284,6 +288,17 @@ class FeatureEngineeringPipeline:
         eff_offset = self._state.train_row_count if fourier_offset is None else int(fourier_offset)
         return self._transform_internal(X, apply_scaling=True, fit_medians=False, fourier_offset=eff_offset)
 
+    def transform_with_fit_dependencies(self, X: pd.DataFrame) -> tuple[pd.DataFrame, set[str]]:
+        """Transform and identify derived outputs that depend on this fitted cohort."""
+        if not self._is_fitted:
+            raise FeatureEngineeringError("FeatureEngineeringPipeline must be fitted before transform().")
+        dependencies: set[str] = set()
+        output = self._transform_internal(
+            X, apply_scaling=True, fit_medians=False, fourier_offset=self._state.train_row_count,
+            fit_dependencies=dependencies,
+        )
+        return output, dependencies
+
     def derived_feature_sources(self) -> dict[str, tuple[str, ...]]:
         """Return fitted source columns for generated tabular features."""
         if not self._is_fitted:
@@ -327,6 +342,7 @@ class FeatureEngineeringPipeline:
         fit_medians: bool = False,
         oof_target_override: dict[str, np.ndarray] | None = None,
         fourier_offset: int = 0,
+        fit_dependencies: set[str] | None = None,
     ) -> pd.DataFrame:
         out = pd.DataFrame(index=X.index)
         excluded = set(self.config.exclude_columns)
@@ -334,7 +350,9 @@ class FeatureEngineeringPipeline:
         names = getattr(self._state, "generated_names", None)
         reserved = set(X.columns) | set(getattr(self.config, "reserved_feature_names", []))
 
-        def derived(name: str, values: Any, *sources: str) -> str:
+        derived_names: set[str] = set()
+
+        def derived(name: str, values: Any, *sources: str, learned: bool = False) -> str:
             if names is not None:
                 key = (name, sources)
                 if fit_medians:
@@ -347,6 +365,10 @@ class FeatureEngineeringPipeline:
                     reserved.add(candidate)
                 name = names[key]
             out[name] = values
+            if fit_dependencies is not None:
+                derived_names.add(name)
+                if learned:
+                    fit_dependencies.add(name)
             if fit_medians:
                 self._state.derived_sources[name] = sources
             return name
@@ -373,7 +395,7 @@ class FeatureEngineeringPipeline:
                     corrected = self._state.power_transformer.transform(filled)
                     if getattr(self.config, "separate_skew_features", False):
                         for j, source in enumerate(present):
-                            feature = derived(f"{source}__yeo_johnson", corrected[:, j], source)
+                            feature = derived(f"{source}__yeo_johnson", corrected[:, j], source, learned=True)
                             if fit_medians:
                                 self._state.skew_features[feature] = float(self._state.power_transformer.lambdas_[j])
                     else:
@@ -415,10 +437,10 @@ class FeatureEngineeringPipeline:
                 s = pd.Series("MISSING", index=X.index, dtype=str)
             if col in self._state.onehot_categories:
                 for cat, out_col_name in self._state.onehot_categories[col]:
-                    derived(out_col_name, (s == cat).astype(np.float32), col)
+                    derived(out_col_name, (s == cat).astype(np.float32), col, learned=True)
             if col in self._state.freq_maps:
                 fmap = self._state.freq_maps[col]
-                derived(f"{col}__freq", s.map(lambda v, _m=fmap: _m.get(v, 0.0)).astype(np.float32), col)
+                derived(f"{col}__freq", s.map(lambda v, _m=fmap: _m.get(v, 0.0)).astype(np.float32), col, learned=True)
             if col in self._state.target_maps:
                 if oof_target_override is not None and col in oof_target_override and len(oof_target_override[col]) == len(s):
                     encoded = oof_target_override[col].astype(np.float32)
@@ -426,8 +448,12 @@ class FeatureEngineeringPipeline:
                     tmap = self._state.target_maps[col]
                     gmean = self._state.global_target_mean
                     encoded = s.map(lambda v, _m=tmap, _g=gmean: _m.get(v, _g)).astype(np.float32)
-                derived(f"{col}__target_enc", encoded, col)
+                derived(f"{col}__target_enc", encoded, col, learned=True)
 
+        ranked_subset = (
+            not getattr(self.config, "stable_unranked_interactions", False)
+            or len(self._state.numeric_cols) > self.config.max_interaction_features
+        )
         # Pairwise interactions & ratios (fill missing values with fitted training medians before interaction)
         if self.config.create_interactions and len(self._state.interaction_cols) >= 2:
             cols = [c for c in self._state.interaction_cols if c in out.columns]
@@ -437,16 +463,23 @@ class FeatureEngineeringPipeline:
                 for col_b in cols[i + 1 :]:
                     med_b = self._state.raw_numeric_medians.get(col_b, 0.0)
                     vb = out[col_b].fillna(med_b).astype(float)
-                    derived(f"{col_a}_x_{col_b}", va * vb, col_a, col_b)
+                    filled = fit_dependencies is not None and (
+                        out[col_a].isna().any() or out[col_b].isna().any()
+                    )
+                    inherited_skew = not self.config.separate_skew_features and (
+                        col_a in self._state.skewed_cols or col_b in self._state.skewed_cols
+                    )
+                    learned = ranked_subset or filled or inherited_skew
+                    derived(f"{col_a}_x_{col_b}", va * vb, col_a, col_b, learned=learned)
                     ratio_name = f"{col_a}_div_{col_b}"
                     if names is None:  # Keep inference compatible with fitted pipelines serialized before signed ratios.
-                        derived(ratio_name, va / (np.abs(vb) + 1e-6), col_a, col_b)
+                        derived(ratio_name, va / (np.abs(vb) + 1e-6), col_a, col_b, learned=learned)
                     else:
                         operands_observed = X.reindex(columns=[col_a, col_b]).notna().all(axis=1)
                         ratio = (va / vb.where(vb != 0)).where(operands_observed)
                         valid = np.isfinite(ratio) & np.isfinite(va) & np.isfinite(vb)
-                        actual = derived(ratio_name, ratio.where(valid), col_a, col_b)
-                        derived(f"{ratio_name}__invalid", ~valid, col_a, col_b)
+                        actual = derived(ratio_name, ratio.where(valid), col_a, col_b, learned=learned)
+                        derived(f"{ratio_name}__invalid", ~valid, col_a, col_b, learned=learned)
                         if fit_medians:
                             self._state.ratio_columns.add(actual)
 
@@ -457,7 +490,10 @@ class FeatureEngineeringPipeline:
                     med_c = self._state.raw_numeric_medians.get(col, 0.0)
                     v = out[col].fillna(med_c).astype(float)
                     for deg in range(2, self.config.polynomial_degree + 1):
-                        derived(f"{col}_pow{deg}", v**deg, col)
+                        learned = ranked_subset or (
+                            fit_dependencies is not None and out[col].isna().any()
+                        ) or (not self.config.separate_skew_features and col in self._state.skewed_cols)
+                        derived(f"{col}_pow{deg}", v**deg, col, learned=learned)
 
         # Group aggregations (unseen groups fall back to global training statistics, not 0.0)
         for group_col, agg_tbl in self._state.group_agg_tables.items():
@@ -538,6 +574,8 @@ class FeatureEngineeringPipeline:
             for expected_col in self._state.output_columns:
                 if expected_col not in excluded and expected_col not in out.columns:
                     out[expected_col] = self._state.column_medians.get(expected_col, 0.0)
+                    if fit_dependencies is not None and expected_col in self._state.derived_sources:
+                        fit_dependencies.add(expected_col)
 
         out = out.replace([np.inf, -np.inf], np.nan)
         for col in out.select_dtypes(include=[np.number]).columns:
@@ -550,9 +588,13 @@ class FeatureEngineeringPipeline:
             else:
                 med = self._state.column_medians.get(col_s, 0.0)
             if out[col].isna().any() and col_s not in getattr(self._state, "ratio_columns", set()):
+                if fit_dependencies is not None and col_s in derived_names:
+                    fit_dependencies.add(col_s)
                 out[col] = out[col].fillna(med)
 
         if apply_scaling and self._state.scaler is not None and self._state.scaled_cols:
+            if fit_dependencies is not None:
+                fit_dependencies.update(derived_names.intersection(self._state.scaled_cols))
             for c in self._state.scaled_cols:
                 if c not in out.columns:
                     out[c] = self._state.column_medians.get(c, 0.0)

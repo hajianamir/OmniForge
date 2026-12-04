@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
+from uuid import uuid4
 
-import numpy as np
 import pandas as pd
 from fastapi import APIRouter, Depends, Header, HTTPException
 
 from omniforge.api.auth import authorize_principal, require_permission
 from omniforge.api.studios.schemas import FeatureEngReq, FeatureSelReq, wb_cache_and_respond
+from omniforge.core.exceptions import FeatureEngineeringError
 from omniforge.core.types import Principal
-from omniforge.features import FeatureConfig, FeatureEngineeringPipeline, FeatureSelector
+from omniforge.features import FeatureConfig, FeatureEngineeringPipeline
 from omniforge.features.screening import screen_marginal_features
+from omniforge.features.workbench_selection import PreparedSelectionRecipe, rank_workbench_features
 from omniforge.ui.state import (
+    feature_fit_scopes,
     get_engineered_feature_names,
     get_protected_engineered_columns,
     set_engineered_feature_sources,
@@ -73,17 +76,31 @@ def s05_engineer_features(
             extract_datetime_features=req.add_datetime_features,
         )
     cfg.separate_skew_features = True
+    cfg.stable_unranked_interactions = True
     cfg.reserved_feature_names = [name for name in df.columns if name not in materialized]
     fe = FeatureEngineeringPipeline(cfg)
     # Study-wide features can persist through later splits and model CV.
     # Only estimate target-independent transforms at this boundary.
     fe.fit(train_df.loc[:, fit_columns])
-    transformed = fe.transform(df.loc[:, fit_columns])
+    transformed, fitted_outputs = fe.transform_with_fit_dependencies(df.loc[:, fit_columns])
     split_locked = lock is not None
     new_cols = [c for c in transformed.columns if c not in df.columns]
     fitted_sources = fe.derived_feature_sources()
+    previous_scopes = feature_fit_scopes(df)
+    fit_positions = (
+        df.index.get_indexer(train_df.index).tolist() if df.index.is_unique and train_df.index.is_unique else None
+    )
+    output_scopes: dict[str, list[int] | None] = {}
+    for name, parents in fitted_sources.items():
+        inherited = [previous_scopes[parent] for parent in parents if parent in previous_scopes]
+        dependencies = [*inherited, *([fit_positions] if name in fitted_outputs else [])]
+        output_scopes[name] = None if any(scope is None for scope in dependencies) else sorted({
+            index for scope in dependencies if scope is not None for index in scope
+        })
     updated_cols = [
-        name for name in fitted_sources if name in materialized and not transformed[name].equals(df[name])
+        name for name in fitted_sources if name in materialized and (
+            not transformed[name].equals(df[name]) or previous_scopes.get(name) != output_scopes[name]
+        )
     ]
     issued_cols = [*new_cols, *updated_cols]
     new_sources = {name: fitted_sources[name] for name in issued_cols}
@@ -103,6 +120,7 @@ def s05_engineer_features(
             details=", ".join(issued_cols[:8]),
             preserve_stage="s05_features",
             row_index_preserved=True,  # concatenation retains the input row labels.
+            new_feature_fit_scopes={name: output_scopes[name] for name in issued_cols},
         )
         state["uap_s05_engineered"] = True
     return wb_cache_and_respond(
@@ -128,6 +146,7 @@ def s05_engineer_features(
                 "excluded_split_controls": [column for column in df.columns if column in controls],
                 "excluded_derived_features": protected_features,
                 "sources": new_sources,
+                "fit_dependent_features": [name for name in issued_cols if output_scopes[name] != []],
                 **fe.numeric_feature_parameters(),
             },
         },
@@ -150,9 +169,19 @@ def s05_select_features(
     target = req.target if (req.target and req.target in df.columns) else (targets[0] if targets else None)
     if not target:
         raise HTTPException(status_code=400, detail="Select a target column before running Feature Selection.")
+    scope_lock = state.get("uap_split_lock")
+    scope_targets = tuple(targets)
     train_df, _test_df, lock = _wb().get_active_split_frames(state, full_df)
     if (req.apply_to_run or (req.significant_only and req.commit)) and lock is None:
         raise HTTPException(status_code=400, detail="Lock the training split before applying feature screening to a model or study.")
+    def require_current_recipe_scope() -> None:
+        if req.apply_to_run and (
+            state.get("uap_df") is not full_df or state.get("uap_split_lock") is not scope_lock
+            or tuple(_wb().get_selected_targets(state, full_df)) != scope_targets
+            or tuple(_wb().get_analysis_dataframe(state, full_df).columns) != tuple(df.columns)
+        ):
+            raise HTTPException(status_code=409, detail="The study changed during Studio 05 selection. Prepare the recipe again.")
+
     train_df = train_df.loc[:, df.columns]
     protected = set(targets) | {target}
     if isinstance(lock, dict) and lock.get("active"):
@@ -177,6 +206,7 @@ def s05_select_features(
         keep = set(screen.retained)
         X_fit = X_fit.loc[:, [col for col in X_fit if sources[col] in keep]]
         if X_fit.empty:
+            require_current_recipe_scope()
             state["uap_fs_selected_cols"] = []
             state["uap_fs_scores"] = {}
             return wb_cache_and_respond(state, sid, "s05_select", {
@@ -185,59 +215,13 @@ def s05_select_features(
                 "selected_features": [], "selected_source_columns": [], "rankings": [],
                 "significance_screen": screen.to_dict(),
             })
-    methods = ["mutual_info", "f_test", "importance", "l1"] if mode in ("complete", "auto") else [req.method]
-
-    consensus: dict[str, list[float]] = {c: [] for c in X_fit.columns}
-    method_breakdown: list[dict[str, Any]] = []
-    selected: list[str] = []
-    scores: dict[str, float] = {}
-
-    for m_name in methods:
-        try:
-            selector = FeatureSelector(
-                method=cast(Any, m_name), task=cast(Any, task_str), max_features=min(req.top_k, X_fit.shape[1])
-            )
-            selector.fit(X_fit, y_fit)
-            s_dict = dict(selector.scores_)
-            perfect = [key for key, value in s_dict.items() if np.isposinf(value)]
-            max_v = max((abs(value) for value in s_dict.values() if np.isfinite(value)), default=1.0) or 1.0
-            for key, value in s_dict.items():
-                if key in consensus:
-                    magnitude = abs(value)
-                    if perfect:
-                        normalized = 1.0 if key in perfect else magnitude / (1.0 + magnitude)
-                    else:
-                        normalized = magnitude / max_v
-                    consensus[key].append(normalized)
-            method_breakdown.append({"method": selector.method, "top_5": list(selector.selected_features_)[:5], "perfect_features": perfect})
-            if not selected:
-                selected = list(selector.selected_features_)
-                scores = {k: float(v) for k, v in s_dict.items()}
-        except Exception as exc:
-            _wb().logger.warning("feature_selection_failed", method=m_name, error_type=type(exc).__name__)
-            if len(methods) == 1:
-                raise HTTPException(status_code=400, detail="The feature selection method could not evaluate this study.") from exc
-            continue
-
-    if not method_breakdown:
-        raise HTTPException(
-            status_code=400,
-            detail="No feature selection method could evaluate this study.",
+    try:
+        selected, scores, ranked, method_breakdown = rank_workbench_features(
+            X_fit, y_fit, task_str=task_str, mode=mode, method=req.method, top_k=req.top_k,
         )
-
-    if len(methods) > 1:
-        scores = {k: round(float(np.mean(vs)), 6) if vs else 0.0 for k, vs in consensus.items()}
-        selected = [k for k, _ in sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[: min(req.top_k, len(scores))]]
-
-    ranked = [
-        {
-            "feature": key, "score": round(value, 6) if np.isfinite(value) else None,
-            "score_status": "perfect_separation" if np.isposinf(value) else "finite",
-            "normalized_score": float(np.mean(consensus[key])) if consensus[key] else 0.0,
-            "selected": key in selected,
-        }
-        for key, value in sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
-    ]
+    except FeatureEngineeringError as exc:
+        raise HTTPException(status_code=400, detail=exc.message) from exc
+    require_current_recipe_scope()
     selected_raw = list(dict.fromkeys(sources[feature] for feature in selected))
     if req.commit and selected_raw:
         keep_raw = protected | set(selected_raw) | set(_wb().get_audit_only_columns(state, full_df))
@@ -259,6 +243,16 @@ def s05_select_features(
             # selection should not erase otherwise valid charts or create Undo.
             remaining_cols = [c for c in full_df.columns if c not in set(dropped)]
             updated_df = full_df[remaining_cols].copy()
+            selected_positions = (
+                full_df.index.get_indexer(train_df.index[train_df[target].notna()]).tolist()
+                if full_df.index.is_unique and train_df.index.is_unique else None
+            )
+            existing_scopes = feature_fit_scopes(full_df)
+            selected_scopes = {
+                c: sorted(set(selected_positions) | set(existing_scopes.get(c) or []))
+                if selected_positions is not None and (c not in existing_scopes or existing_scopes[c] is not None)
+                else None for c in selected_raw
+            }
             _wb().update_active_dataset(
                 state,
                 updated_df,
@@ -267,6 +261,7 @@ def s05_select_features(
                 details=", ".join(dropped[:10]),
                 preserve_stage="s05_features",
                 row_index_preserved=True,  # selection changes columns, not row labels.
+                new_feature_fit_scopes=selected_scopes,
             )
     # Scope/dataset invalidation during a commit clears old selection state.
     state["uap_fs_selected_cols"] = selected
@@ -285,6 +280,10 @@ def s05_select_features(
             "committed": req.commit,
             "run_scope": {"ignored_columns": [c for c in df.columns if c not in protected and c not in selected_raw]}
             if req.apply_to_run and selected_raw else None,
+            "run_scope_id": uuid4().hex if req.apply_to_run and selected_raw else None,
+            "fold_recipe": PreparedSelectionRecipe(
+                mode=mode, method=req.method, top_k=req.top_k, significant_only=req.significant_only, alpha=req.alpha,
+            ).model_dump() if req.apply_to_run and selected_raw else None,
             "run_scope_target": target if req.apply_to_run and selected_raw else None,
             "rankings": ranked,
         },

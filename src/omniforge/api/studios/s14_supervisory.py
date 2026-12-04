@@ -24,7 +24,7 @@ from omniforge.api.studios.schemas import (
     SupervisorySQLReq,
     wb_cache_and_respond,
 )
-from omniforge.core.exceptions import FeatureEngineeringError
+from omniforge.core.exceptions import DataValidationError, FeatureEngineeringError
 from omniforge.core.types import TaskType
 from omniforge.core.utils import sanitize_spreadsheet_frame, to_json_object
 from omniforge.data.splitting import SplitConfig, SplitStrategyType
@@ -43,6 +43,7 @@ from omniforge.ui.state import (
     get_session_state,
     record_active_holdout,
     record_lineage,
+    verify_model_fit_scope,
 )
 
 router: APIRouter = APIRouter(tags=["workbench-s14"])
@@ -146,6 +147,7 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
     predictors = _wb()._study_predictor_columns(train_df, excluded, None)
     if not predictors:
         raise HTTPException(status_code=400, detail="No observed predictor columns remain in the active study.")
+    verify_model_fit_scope(active_df, [*predictors, target], train_df.index)
     try:
         raw_train = train_df.loc[:, predictors]
         input_preprocessor = WorkbenchInputPreprocessor(mode="numeric").fit(raw_train)
@@ -225,9 +227,15 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
             random_seed=model.random_seed,
         )
         use_tuning = m_key == "nadaraya_watson" or (not is_clf and len(raw_train) >= 25)
+        tuning_blocked = False
+        if use_tuning:
+            try:
+                verify_model_fit_scope(active_df, [*predictors, target], None, nested=True)
+            except DataValidationError:
+                tuning_blocked = True
         tuning = prepare_nonparametric_tuning(
             raw_train, roles, y_tr.to_numpy(), config=config, classification=is_clf, prepare_workbench_inputs=True,
-        ) if use_tuning else None
+        ) if use_tuning and not tuning_blocked else None
         model.fit(X_tr, y_tr, tuning_data=tuning)
         tuning_evidence = {
             "status": "evaluated" if tuning is not None else "default_configuration",
@@ -236,6 +244,8 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
             "validation_rows": len(tuning.X_validation) if tuning is not None else 0,
             "preprocessing_fit_scope": "inner_fit_only" if tuning is not None else None,
             "reason": None if tuning is not None else (
+                "The outer fit may use these inputs, but nested tuning cannot reuse their fitted preprocessing."
+                if tuning_blocked else
                 "The development rows cannot support the requested inner validation design."
                 if use_tuning else "The model uses its configured smoothing for this task or sample size."
             ),

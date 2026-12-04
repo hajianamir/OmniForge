@@ -35,3 +35,14 @@ def seasonal_mean_absolute_scaled_error(mae: float, history: np.ndarray, period:
         return float("nan")
     scale = np.mean(np.abs(current[observed] - previous[observed]))
     return float(mae / scale) if scale > 0 and np.isfinite(scale) else float("nan")
+
+
+def compounded_log_wealth(returns: np.ndarray) -> np.ndarray:
+    """Compound simple returns from unit wealth; insolvency is absorbing."""
+    continuously_funded = np.asarray(returns, dtype=float).ravel()
+    ruined = np.flatnonzero(continuously_funded <= -1.0)
+    n_solvent = int(ruined[0]) if len(ruined) else len(continuously_funded)
+    wealth = np.full(len(continuously_funded) + 1, -np.inf)
+    wealth[0] = 0.0
+    wealth[1 : n_solvent + 1] = np.cumsum(np.log1p(continuously_funded[:n_solvent]))
+    return wealth

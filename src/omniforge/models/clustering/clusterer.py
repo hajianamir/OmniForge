@@ -51,14 +51,28 @@ SILHOUETTE_SAMPLE_LIMIT = 4000
 
 def rank_clustering_rows(rows: list[dict[str, Any]]) -> None:
     """Rank successful, evaluable candidates by conditional fit-cohort silhouette."""
-    rows.sort(key=lambda row: (row["silhouette"] is not None, row["silhouette"] or 0.0, row.get("assigned_coverage") or 0.0), reverse=True)
+    def eligible(row: dict[str, Any]) -> bool:
+        silhouette = row.get("silhouette")
+        return row.get("rank_eligible", True) and silhouette is not None and bool(np.isfinite(silhouette))
+
+    rows.sort(key=lambda row: (eligible(row), row["silhouette"] if eligible(row) else 0.0, row.get("assigned_coverage") or 0.0), reverse=True)
     rank = 0
     for row in rows:
-        if row["silhouette"] is not None:
+        if eligible(row):
             rank += 1
             row["rank"] = rank
         else:
             row["rank"] = None
+
+
+def clustering_failure_row(algorithm: str) -> dict[str, Any]:
+    """Keep failed trials visible but exclude them from internal validity rankings."""
+    return {
+        "algorithm": algorithm, "status": "failed", "rank_eligible": False,
+        "clusters_found": None, "noise_points": None, "silhouette": None,
+        "calinski_harabasz": None, "davies_bouldin": None,
+        "error": "Clustering could not evaluate the selected cohort using this algorithm.",
+    }
 
 
 @dataclass
@@ -87,6 +101,7 @@ class ClusteringResult:
         return {
             "algorithm": self.algorithm, "clusters_found": self.n_clusters_found, "noise_points": self.noise_count,
             **self.metrics, **self.validation_evidence,
+            "status": "assessed" if self.metrics.get("silhouette") is not None else "unavailable",
         }
 
 
@@ -465,27 +480,34 @@ class ClusteringEngine(BaseOmniForgeModel):
 
         curve: list[dict[str, Any]] = []
         for k in range(k_min, upper_k + 1):
-            eng = ClusteringEngine(algorithm=algorithm, n_clusters=k, scaler="none", random_seed=random_seed)
-            est, labels = eng._build_and_fit(X_s)
-            m = MetricsEvaluator.clustering_metrics(X_s, labels)
-            row: dict[str, Any] = {
-                "k": k,
-                "silhouette": m["silhouette"],
-                "calinski_harabasz": m["calinski_harabasz"],
-                "davies_bouldin": m["davies_bouldin"],
-            }
-            if hasattr(est, "inertia_"):
-                row["inertia"] = round(float(est.inertia_), 4)
-            if hasattr(est, "bic"):
-                row["bic"] = round(float(est.bic(X_s)), 4)
-                row["aic"] = round(float(est.aic(X_s)), 4)
-            curve.append(row)
+            try:
+                eng = ClusteringEngine(algorithm=algorithm, n_clusters=k, scaler="none", random_seed=random_seed)
+                est, labels = eng._build_and_fit(X_s)
+                m = MetricsEvaluator.clustering_metrics(X_s, labels)
+                row: dict[str, Any] = {
+                    "k": k,
+                    "silhouette": m["silhouette"],
+                    "calinski_harabasz": m["calinski_harabasz"],
+                    "davies_bouldin": m["davies_bouldin"],
+                }
+                if hasattr(est, "inertia_"):
+                    row["inertia"] = round(float(est.inertia_), 4)
+                if hasattr(est, "bic"):
+                    row["bic"] = round(float(est.bic(X_s)), 4)
+                    row["aic"] = round(float(est.aic(X_s)), 4)
+                row["status"] = "assessed" if row["silhouette"] is not None else "unavailable"
+                curve.append(row)
+            except Exception:
+                curve.append({**clustering_failure_row(algorithm), "k": k})
 
-        eligible = [row for row in curve if row["silhouette"] is not None]
+        eligible = [row for row in curve if row["silhouette"] is not None and np.isfinite(row["silhouette"])]
         if not eligible:
             return {"best_k": None, "best_silhouette": None, "curve": curve}
-        if algorithm == "gmm" and "bic" in eligible[0]:
-            best_row = min(eligible, key=lambda r: float(r["bic"]))
+        if algorithm == "gmm":
+            comparable = [row for row in eligible if row.get("bic") is not None and np.isfinite(row["bic"])]
+            if not comparable:
+                return {"best_k": None, "best_silhouette": None, "curve": curve}
+            best_row = min(comparable, key=lambda r: float(r["bic"]))
         else:
             best_row = max(eligible, key=lambda r: float(r["silhouette"]))
         return {
@@ -596,7 +618,7 @@ class ClusteringEngine(BaseOmniForgeModel):
                     "noise_pct": round(res.noise_ratio * 100.0, 2),
                 })
             except Exception:
-                continue
+                rows.append(clustering_failure_row(algo))
         rank_clustering_rows(rows)
         return pd.DataFrame(rows)
 

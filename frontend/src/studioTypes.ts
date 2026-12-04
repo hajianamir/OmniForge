@@ -102,7 +102,9 @@ export interface CleaningReport {
     threshold: number; bucket: string; training_observed_rows: number; training_rare_levels: number;
     grouped_rows: number; unseen_rows: number;
   }>;
-  outlier_policy?: { method: string; action: string; parameters: Record<string, number> };
+  outlier_policy?: { method: string; action: string; requested_action?: string; parameters: Record<string, number> };
+  requested_numeric_imputation?: string | null;
+  numeric_imputation_by_column?: Record<string, Record<string, number>>;
   rows_before?: number;
   rows_after?: number;
   cols_before?: number;
@@ -406,6 +408,7 @@ export interface SelectionResponse extends StateEnvelope {
   selected_source_columns?: string[];
   fit_scope?: 'train_only' | 'full_frame';
   run_scope?: { ignored_columns: string[] } | null;
+  run_scope_id?: string | null;
   run_scope_target?: string | null;
   committed?: boolean;
   mode?: string;

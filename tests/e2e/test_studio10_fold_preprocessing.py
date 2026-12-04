@@ -37,11 +37,11 @@ def test_dag_preprocessing_fits_only_on_each_training_scope(
     base_fit_transform = _DAGFoldTransform.fit_transform
     base_scope = MultiLayerStackingAutoML._layer1_scope
 
-    def track_fit(self: _DAGFoldTransform, X: pd.DataFrame) -> pd.DataFrame:
+    def track_fit(self: _DAGFoldTransform, X: pd.DataFrame, y: np.ndarray) -> pd.DataFrame:
         assert self.stages == ("clean", "features")
         assert list(X.columns) == ["signal", "category"]
         fitted.append(set(X.index))
-        return base_fit_transform(self, X)
+        return base_fit_transform(self, X, y)
 
     def track_scope(
         self: MultiLayerStackingAutoML, X: pd.DataFrame, y: np.ndarray, X_eval: pd.DataFrame,

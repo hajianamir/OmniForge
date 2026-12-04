@@ -25,13 +25,16 @@ import math
 import time
 import uuid
 from collections import OrderedDict, deque
+from importlib import import_module
+from types import ModuleType
 from typing import Any, Protocol, TypedDict
 
 from omniforge.core.exceptions import ConfigurationError, DependencyMissingError
 from omniforge.core.logging import get_logger
 
+_aioredis: ModuleType | None
 try:  # optional dependency — only needed when backend=redis
-    import redis.asyncio as _aioredis
+    _aioredis = import_module("redis.asyncio")
 except ImportError:  # pragma: no cover - environment dependent
     _aioredis = None
 

@@ -5,9 +5,12 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate
 
 import numpy as np
 import pandas as pd
@@ -129,12 +132,86 @@ _STAGE_PRESERVE_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 
+class _WorkspaceState(dict[str, Any]):
+    """Runtime-only synchronization; archives serialize mapping entries, not this object."""
+
+    def __init__(self, entries: dict[str, Any]) -> None:
+        super().__init__(entries)
+        self.study_lock = threading.RLock()
+        self.study_revision = 0
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        # Analytical producers publish values by replacement. Serialize those
+        # writes with validated report publication and snapshot capture.
+        with self.study_lock:
+            super().__setitem__(key, value)
+
+
+_plain_state_lock = threading.RLock()
+
+
+def study_lock(state: dict[str, Any]) -> threading.RLock:
+    """Serialize study transitions with snapshot capture and result publication."""
+    return state.study_lock if isinstance(state, _WorkspaceState) else _plain_state_lock
+
+
+def _study_roles(state: dict[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    return tuple(state.get("uap_targets") or ()), tuple(state.get("uap_excluded_columns") or ())
+
+
+def _study_mutation[**P, T](fn: Callable[Concatenate[dict[str, Any], P], T]) -> Callable[Concatenate[dict[str, Any], P], T]:
+    @wraps(fn)
+    def mutate(state: dict[str, Any], /, *args: P.args, **kwargs: P.kwargs) -> T:
+        with study_lock(state):
+            frame, lock, roles = state.get("uap_df"), state.get("uap_split_lock"), _study_roles(state)
+            try:
+                return fn(state, *args, **kwargs)
+            finally:
+                if isinstance(state, _WorkspaceState) and (
+                    state.get("uap_df") is not frame or state.get("uap_split_lock") is not lock or _study_roles(state) != roles
+                ):
+                    state.study_revision += 1
+
+    return mutate
+
+
+@dataclass(frozen=True, eq=False)
+class StudySnapshot:
+    active: pd.DataFrame
+    frame: pd.DataFrame
+    targets: tuple[str, ...]
+    roles: tuple[tuple[str, ...], tuple[str, ...]]
+    columns: pd.Index
+    split: dict[str, Any] | None
+    revision: int
+
+    @classmethod
+    def capture(cls, state: dict[str, Any], active: pd.DataFrame) -> StudySnapshot:
+        """Capture the frame from which the caller will actually compute, under the study lock."""
+        targets = tuple(get_selected_targets(state, active))
+        projected = get_analysis_dataframe(state, active)
+        return cls(
+            active, projected, targets, _study_roles(state), projected.columns,
+            state.get("uap_split_lock"), state.study_revision if isinstance(state, _WorkspaceState) else 0,
+        )
+
+    def is_current(self, state: dict[str, Any]) -> bool:
+        """Check scope while holding the same lock through the publication writes."""
+        return (
+            (not isinstance(state, _WorkspaceState) or state.study_revision == self.revision)
+            and state.get("uap_df") is self.active and state.get("uap_split_lock") is self.split
+            and _study_roles(state) == self.roles
+            and self.columns.equals(get_analysis_dataframe(state, self.active).columns)
+        )
+
+
 def default_workspace_dict() -> dict[str, Any]:
     """Return a clean initial server-side workspace state dictionary."""
-    return {
+    return _WorkspaceState({
         "uap_df": None,
         "uap_raw_df": None,
         "uap_prev_df": None,
+        "uap_prev_column_roles": None,
         "uap_dataset_name": None,
         "uap_dataset_source": None,
         "uap_target": None,
@@ -236,7 +313,7 @@ def default_workspace_dict() -> dict[str, Any]:
         "uap_last_project_notice": None,
         "uap_experiment_runs": [],
         "uap_serving_engine": None,
-    }
+    })
 
 
 class ServerSessionRegistry:
@@ -431,6 +508,7 @@ def _invalidate_split_results(state: dict[str, Any]) -> None:
     _prune_scope_results(state, split_only=True)
 
 
+@_study_mutation
 def record_lineage(state: dict[str, Any], stage: str, action: str, details: str = "") -> None:
     """Append an auditable event to the session data-lineage log."""
     df: pd.DataFrame | None = state.get("uap_df")
@@ -446,6 +524,7 @@ def record_lineage(state: dict[str, Any], stage: str, action: str, details: str 
     )
 
 
+@_study_mutation
 def record_exclusion(
     state: dict[str, Any],
     *,
@@ -496,6 +575,7 @@ def get_audit_anomaly_dataframe(state: dict[str, Any], df: pd.DataFrame | None =
 _CLEANING_FIT_ATTR = "omniforge.cleaning_fit_positions"
 _AUDIT_COLUMNS_ATTR = "omniforge.audit_only_columns"
 _ENGINEERED_SOURCES_ATTR = "omniforge.engineered_feature_sources"
+_FEATURE_FIT_ATTR = "omniforge.feature_fit_positions"
 
 
 def set_audit_only_columns(df: pd.DataFrame, columns: list[str]) -> None:
@@ -544,15 +624,104 @@ def get_engineered_feature_names(frame: pd.DataFrame) -> list[str]:
     return [name for name in frame.attrs.get(_ENGINEERED_SOURCES_ATTR, {}) if name in frame.columns]
 
 
+def _source_ancestors(name: str, sources: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
+    """Walk both flattened and legacy immediate-parent graphs, including cycles."""
+    seen = {name}
+    ancestors: list[str] = []
+    pending = list(reversed(sources.get(name, ())))
+    while pending:
+        parent = pending.pop()
+        if parent not in seen:
+            seen.add(parent)
+            ancestors.append(parent)
+            pending.extend(reversed(sources.get(parent, ())))
+    return tuple(ancestors)
+
+
 def set_engineered_feature_sources(
     updated: pd.DataFrame, previous: pd.DataFrame, sources: dict[str, tuple[str, ...]],
 ) -> None:
     """Carry exact source ancestry through a Studio 05 materialization."""
     existing: dict[str, tuple[str, ...]] = previous.attrs.get(_ENGINEERED_SOURCES_ATTR, {})
-    ancestry = {name: parents for name, parents in existing.items() if name in updated.columns}
-    for name, parents in sources.items():
-        ancestry[name] = tuple(dict.fromkeys(root for parent in parents for root in (parent, *existing.get(parent, ()))))
-    updated.attrs[_ENGINEERED_SOURCES_ATTR] = ancestry
+    graph = {**existing, **sources}
+    updated.attrs[_ENGINEERED_SOURCES_ATTR] = {
+        name: _source_ancestors(name, graph) for name in graph if name in updated.columns
+    }
+
+
+def feature_fit_scopes(frame: pd.DataFrame) -> dict[str, list[int] | None]:
+    """Read per-column provenance; missing provenance on a known derivative is unknown."""
+    stored = frame.attrs.get(_FEATURE_FIT_ATTR)
+    scopes = stored if isinstance(stored, dict) else {}
+    return {
+        name: _locked_positions(scopes.get(name), len(frame))
+        for name in dict.fromkeys([*get_engineered_feature_names(frame), *scopes]) if name in frame.columns
+    }
+
+
+def _carry_feature_fit_scopes(
+    previous: pd.DataFrame, updated: pd.DataFrame, *, index_preserved: bool, renamed: dict[str, str] | None,
+    new_scopes: dict[str, list[int] | None] | None,
+) -> None:
+    names = renamed or {}
+    sources = updated.attrs.get(_ENGINEERED_SOURCES_ATTR, previous.attrs.get(_ENGINEERED_SOURCES_ATTR, {}))
+    if sources:
+        updated.attrs[_ENGINEERED_SOURCES_ATTR] = {
+            names.get(name, name): tuple(names.get(parent, parent) for parent in _source_ancestors(name, sources))
+            for name in sources
+            if (renamed is None or name in renamed) and names.get(name, name) in updated.columns
+        }
+    scopes = {**feature_fit_scopes(previous), **(new_scopes or {})}
+    if not scopes:
+        return
+    old_positions = None
+    if index_preserved and previous.index.is_unique and updated.index.is_unique:
+        candidate = previous.index.get_indexer(updated.index)
+        if (candidate >= 0).all():
+            old_positions = candidate
+    mapped: dict[str, list[int] | None] = {}
+    for old_name, scope in scopes.items():
+        # A complete rename map omits deleted fields, even when a surviving
+        # field now uses the deleted field's display label.
+        if renamed is not None and old_name not in renamed:
+            continue
+        name = names.get(old_name, old_name)
+        if name not in updated.columns:
+            continue
+        # Deleting an observation does not erase its effect on surviving values.
+        # Remap only when every fit observation is still identifiable.
+        if scope == []:
+            mapped[name] = []
+        elif scope is not None and old_positions is not None:
+            retained = np.flatnonzero(np.isin(old_positions, scope)).tolist()
+            mapped[name] = retained if len(retained) == len(scope) else None
+        else:
+            mapped[name] = None
+    updated.attrs[_FEATURE_FIT_ATTR] = mapped
+
+
+def incompatible_feature_fits(
+    frame: pd.DataFrame, training_positions: Iterable[int] | None, columns: Iterable[str] | None = None,
+) -> list[str]:
+    """Return learned or uncertified features outside the candidate fit cohort."""
+    training = set(training_positions) if training_positions is not None else set()
+    eligible = set(columns) if columns is not None else set(frame.columns)
+    return [
+        name for name, fitted in feature_fit_scopes(frame).items()
+        if name in eligible and (fitted is None or not training.issuperset(fitted))
+    ]
+
+
+def locked_feature_fit_exclusions(state: dict[str, Any], frame: pd.DataFrame) -> list[str]:
+    lock = state.get("uap_split_lock")
+    if not isinstance(lock, dict) or not lock.get("active"):
+        return []
+    train = _locked_positions(lock.get("train_indices"), len(frame))
+    row_id = lock.get("row_id_col")
+    if isinstance(row_id, str) and row_id in frame:
+        ids = _locked_row_id_sets(lock)
+        train = np.flatnonzero(frame[row_id].isin(ids[0])).tolist() if ids is not None else None
+    return incompatible_feature_fits(frame, train)
 
 
 def get_protected_engineered_columns(state: dict[str, Any], frame: pd.DataFrame) -> list[str]:
@@ -563,14 +732,14 @@ def get_protected_engineered_columns(state: dict[str, Any], frame: pd.DataFrame)
     lock = state.get("uap_split_lock")
     if isinstance(lock, dict) and lock.get("active"):
         protected.update(lock.get(key) for key in ("time_col", "group_col", "row_id_col"))
-    return [name for name, parents in sources.items() if name in frame.columns and protected.intersection(parents)]
+    return [name for name in sources if name in frame.columns and protected.intersection(_source_ancestors(name, sources))]
 
 
 def get_analysis_dataframe(state: dict[str, Any], df: pd.DataFrame | None = None) -> pd.DataFrame:
-    """Return the active DataFrame with user-excluded columns removed for tests & studies.
+    """Project the active dataset into the current analysis and Split Lock scope.
 
-    Excluded columns remain intact in ``state['uap_df']`` and ``state['uap_raw_df']`` so
-    exclusions are completely non-destructive and reversible at any time.
+    User exclusions, audit flags, control descendants and uncertified feature
+    fits stay in the active dataset; the projection does not mutate them.
     """
     active_df = df if df is not None else state.get("uap_df")
     if active_df is None:
@@ -579,6 +748,7 @@ def get_analysis_dataframe(state: dict[str, Any], df: pd.DataFrame | None = None
         set(get_excluded_columns(state, active_df))
         | set(get_audit_only_columns(state, active_df))
         | set(get_protected_engineered_columns(state, active_df))
+        | set(locked_feature_fit_exclusions(state, active_df))
     )
     if not excluded:
         return active_df
@@ -592,6 +762,7 @@ def get_study_df(state: dict[str, Any]) -> pd.DataFrame | None:
     return get_analysis_dataframe(state)
 
 
+@_study_mutation
 def set_excluded_columns(
     state: dict[str, Any],
     excluded_cols: list[str],
@@ -672,6 +843,7 @@ def run_format_audit(state: dict[str, Any], df: pd.DataFrame | None = None) -> d
         return None
 
 
+@_study_mutation
 def record_deleted_data(
     state: dict[str, Any],
     *,
@@ -758,7 +930,7 @@ def record_active_holdout(state: dict[str, Any]) -> None:
 
 
 def get_selected_targets(state: dict[str, Any], df: pd.DataFrame | None = None) -> list[str]:
-    """Return valid selected target column(s) present in ``df`` (respecting study exclusions)."""
+    """Resolve selected outcomes for a view without writing back to workspace roles."""
     active_df = df if df is not None else state.get("uap_df")
     if active_df is None or active_df.empty:
         return []
@@ -773,9 +945,14 @@ def get_selected_targets(state: dict[str, Any], df: pd.DataFrame | None = None) 
             valid = [single]
         else:
             valid = [included_cols[-1]]
-    state["uap_targets"] = valid
-    state["uap_target"] = valid[0]
     return valid
+
+
+def _sync_selected_targets(state: dict[str, Any], frame: pd.DataFrame) -> None:
+    """Normalize stored roles only during workspace transitions, never in readers."""
+    valid = get_selected_targets(state, frame)
+    state["uap_targets"] = valid
+    state["uap_target"] = valid[0] if valid else None
 
 
 def get_studio_tab(state: dict[str, Any], studio_code: str, default: str) -> str:
@@ -807,6 +984,7 @@ def request_studio_remount(state: dict[str, Any]) -> None:
     state["_uap_remount_studio"] = True
 
 
+@_study_mutation
 def set_selected_targets(state: dict[str, Any], targets: list[str], df: pd.DataFrame | None = None) -> list[str]:
     """Update selected target column(s) safely and un-exclude any newly selected target."""
     active_df = df if df is not None else state.get("uap_df")
@@ -855,6 +1033,7 @@ def _ensure_unique_str_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+@_study_mutation
 def load_new_dataset(
     state: dict[str, Any],
     df: pd.DataFrame,
@@ -870,6 +1049,7 @@ def load_new_dataset(
     state["uap_df"] = clean_df
     state["uap_raw_df"] = clean_df.copy()
     state["uap_prev_df"] = None
+    state["uap_prev_column_roles"] = None
     state["uap_dataset_name"] = name
     state["uap_dataset_source"] = source
     state["uap_excluded_columns"] = []
@@ -917,12 +1097,14 @@ def load_new_dataset(
     record_lineage(state, "Ingest", f"Loaded '{name}' from {source}", f"Shape: {len(clean_df):,} × {clean_df.shape[1]}{issue_note}")
 
 
+@_study_mutation
 def clear_workspace_dataset(state: dict[str, Any]) -> None:
     """Clear the active dataset and all downstream analysis artifacts cleanly."""
     prev_name = state.get("uap_dataset_name") or "dataset"
     state["uap_df"] = None
     state["uap_raw_df"] = None
     state["uap_prev_df"] = None
+    state["uap_prev_column_roles"] = None
     state["uap_dataset_name"] = None
     state["uap_dataset_source"] = None
     state["uap_target"] = None
@@ -1000,8 +1182,57 @@ def _check_cleaning_fit_scope(frame: pd.DataFrame, train: list[int]) -> None:
     training = set(train)
     if fitted is None or not training.issuperset(fitted) or coupled is None or not training.isdisjoint(coupled):
         raise DataValidationError(
-            "This Split Lock cannot certify the active cleaning fit. Restore the raw dataset, "
+            "The requested partition cannot certify the active cleaning fit. Restore the raw dataset, "
             "lock the intended split, then apply cleaning on its training rows."
+        )
+
+
+def verify_implicit_cleaning_fit_scope(frame: pd.DataFrame, training_rows: pd.Index) -> None:
+    """Check inherited fitted cleaning against the actual implicit training rows."""
+    if frame.attrs.get(_CLEANING_FIT_ATTR) in (None, []):
+        return
+    if not frame.index.is_unique or not training_rows.is_unique or not training_rows.isin(frame.index).all():
+        raise DataValidationError(
+            "The active cleaning fit cannot be mapped to the implicit training partition.",
+            suggestions=["Restore raw data, lock the intended split, and then clean on its training rows."],
+        )
+    _check_cleaning_fit_scope(frame, frame.index.get_indexer(training_rows).tolist())
+
+
+def verify_model_fit_scope(
+    frame: pd.DataFrame, columns: Iterable[str], training_rows: pd.Index | None, *,
+    nested: bool = False,
+) -> None:
+    """Validate actual fit identities or refuse an unbound nested preprocessing fit.
+
+    Callers without all inner fit identities must refit from raw inputs or refuse
+    a fitted materialization. A valid outer Split Lock is not such a proof.
+    """
+    if training_rows is not None:
+        verify_implicit_cleaning_fit_scope(frame, training_rows)
+    elif nested and frame.attrs.get(_CLEANING_FIT_ATTR) not in (None, []):
+        raise DataValidationError(
+            "Nested training cannot reuse the active cleaning fit.",
+            suggestions=["Use the raw dataset and move learned cleaning into the model's training folds."],
+        )
+    verify_feature_fit_scope(frame, columns, training_rows)
+
+
+def verify_feature_fit_scope(frame: pd.DataFrame, columns: Iterable[str], training_rows: pd.Index | None) -> None:
+    """Fail closed when any materialized feature has fit rows outside this cohort.
+
+    With no proven cohort (for example, a runner with multiple inner folds),
+    only row-local engineered inputs can be reused without refitting.
+    """
+    positions = None
+    if training_rows is not None and frame.index.is_unique and training_rows.is_unique:
+        mapped = frame.index.get_indexer(training_rows)
+        if (mapped >= 0).all():
+            positions = mapped
+    if incompatible_feature_fits(frame, positions, columns):
+        raise DataValidationError(
+            "The requested training partition cannot certify the active feature fit.",
+            suggestions=["Exclude fitted features or refit them from raw predictors within the requested training partition."],
         )
 
 
@@ -1009,7 +1240,7 @@ def _carry_cleaning_fit_scope(
     previous: pd.DataFrame, updated: pd.DataFrame, *, index_preserved: bool, fit_index: pd.Index | None,
     holdout_index: pd.Index | None,
 ) -> None:
-    """Track all surviving rows that contributed to any inherited statistical cleaning fit."""
+    """Track cleaning fit identities and refuse later mutations that erase them."""
     old_scope = previous.attrs.get(_CLEANING_FIT_ATTR)
     if old_scope in (None, []) and fit_index is None:
         updated.attrs[_CLEANING_FIT_ATTR] = []
@@ -1031,6 +1262,10 @@ def _carry_cleaning_fit_scope(
         updated.attrs[_CLEANING_FIT_ATTR] = "unknown"
         return
     fitted = previous.index.take(old_positions)
+    if not fitted.isin(updated.index).all():
+        # A later row deletion cannot unfit the statistics embedded in this frame.
+        updated.attrs[_CLEANING_FIT_ATTR] = "unknown"
+        return
     if fit_index is not None:
         fitted = fitted.union(fit_index, sort=False)
     positions = np.flatnonzero(updated.index.isin(fitted)).tolist()
@@ -1122,6 +1357,7 @@ def _realign_split_lock(
         return None
     result = dict(lock)
     result.update(train_indices=train_idx, test_indices=test_idx, n_train=len(train_idx), n_test=len(test_idx))
+    result["feature_fit_exclusions"] = incompatible_feature_fits(updated, train_idx)
     if has_row_ids:
         result["train_row_ids"] = updated[row_id_col].iloc[train_idx].tolist()
         result["test_row_ids"] = updated[row_id_col].iloc[test_idx].tolist()
@@ -1137,6 +1373,7 @@ def _realign_split_lock(
     return result
 
 
+@_study_mutation
 def update_active_dataset(
     state: dict[str, Any],
     new_df: pd.DataFrame,
@@ -1148,14 +1385,20 @@ def update_active_dataset(
     row_index_preserved: bool = False,
     cleaning_fit_index: pd.Index | None = None,
     cleaning_holdout_index: pd.Index | None = None,
+    renamed_columns: dict[str, str] | None = None,
+    new_feature_fit_scopes: dict[str, list[int] | None] | None = None,
 ) -> None:
     """Update the dataset with Undo, safe Split Lock realignment and stage-aware invalidation.
 
     Set ``row_index_preserved`` only for transformations known to keep each
     surviving row's original index label. Otherwise a lock without explicit
     row IDs is invalidated even if the new index happens to match the old one.
+    When renaming, pass the complete source-to-output map of surviving fields,
+    including unchanged fields. Without renaming, exact surviving names suffice.
     """
     previous = state.get("uap_df")
+    renamed = renamed_columns or {}
+    original_targets, original_exclusions = _study_roles(state)
     if isinstance(previous, pd.DataFrame):
         snapshot = previous.copy()
         set_audit_only_columns(snapshot, get_audit_only_columns(state, previous))
@@ -1166,16 +1409,28 @@ def update_active_dataset(
             previous, updated, index_preserved=row_index_preserved, fit_index=cleaning_fit_index,
             holdout_index=cleaning_holdout_index,
         )
+        _carry_feature_fit_scopes(
+            previous, updated, index_preserved=row_index_preserved, renamed=renamed_columns,
+            new_scopes=new_feature_fit_scopes,
+        )
     if _AUDIT_COLUMNS_ATTR not in updated.attrs:
         set_audit_only_columns(updated, get_audit_only_columns(state, previous))
     else:
         set_audit_only_columns(updated, get_audit_only_columns(state, updated))
     state["uap_df"] = updated
 
-    # Prune excluded columns if any were dropped by cleaning/feature selection
-    state["uap_excluded_columns"] = [
-        c for c in (state.get("uap_excluded_columns") or []) if c in updated.columns
-    ]
+    # Map surviving identities, not equal labels (a rename can reuse a
+    # removed column's label). Keep the mapping for signed Undo round-trips.
+    prior_columns = previous.columns if isinstance(previous, pd.DataFrame) else updated.columns
+    reverse_names = {
+        renamed.get(name, name): name for name in prior_columns
+        if (renamed_columns is None or name in renamed) and renamed.get(name, name) in updated.columns
+    }
+    forward_names = {old: new for new, old in reverse_names.items()}
+    state["uap_targets"] = [forward_names[c] for c in original_targets if c in forward_names]
+    primary = state.get("uap_target")
+    state["uap_target"] = forward_names.get(primary) if isinstance(primary, str) else None
+    state["uap_excluded_columns"] = [forward_names[c] for c in original_exclusions if c in forward_names]
 
     prev_lock = state.get("uap_split_lock")
     had_lock = isinstance(prev_lock, dict) and bool(prev_lock.get("active"))
@@ -1204,7 +1459,7 @@ def update_active_dataset(
         keep_keys.add("uap_s02_pre_feature_completed")
     saved_vals = {k: state.get(k) for k in keep_keys if k in state}
 
-    get_selected_targets(state, updated)
+    _sync_selected_targets(state, updated)
     _reset_downstream_state(state, keep_keys=keep_keys)
     for k, v in saved_vals.items():
         state[k] = v
@@ -1221,6 +1476,12 @@ def update_active_dataset(
         }
         state["uap_split_audit_report"] = state["uap_split_lock"]["audit_report"]
         record_lineage(state, "Split Lock", "Split Lock invalidated after dataset update", detail)
+    if isinstance(previous, pd.DataFrame):
+        state["uap_prev_column_roles"] = {
+            "reverse_names": reverse_names,
+            "before": [list(original_targets), list(original_exclusions)],
+            "after": [list(role) for role in _study_roles(state)],
+        }
     run_format_audit(state, updated)
     try:
         state["uap_intake_audit"] = InitialIntakeAuditor().audit(updated, target_col=state.get("uap_target"))
@@ -1231,17 +1492,28 @@ def update_active_dataset(
     record_lineage(state, stage, action, details)
 
 
+@_study_mutation
 def undo_last_dataset_change(state: dict[str, Any]) -> bool:
     """Revert the active dataset by one step."""
     prev = state.get("uap_prev_df")
     if prev is None:
         return False
+    prior_roles = state.get("uap_prev_column_roles")
+    if isinstance(prior_roles, dict):
+        before, after = prior_roles["before"], prior_roles["after"]
+        names = prior_roles["reverse_names"]
+        restored = [
+            original if list(current) == projected else [names[c] for c in current if c in names]
+            for original, projected, current in zip(before, after, _study_roles(state), strict=True)
+        ]
+        state["uap_targets"] = restored[0]
+        state["uap_target"] = restored[0][0] if restored[0] else None
+        state["uap_excluded_columns"] = [c for c in restored[1] if c not in restored[0]]
     state["uap_df"] = prev.copy()
     state["uap_prev_df"] = None
-    state["uap_excluded_columns"] = [
-        c for c in (state.get("uap_excluded_columns") or []) if c in state["uap_df"].columns
-    ]
-    get_selected_targets(state, state["uap_df"])
+    state["uap_prev_column_roles"] = None
+    state["uap_excluded_columns"] = [c for c in (state.get("uap_excluded_columns") or []) if c in prev.columns]
+    _sync_selected_targets(state, state["uap_df"])
     _reset_downstream_state(state)
     _prune_studio_results_for_stage(state, None)
     run_format_audit(state, state["uap_df"])
@@ -1255,12 +1527,14 @@ def undo_last_dataset_change(state: dict[str, Any]) -> bool:
     return True
 
 
+@_study_mutation
 def revert_to_raw_dataset(state: dict[str, Any]) -> bool:
     """Restore the untouched raw dataset originally ingested."""
     raw = state.get("uap_raw_df")
     if raw is None:
         return False
     state["uap_prev_df"] = state["uap_df"].copy() if state.get("uap_df") is not None else None
+    state["uap_prev_column_roles"] = None
     state["uap_df"] = raw.copy()
     state["uap_excluded_columns"] = []
     state["uap_exclusions"] = []
@@ -1274,7 +1548,7 @@ def revert_to_raw_dataset(state: dict[str, Any]) -> bool:
     state["uap_s02_anomaly_summary"] = None
     state["uap_s05_engineered"] = False
     state["uap_last_clean_diff"] = None
-    get_selected_targets(state, state["uap_df"])
+    _sync_selected_targets(state, state["uap_df"])
     _reset_downstream_state(state)
     _prune_studio_results_for_stage(state, None)
     run_format_audit(state, state["uap_df"])
@@ -1407,6 +1681,7 @@ def _infer_split_task(series: pd.Series) -> TaskType:
     return TaskType.BINARY_CLASSIFICATION if series.nunique(dropna=True) == 2 else TaskType.MULTICLASS_CLASSIFICATION
 
 
+@_study_mutation
 def lock_leakage_safe_split(
     state: dict[str, Any],
     df: pd.DataFrame,
@@ -1462,6 +1737,7 @@ def lock_leakage_safe_split(
         "audit_report": audit,
         "locked_at": datetime.now().strftime("%H:%M:%S"),
     }
+    lock_payload["feature_fit_exclusions"] = incompatible_feature_fits(df, res.train_indices)
     _invalidate_split_results(state)
     state["uap_split_lock"] = lock_payload
     state["uap_split_audit_report"] = lock_payload["audit_report"]
@@ -1476,6 +1752,7 @@ def lock_leakage_safe_split(
     return lock_payload
 
 
+@_study_mutation
 def clear_split_lock(state: dict[str, Any]) -> None:
     """Unlock the active Train/Test split and invalidate fits made under it."""
     lock = state.get("uap_split_lock")
@@ -1713,6 +1990,7 @@ def save_workspace_project_local(
     return path, manifest
 
 
+@_study_mutation
 def restore_workspace_project_bytes(
     state: dict[str, Any],
     raw_bytes: bytes,
@@ -1760,7 +2038,7 @@ def restore_workspace_project_bytes(
     if isinstance(state.get("uap_df"), pd.DataFrame):
         state.setdefault("uap_excluded_columns", [])
         state.setdefault("uap_deleted_records_log", [])
-        get_selected_targets(state, state["uap_df"])
+        _sync_selected_targets(state, state["uap_df"])
         frame = state["uap_df"]
         if _CLEANING_FIT_ATTR not in frame.attrs:
             get_active_split_frames(state, frame)  # Verify any legacy split itself before downgrading its cleaning provenance.

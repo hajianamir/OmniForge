@@ -17,7 +17,7 @@ from sklearn.feature_selection import (
     mutual_info_classif,
     mutual_info_regression,
 )
-from sklearn.linear_model import LassoCV, LogisticRegression
+from sklearn.linear_model import Lasso, LassoCV, LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
 from omniforge.core.exceptions import FeatureEngineeringError
@@ -103,6 +103,7 @@ class FeatureSelector:
         min_variance: float = 1e-8,
         corr_threshold: float = 0.95,
         random_seed: int = 42,
+        fixed_l1_alpha: float | None = None,
     ) -> None:
         raw_m = str(method).strip().lower()
         canonical = _METHOD_ALIASES.get(raw_m, raw_m)
@@ -119,6 +120,7 @@ class FeatureSelector:
         self.min_variance = min_variance
         self.corr_threshold = corr_threshold
         self.random_seed = random_seed
+        self.fixed_l1_alpha = fixed_l1_alpha
         self.selected_features_: list[str] = []
         self.scores_: dict[str, float] = {}
         self.col_medians_: dict[str, float] = {}
@@ -222,7 +224,11 @@ class FeatureSelector:
                 model.fit(arr_scaled, y_arr)
                 weights = np.mean(np.abs(model.coef_), axis=0)
             else:
-                model = LassoCV(cv=min(5, max(2, len(arr_scaled) // 5)), random_state=self.random_seed)
+                fixed_alpha = getattr(self, "fixed_l1_alpha", None)
+                model = (
+                    Lasso(alpha=fixed_alpha, random_state=self.random_seed) if fixed_alpha is not None
+                    else LassoCV(cv=min(5, max(2, len(arr_scaled) // 5)), random_state=self.random_seed)
+                )
                 model.fit(arr_scaled, y_arr)
                 weights = np.abs(model.coef_)
             scores = {c: float(w) for c, w in zip(all_cols, weights, strict=False)}

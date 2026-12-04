@@ -15,7 +15,7 @@ from omniforge.core.logging import get_logger
 from omniforge.eda.statistics import distance_correlation
 from omniforge.models.clustering.clusterer import ClusteringEngine
 from omniforge.models.mining.miner import subgroup_beam_search_report
-from omniforge.ui.state import get_analysis_dataframe, get_selected_targets, get_session_state
+from omniforge.ui.state import StudySnapshot, get_session_state, study_lock
 
 
 def _wb() -> Any:
@@ -65,11 +65,9 @@ def s02_advanced_mining(
     """Run Subgroup Beam Search, Bootstrap ARI Cluster Stability, and Distance Correlation."""
     sid = _wb()._sid(x_session_id)
     state = get_session_state(sid)
-    raw = state.get("uap_df")
-    if raw is None or len(raw) == 0:
-        raise HTTPException(status_code=400, detail="No active dataset in session. Ingest a dataset first.")
-    df = get_analysis_dataframe(state, raw)
-    targets = get_selected_targets(state, df)
+    with study_lock(state):
+        study = StudySnapshot.capture(state, _wb()._require_df(state))
+    df, targets = study.frame, list(study.targets)
     tgt = resolve_mining_target(targets, target_col)
     predictors = df.drop(columns=targets)
     if predictors.shape[1] == 0:
@@ -121,34 +119,33 @@ def s02_advanced_mining(
     else:
         component_status["distance_correlation"] = {"status": "completed"}
 
-    return wb_cache_and_respond(
-        state,
-        sid,
-        "s02_advanced_mining",
-        {
-            "target": tgt,
-            "component_status": component_status,
-            "analysis_scope": {
-                "source_rows": len(df),
-                "beam_search": {
-                    **beam,
-                    "target_numeric_rows": (
-                        beam.get("eligible_target_rows") if pd.api.types.is_numeric_dtype(df[tgt]) else 0
-                    ) if tgt is not None else None,
-                },
-                "clustering": {"complete_case_rows": complete_case_rows, "bootstrap_trials_requested": 15,
-                               "hopkins_sample_cap": 50, "hopkins_sampled_rows": hopkins.get("sample_size")},
-                "distance_correlation": {
-                    "eligible_numeric_predictors": len(numeric_features) if dcor_results else 0,
-                    "attempted_predictors": len(dcor_results),
-                    "evaluated_predictors": successful_pairs,
-                    "predictor_status": dcor_status, "predictor_cap": 6,
-                    "selection": "study column order; finite pairs per predictor (n)",
-                },
+    body = {
+        "target": tgt,
+        "component_status": component_status,
+        "analysis_scope": {
+            "source_rows": len(df),
+            "beam_search": {
+                **beam,
+                "target_numeric_rows": (
+                    beam.get("eligible_target_rows") if pd.api.types.is_numeric_dtype(df[tgt]) else 0
+                ) if tgt is not None else None,
             },
-            "beam_subgroups": subgroups,
-            "cluster_stability_ari": stability,
-            "hopkins_clustering_tendency": hopkins,
-            "distance_correlation": dcor_results,
-        }
-    )
+            "clustering": {"complete_case_rows": complete_case_rows, "bootstrap_trials_requested": 15,
+                           "hopkins_sample_cap": 50, "hopkins_sampled_rows": hopkins.get("sample_size")},
+            "distance_correlation": {
+                "eligible_numeric_predictors": len(numeric_features) if dcor_results else 0,
+                "attempted_predictors": len(dcor_results),
+                "evaluated_predictors": successful_pairs,
+                "predictor_status": dcor_status, "predictor_cap": 6,
+                "selection": "study column order; finite pairs per predictor (n)",
+            },
+        },
+        "beam_subgroups": subgroups,
+        "cluster_stability_ari": stability,
+        "hopkins_clustering_tendency": hopkins,
+        "distance_correlation": dcor_results,
+    }
+    with study_lock(state):
+        if not study.is_current(state):
+            raise HTTPException(status_code=409, detail="The study scope changed during advanced mining. Start a new run.")
+        return wb_cache_and_respond(state, sid, "s02_advanced_mining", body)

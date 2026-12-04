@@ -41,6 +41,7 @@ export const STUDIOS: StudioDef[] = [
 
 export interface SplitLockSummary {
   exact_duplicate_leak_count?: number | null;
+  feature_fit_exclusions?: string[];
   active: boolean;
   strategy: string;
   n_train: number;

@@ -428,12 +428,15 @@ class ForecastingEngine:
                 "Forecast and validation horizons and the embargo must leave at least two training observations.",
                 suggestions=["Choose a shorter horizon or embargo, or provide more history."],
             )
-        y_train, y_val = _causal_impute_split(raw_series.iloc[:train_end], raw_series.iloc[-val_h:])
+        raw_training = raw_series.iloc[:train_end]
+        y_train, y_val = _causal_impute_split(raw_training, raw_series.iloc[-val_h:])
+        observed_mase_history = raw_training.to_numpy(dtype=float, na_value=np.nan)
         assert y_val is not None
         n_observed = int(np.count_nonzero(np.isfinite(y_val)))
-        if len(y_train) < 2 or not n_observed:
+        n_training_observed = int(np.isfinite(observed_mase_history).sum())
+        if n_training_observed < 2 or not n_observed:
             raise ForecastingError(
-                "Forecast validation needs at least two usable training points and one observed validation outcome.",
+                "Forecast validation needs at least two observed training points and one observed validation outcome.",
                 suggestions=["Check the target column and adjust the validation horizon."],
             )
         full_causal_series, _ = _causal_impute_split(all_history, None)
@@ -472,7 +475,7 @@ class ForecastingEngine:
                         fc_val["yhat"].to_numpy(),
                         fc_val["yhat_lower"].to_numpy(),
                         fc_val["yhat_upper"].to_numpy(),
-                        y_train_ref=y_train,
+                        y_train_ref=observed_mase_history,
                         seasonal_period=self.seasonal_period,
                     )
                     interval = fc_val.attrs.get("native_interval")
@@ -494,7 +497,7 @@ class ForecastingEngine:
                         fc_val["yhat"].to_numpy(),
                         fc_val["yhat_lower"].to_numpy(),
                         fc_val["yhat_upper"].to_numpy(),
-                        y_train_ref=y_train,
+                        y_train_ref=observed_mase_history,
                         seasonal_period=self.seasonal_period,
                     )
                     leaderboard.append({
@@ -666,6 +669,8 @@ class ForecastingEngine:
                 "validation_missing": val_h - n_observed,
                 "validation_gap": self.gap,
                 "causal_imputation_verified": True,
+                "causal_imputation_policy": "trim_leading_then_forward_fill_within_training_window",
+                "causal_verification_scope": "engine_preprocessing_only",
                 "ensemble_variance_method": "law_of_total_variance_mixture",
                 "ensemble_interval_method": "approximate_normal_moment_bounds" if ensemble_fc is not None else None,
                 "champion_interval_calibration": calibration,
@@ -681,6 +686,9 @@ class ForecastingEngine:
                 "selection_scope": {
                     "training_end_position": train_end, "validation_start_position": len(raw_series) - val_h,
                     "validation_end_position": len(raw_series), "observed_outcomes": n_observed,
+                    "training_observed_outcomes": n_training_observed,
+                    "training_forward_filled_outcomes": len(y_train) - n_training_observed,
+                    "mase_reference": "observed_seasonal_pairs_at_original_lag",
                 },
                 "history": history,
                 "deep_comparison": comparison,

@@ -74,7 +74,8 @@ def test_evaluation_and_responsible_ai(classification_df: pd.DataFrame) -> None:
 
     rets = np.random.default_rng(0).normal(0.001, 0.01, size=100)
     signals = np.ones(100)
-    bt = BacktestingEngine.backtest_trading_signals(rets, signals)
+    prices = 100.0 * np.cumprod(1.0 + rets)
+    bt = BacktestingEngine.backtest_trading_signals(prices, signals)
     assert "sharpe_ratio" in bt
 
     card = ModelCardGenerator.build_model_card(model.metadata_, evaluation_metrics=metrics, fairness_report=fair)
@@ -104,7 +105,6 @@ def test_automl_hpo_nas_and_dag_pipeline(classification_df: pd.DataFrame) -> Non
         PipelineBuilder("integration_pipe")
         .add_step("quality", "quality")
         .add_step("split", "split", chain=True, config={"target_column": "target"})
-        .add_step("clean", "clean", chain=True)
         .add_step("automl", "automl", chain=True, config={"target_column": "target", "time_budget_seconds": 12.0})
         .add_step("evaluate", "evaluate", chain=True, config={"target_column": "target"})
         .build()
@@ -113,6 +113,19 @@ def test_automl_hpo_nas_and_dag_pipeline(classification_df: pd.DataFrame) -> Non
     assert "PipelineBuilder" in PipelineBuilder.export_python_code(dag)
     exec_res = PipelineExecutor().execute(dag, initial_artifacts={"data": classification_df})
     assert exec_res.status == "success"
+
+
+def test_declarative_automl_refuses_outer_fitted_preprocessing(classification_df: pd.DataFrame) -> None:
+    dag = (
+        PipelineBuilder("outer_only")
+        .add_step("split", "split", config={"target_column": "target"})
+        .add_step("clean", "clean", chain=True)
+        .add_step("automl", "automl", chain=True)
+        .build()
+    )
+    result = PipelineExecutor(fail_fast=False).execute(dag, initial_artifacts={"data": classification_df})
+    assert result.status != "success"
+    assert "outer training partition" in str(next(step.error for step in result.step_records if step.step_id == "automl"))
 
 
 def test_mlops_copilot_reporting_and_18_domains(

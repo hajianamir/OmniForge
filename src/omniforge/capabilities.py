@@ -117,16 +117,17 @@ STATISTICS = Pack(
 DATA_IO = Pack(
     id="data-io",
     title="Fast data connectors",
-    description="pyarrow (Parquet/Feather/ORC/Avro), duckdb, SQLAlchemy (SQL/PG/MySQL/MSSQL), lxml, fsspec.",
+    description="pyarrow (Parquet/Feather/ORC/Avro), duckdb, SQLAlchemy (SQL/PG/MySQL/MSSQL), lxml, fsspec, legacy XLS.",
     dists=(
         "pyarrow>=26.0.1",
         "duckdb>=2.0.0",
         "sqlalchemy>=2.1.8",
         "fsspec>=2026.9.0",
         "lxml>=6.1.3",
+        "python-calamine>=0.6.1",
     ),
-    imports=("pyarrow", "duckdb", "sqlalchemy", "fsspec", "lxml"),
-    unlocks="Parquet/ORC/Avro/XML ingestion, the demo SQL workspace, live SQL scoring in Studio 14.",
+    imports=("pyarrow", "duckdb", "sqlalchemy", "fsspec", "lxml", "python_calamine"),
+    unlocks="Parquet/ORC/Avro/XML/XLS ingestion, the demo SQL workspace, live SQL scoring in Studio 14.",
     approx_mb=200,
 )
 

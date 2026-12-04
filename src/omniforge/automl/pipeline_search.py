@@ -128,6 +128,7 @@ class AutoMLPipelineSearch:
         enable_ensembling: bool = True,
         include_deep: bool = True,
         split_strategy: SplitStrategyType = "auto",
+        strict_duplicates: bool = False,
         cv_folds: int = 3,
         group_col: str | None = None,
         time_col: str | None = None,
@@ -145,6 +146,7 @@ class AutoMLPipelineSearch:
         self.enable_ensembling = enable_ensembling
         self.include_deep = include_deep
         self.split_strategy: SplitStrategyType = split_strategy
+        self.strict_duplicates = strict_duplicates
         self.cv_folds = max(2, int(cv_folds))
         self.group_col = group_col
         self.time_col = time_col
@@ -367,6 +369,7 @@ class AutoMLPipelineSearch:
             time_col=eff_time_col,
             gap=self.gap,
             random_seed=self.random_seed,
+            strict_duplicates=self.strict_duplicates,
         )
         splitter = LeakageSafeSplitter(split_cfg)
         split_res = splitter.split(split_frame, target_col=target_tmp_col)
@@ -386,8 +389,8 @@ class AutoMLPipelineSearch:
             )
         if split_res.audit_report is not None and not split_res.audit_report.passed:
             raise AutoMLError(
-                "AutoML split failed its independence checks.",
-                suggestions=["Review the grouping and time columns for the selected split strategy."],
+                "AutoML split failed its independence checks. " + " ".join(split_res.audit_report.warnings),
+                suggestions=["Resolve cross-split duplicates or review the selected split controls, then retry."],
             )
         if is_clf and len(np.unique(y_arr[tr_idx])) < 2:
             raise AutoMLError(

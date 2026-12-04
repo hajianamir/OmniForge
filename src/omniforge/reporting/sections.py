@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -224,8 +225,10 @@ REPORT_PRESETS: dict[str, list[str]] = {
 def compute_raw_vs_processed_diff(
     raw_df: Any | None,
     active_df: Any | None,
+    *,
+    column_sources: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Compute an automatic forensic diff between raw ingested data and processed active data."""
+    """Compare raw and active data, using active-to-raw identities when supplied."""
     if raw_df is None or active_df is None:
         return {}
 
@@ -238,8 +241,14 @@ def compute_raw_vs_processed_diff(
     raw_rows, raw_cols = int(len(raw_df)), int(raw_df.shape[1])
     cur_rows, cur_cols = int(len(active_df)), int(active_df.shape[1])
     rows_delta = cur_rows - raw_rows
-    removed_cols = [str(c) for c in raw_df.columns if c not in active_df.columns]
-    added_cols = [str(c) for c in active_df.columns if c not in raw_df.columns]
+    paired_columns = (
+        {c: c for c in raw_df.columns if c in active_df.columns}
+        if column_sources is None else
+        {source: name for name, source in column_sources.items() if source in raw_df.columns and name in active_df.columns}
+    )
+    retained_columns = set(paired_columns.values())
+    removed_cols = [str(c) for c in raw_df.columns if c not in paired_columns]
+    added_cols = [str(c) for c in active_df.columns if c not in retained_columns]
     raw_missing = int(raw_df.isna().sum().sum())
     cur_missing = int(active_df.isna().sum().sum())
     raw_dups = int(raw_df.duplicated().sum())
@@ -250,10 +259,11 @@ def compute_raw_vs_processed_diff(
     shared_num = [
         c
         for c in raw_df.select_dtypes(include=[np.number]).columns
-        if c in active_df.columns and pd.api.types.is_numeric_dtype(active_df[c])
+        if c in paired_columns and pd.api.types.is_numeric_dtype(active_df[paired_columns[c]])
     ]
-    for col in shared_num[:25]:
-        r_ser = pd.to_numeric(raw_df[col], errors="coerce").dropna()
+    for source in shared_num[:25]:
+        col = paired_columns[source]
+        r_ser = pd.to_numeric(raw_df[source], errors="coerce").dropna()
         c_ser = pd.to_numeric(active_df[col], errors="coerce").dropna()
         if r_ser.empty or c_ser.empty:
             continue
@@ -282,6 +292,8 @@ def compute_raw_vs_processed_diff(
         "processed_columns": cur_cols,
         "removed_columns": removed_cols,
         "added_columns": added_cols,
+        **({"renamed_columns": {raw: active for raw, active in paired_columns.items() if raw != active}}
+           if column_sources is not None else {}),
         "raw_missing_cells": raw_missing,
         "processed_missing_cells": cur_missing,
         "missing_cells_resolved": max(0, raw_missing - cur_missing),

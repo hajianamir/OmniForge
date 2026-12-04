@@ -20,6 +20,7 @@ from omniforge.features.engineering import FeatureConfig, FeatureEngineeringPipe
 from omniforge.features.inference import WorkbenchInputPreprocessor
 from omniforge.pipelines.builder import PipelineBuilder
 from omniforge.pipelines.executor import PipelineExecutor
+from omniforge.ui.state import verify_model_fit_scope
 
 router = APIRouter(tags=["workbench-s10"])
 
@@ -53,7 +54,7 @@ class _DAGFoldTransform:
         self.transformers: list[DataCleaner | FeatureEngineeringPipeline] = []
         self.normalizer = WorkbenchInputPreprocessor(mode="raw")
 
-    def fit_transform(self, X: pd.DataFrame) -> pd.DataFrame:
+    def fit_transform(self, X: pd.DataFrame, y: np.ndarray) -> pd.DataFrame:
         frame = X
         self.transformers.clear()
         for stage in self.stages:
@@ -114,6 +115,10 @@ def s10_run_dag(
 
     locked_train, locked_test = _initial_split_frames(state, active_df, df, target)
     init_train, init_test = (part.loc[:, df.columns] for part in (locked_train, locked_test))
+    if "automl" in req.stages and not init_test.empty:
+        training_rows = init_train.index if locked_split else df.index.take(init_train.index.to_numpy(dtype=int))
+        verify_model_fit_scope(active_df, df.columns, training_rows)
+        verify_model_fit_scope(active_df, df.columns, None, nested=True)
     if "automl" in req.stages and init_test.empty:
         raise HTTPException(status_code=400, detail="Predictive pipelines require a separate holdout partition.")
     split_strategy = cast(SplitStrategyType, locked_split.get("strategy", "auto"))
@@ -148,7 +153,7 @@ def s10_run_dag(
                     tr_in = tr_in.assign(**{locked_time: active_df.loc[tr_in.index, locked_time]})
                     te_in = te_in.assign(**{locked_time: active_df.loc[te_in.index, locked_time]})
                 cleaner = _wb().DataCleaner(CleaningConfig(
-                    outlier_action="flag", time_column=locked_time, causal_time_series=bool(locked_time),
+                    outlier_action="flag", time_column=locked_time, causal_time_series=split_strategy == "time_series",
                     exclude_columns=list(dict.fromkeys(col for col in (target, locked_time) if col is not None)),
                 ))
                 if len(te_in) > 0:
@@ -285,7 +290,7 @@ def s10_run_dag(
         _wb().get_session_state(sid) is not state
         or state.get("uap_df") is not active_df
         or state.get("uap_split_lock") is not scope_lock
-        or (state.get("uap_targets") or []) != targets
+        or _wb().get_selected_targets(state, active_df) != targets
         or tuple(state.get("uap_excluded_columns") or ()) != scope_exclusions
     ):
         raise HTTPException(status_code=409, detail="The study changed during pipeline execution. Run the DAG again on the current study.")
