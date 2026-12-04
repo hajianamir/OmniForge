@@ -193,6 +193,8 @@ class LeakageSafeSplitter:
         requested_strategy = strategy
         allocation_warnings: list[str] = []
         all_pos = np.arange(n, dtype=int)
+        # Legacy NumPy/sklearn seeds are uint32; keep the validation draw in range.
+        validation_seed = (self.config.random_seed + 1) % (2**32)
 
         train_idx: np.ndarray
         val_idx = np.array([], dtype=int)
@@ -245,7 +247,7 @@ class LeakageSafeSplitter:
                         suggestions=["Reduce the test size or provide more groups; do not split the same group across partitions."],
                     )
                 rel_val = min(0.45, self.config.val_size / max(1.0 - self.config.test_size, 0.2))
-                gss_v = GroupShuffleSplit(n_splits=1, test_size=rel_val, random_state=self.config.random_seed + 1)
+                gss_v = GroupShuffleSplit(n_splits=1, test_size=rel_val, random_state=validation_seed)
                 sub_tr, sub_va = next(gss_v.split(train_idx, groups=groups[train_idx]))
                 val_idx = train_idx[sub_va]
                 train_idx = train_idx[sub_tr]
@@ -295,7 +297,7 @@ class LeakageSafeSplitter:
                     sub_strat = None
                     allocation_warnings.append("Validation stratification was infeasible; validation allocation was unstratified.")
                 sub_tr, sub_va = train_test_split(
-                    train_idx, test_size=rel_val, random_state=self.config.random_seed + 1, stratify=sub_strat
+                    train_idx, test_size=rel_val, random_state=validation_seed, stratify=sub_strat
                 )
                 train_idx = np.asarray(sub_tr, dtype=int)
                 val_idx = np.asarray(sub_va, dtype=int)
@@ -309,7 +311,7 @@ class LeakageSafeSplitter:
             test_idx = np.asarray(te_raw, dtype=int)
             if self.config.val_size > 0.0 and len(train_idx) >= 6:
                 rel_val = min(0.45, self.config.val_size / max(1.0 - self.config.test_size, 0.2))
-                sub_tr, sub_va = train_test_split(train_idx, test_size=rel_val, random_state=self.config.random_seed + 1)
+                sub_tr, sub_va = train_test_split(train_idx, test_size=rel_val, random_state=validation_seed)
                 train_idx = np.asarray(sub_tr, dtype=int)
                 val_idx = np.asarray(sub_va, dtype=int)
 

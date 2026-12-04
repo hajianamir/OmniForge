@@ -451,7 +451,8 @@ def create_app() -> FastAPI:
         X = df.drop(columns=[req.target_column])
         y = df[req.target_column]
         res = AutoMLPipelineSearch(
-            time_budget_seconds=req.time_budget_seconds, tune_trials=4, include_deep=True
+            time_budget_seconds=req.time_budget_seconds, tune_trials=4, include_deep=True,
+            random_seed=settings.random_seed,
         ).fit(X, y)
 
         reg, srv = _get_api_mlops(_principal)
@@ -492,7 +493,7 @@ def create_app() -> FastAPI:
         time_column = req.time_column
         if "time_column" not in req.model_fields_set and time_column not in df.columns:
             time_column = None
-        rep = ForecastingEngine(include_deep=False).forecast(
+        rep = ForecastingEngine(include_deep=False, random_seed=settings.random_seed).forecast(
             df,
             target_col=req.target_column,
             time_col=time_column,
