@@ -17,6 +17,58 @@ from omniforge.core.exceptions import CausalInferenceError
 ROOT = "/api/workbench"
 
 
+@pytest.mark.parametrize("instrument", ["constant", "conditional_duplicate", "conditionally_irrelevant"])
+def test_workbench_iv_rejects_unidentified_effects(instrument: str) -> None:
+    control, driver, unused = np.tile(
+        np.array([[-1, -1, -1], [-1, 1, 1], [1, -1, 1], [1, 1, -1]]), (25, 1),
+    ).T
+    treatment = 2 * control + driver
+    instruments = {"constant": np.ones(100), "conditional_duplicate": 7 + 3 * control,
+                   "conditionally_irrelevant": 2 * control + unused}
+    study = pd.DataFrame({"control": control, "treatment": treatment, "instrument": instruments[instrument],
+                          "outcome": 3 * treatment + control + np.random.default_rng(1).normal(size=100)})
+    with TestClient(create_app(), headers={"X-API-Key": get_api_key(), "X-Session-ID": uuid4().hex}) as client:
+        uploaded = client.post(
+            f"{ROOT}/s01/upload", files={"file": ("iv.csv", study.to_csv(index=False), "text/csv")},
+        )
+        assert uploaded.status_code == 200, uploaded.text
+        response = client.post(f"{ROOT}/s08/causal", json={
+            "method": "iv_2sls", "treatment_col": "treatment", "outcome_col": "outcome",
+            "confounders": ["control"], "instrument_col": "instrument",
+        })
+        assert response.status_code == 400, response.text
+        assert "unidentified" in response.json()["message"]
+        assert "s08_causal" not in client.get(f"{ROOT}/results").json()["results"]
+
+
+def test_iv_2sls_preserves_identified_effect_and_structural_hc1_across_instrument_units() -> None:
+    rng = np.random.default_rng(29)
+    control, instrument, endogeneity, noise = rng.normal(size=(4, 150))
+    treatment = 2 * instrument + 0.5 * control + endogeneity
+    outcome = 3 * treatment + 0.7 * control + endogeneity + (1 + np.abs(control)) * noise
+    intercept = np.ones_like(control)
+    design = np.column_stack((intercept, control, treatment))
+    instruments = np.column_stack((intercept, control, instrument))
+    projected_design = instruments @ np.linalg.lstsq(instruments, design, rcond=None)[0]
+    beta = np.linalg.lstsq(projected_design, outcome, rcond=None)[0]
+    structural_residuals = outcome - design @ beta
+    bread = np.linalg.inv(projected_design.T @ projected_design)
+    score = projected_design * structural_residuals[:, None]
+    cov = len(outcome) / (len(outcome) - design.shape[1]) * bread @ score.T @ score @ bread
+
+    for scale in (1.0, 1e-15, -1e12):
+        study = pd.DataFrame({"control": control, "redundant_control": 2 * control + 1,
+                              "instrument": instrument * scale, "treatment": treatment, "outcome": outcome})
+        result = CausalInferenceEngine().estimate_ate(
+            study, method="iv_2sls", treatment_col="treatment", outcome_col="outcome",
+            instrument_col="instrument", confounders=["control", "redundant_control"],
+        )
+        assert result.ate == pytest.approx(beta[-1], abs=5e-7)
+        assert result.std_error == pytest.approx(np.sqrt(cov[-1, -1]), abs=5e-7)
+        assert result.details["first_stage_fit"] == "estimated"
+        assert result.refutations["placebo_treatment"]["status"] == "unavailable"
+
+
 def _fixture() -> pd.DataFrame:
     rng = np.random.default_rng(19)
     n = 120

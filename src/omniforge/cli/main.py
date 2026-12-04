@@ -182,7 +182,8 @@ def cmd_drift(
     console.print(
         Panel.fit(
             f"Overall Drift Status: [bold]{rep.overall_status.value.upper()}[/bold]\n"
-            f"Drifted Features: {rep.drifted_feature_count}/{rep.total_features} ({rep.drifted_feature_ratio*100:.1f}%)\n"
+            f"Drifted Features: {rep.drifted_feature_count}/{rep.assessed_feature_count} ({rep.drifted_feature_ratio*100:.1f}%)\n"
+            f"Unavailable Features: {rep.unavailable_feature_count}\n"
             f"Recommendations: {'; '.join(rep.recommendations)}"
         )
     )
@@ -264,7 +265,8 @@ def cmd_monitor(
         rep = detector.detect(ref_df, cur_df)
         console.print(
             f"[cyan][Cycle {cycle}/{cycles}][/cyan] Drift Status: [bold]{rep.overall_status.value.upper()}[/bold] | "
-            f"Drifted Features: {rep.drifted_feature_count}/{rep.total_features}"
+            f"Drifted Features: {rep.drifted_feature_count}/{rep.assessed_feature_count} | "
+            f"Unavailable Features: {rep.unavailable_feature_count}"
         )
         if interval > 0 and cycle < cycles:
             time.sleep(interval)

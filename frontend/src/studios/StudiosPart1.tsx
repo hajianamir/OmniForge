@@ -31,6 +31,7 @@ import type {
   EngineerResponse,
   HypothesisResponse,
   IntakeAuditPayload,
+  MiningComponentStatus,
   MiningResponse,
   SelectionResponse,
   StateEnvelope,
@@ -47,6 +48,29 @@ export interface StudioProps {
   setStudioResult: (key: StudioResultKey, val: StudioPayload) => void;
   refreshCache: () => void;
   openHelp: (section?: HandbookSectionId) => void;
+}
+
+const miningComponentLabels: Record<string, string> = {
+  association_rules: 'Association rules',
+  subgroups: 'Subgroup discovery',
+  manifold: 'Manifold projection',
+  beam_subgroups: 'Subgroup beam search',
+  cluster_stability_ari: 'Cluster stability',
+  hopkins_clustering_tendency: 'Hopkins tendency',
+  distance_correlation: 'Distance correlation',
+};
+
+function MiningComponentFailures({ statuses, labels = miningComponentLabels }: {
+  statuses?: Record<string, MiningComponentStatus>;
+  labels?: Record<string, string>;
+}) {
+  return Object.entries(statuses ?? {}).flatMap(([key, entry]) =>
+    entry.status === 'failed' || entry.status === 'partial' ? [
+      <p className="alert alert-error" role="status" key={key}>
+        <strong>{labels[key] ?? key}</strong> · {entry.message}
+      </p>,
+    ] : [],
+  );
 }
 
 const EMPTY_SCATTER: ScatterPayload = { x: [], y: [], total_points: 0, rendered_points: 0, downsampled: false };
@@ -155,6 +179,7 @@ export const Studio01Data: React.FC<StudioProps & { sectionMode?: 'ingestion' | 
   const [cleanMode, setCleanMode] = useState<ExecutionMode>('auto');
   const [imputeNum, setImputeNum] = useState('median');
   const [imputeCat, setImputeCat] = useState('most_frequent');
+  const [rareCategoryThreshold, setRareCategoryThreshold] = useState(0);
   const [dropDups, setDropDups] = useState(true);
   const [outlierMethod, setOutlierMethod] = useState('iqr');
   const [outlierAction, setOutlierAction] = useState('flag');
@@ -312,6 +337,7 @@ export const Studio01Data: React.FC<StudioProps & { sectionMode?: 'ingestion' | 
         mode: useMode,
         impute_numeric: imputeNum,
         impute_categorical: imputeCat,
+        rare_category_threshold: useMode === 'custom' ? rareCategoryThreshold : 0,
         drop_duplicates: dropDups,
         handle_outliers: outlierAction,
         outlier_method: outlierMethod,
@@ -596,6 +622,14 @@ export const Studio01Data: React.FC<StudioProps & { sectionMode?: 'ingestion' | 
                     <option value="none">None</option>
                   </select>
                 </label>
+                <label className="field">Rare category threshold (%)
+                  <input type="number" min={0} max={50} step={0.1} value={rareCategoryThreshold * 100}
+                    onChange={(event) => {
+                      const percent = event.target.valueAsNumber;
+                      setRareCategoryThreshold(Number.isFinite(percent) ? Math.min(50, Math.max(0, percent)) / 100 : 0);
+                    }} />
+                  <small>0 disables grouping. Levels below this share of observed training values and unseen levels are grouped.</small>
+                </label>
                 <label className="field">Outlier Method
                   <select value={outlierMethod} onChange={(e) => setOutlierMethod(e.target.value)}>
                     <option value="iqr">IQR Fence</option>
@@ -672,6 +706,9 @@ export const Studio01Data: React.FC<StudioProps & { sectionMode?: 'ingestion' | 
                 <option value="percentage_points">Percentage points (25 means 25%)</option>
               </select>
             </label>
+          ))}
+          {Object.entries(cleanPreview?.cleaning_report?.rare_category_grouping ?? {}).map(([column, audit]) => (
+            <p key={column}>{column} · {audit.grouped_rows} values grouped as {audit.bucket}, including {audit.unseen_rows} unseen. Threshold {(audit.threshold * 100).toLocaleString()}% across {audit.training_observed_rows} observed training values.</p>
           ))}
           {cleanPreview?.cleaning_report?.outlier_policy && (
             <p>Outlier policy: {cleanPreview.cleaning_report.outlier_policy.method}, action {cleanPreview.cleaning_report.outlier_policy.action}{Object.entries(cleanPreview.cleaning_report.outlier_policy.parameters ?? {}).map(([key, value]) => `, ${key.replace(/_/g, ' ')} ${value}`)}.</p>
@@ -990,7 +1027,11 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
       });
       onSync(res.state);
       setStudioResult('s02_mining', res);
-      setMsg(`Data Mining completed (${(res.tasks_executed || []).join(', ')}).`);
+      const statuses = Object.values(res.component_status ?? {});
+      const failures = statuses.filter(({ status }) => status === 'failed').length;
+      setMsg(failures
+        ? `Data mining finished with ${failures} failed ${failures === 1 ? 'component' : 'components'}.`
+        : 'Data mining finished.');
     } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
   };
 
@@ -1291,6 +1332,8 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
             {advMineRes && (
               <div className="card" style={{ marginTop: 10 }}>
                 <div className="card-title"><span>Advanced Mining Diagnostics (Beam Search, Bootstrap ARI, dCor)</span></div>
+                <MiningComponentFailures statuses={advMineRes.component_status} />
+                <MiningComponentFailures statuses={advMineRes.analysis_scope?.distance_correlation?.predictor_status} labels={{}} />
                 {advMineRes.analysis_scope?.beam_search?.reason && <p>{advMineRes.analysis_scope.beam_search.reason}</p>}
                 <pre style={{ fontSize: 12, maxHeight: 220, overflow: 'auto', margin: 0 }}>{JSON.stringify(advMineRes, null, 2)}</pre>
               </div>
@@ -1300,7 +1343,8 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
           {mineRes && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               {mineRes.target && <p>Mining target: {mineRes.target}</p>}
-              {manifold?.error && <div className="alert alert-error">Manifold projection failed: {manifold.error}</div>}
+              <MiningComponentFailures statuses={mineRes.component_status} />
+              {manifold?.error && !mineRes.component_status?.manifold && <div className="alert alert-error">Manifold projection failed: {manifold.error}</div>}
               {manifold?.scatter && (
                 <div className="card">
                   <div className="card-title">
@@ -1312,14 +1356,14 @@ export const Studio02Clustering: React.FC<StudioProps> = ({ ws, onSync, bumpGrid
                   <CanvasScatter title={`2D ${String(manifold.method || 'Projection').toUpperCase()} Manifold Projection`} data={manifold.scatter} xLabel={manifold.x_label || 'Dim 1'} yLabel={manifold.y_label || 'Dim 2'} />
                 </div>
               )}
-              {mineRes.association_rules && (
+              {mineRes.association_rules && mineRes.component_status?.association_rules?.status !== 'failed' && (
                 <div className="card">
                   <div className="card-title">Apriori Association Rules ({mineRes.association_rules.rules?.length || 0} rules discovered)</div>
                   <p className="muted">Exploratory rules ranked by lift, confidence, and support. Statistical confirmation requires an independent validation cohort.</p>
                   <SimpleTable title="Association Rules (Antecedent → Consequent)" rows={mineRes.association_rules.rules || []} />
                 </div>
               )}
-              {mineRes.subgroups && (
+              {mineRes.subgroups && mineRes.component_status?.subgroups?.status !== 'failed' && (
                 <div className="card">
                   <div className="card-title">High-Contrast Subgroup Discovery ({mineRes.subgroups.subgroups?.length || 0} subgroups)</div>
                   {mineRes.subgroups.reason ? <p>{mineRes.subgroups.reason}</p> : mineRes.subgroups.metric_label && (

@@ -630,6 +630,43 @@ test('a failed manifold projection explains why no chart is available', async ({
   await expect(page.getByText('Manifold projection failed: not enough samples')).toBeVisible();
 });
 
+test('mining displays component failures alongside successful results', async ({ page }) => {
+  const backend = new MockWorkbench({});
+  await backend.install(page);
+  await page.route('**/api/workbench/s02/mining', route => route.fulfill({ json: {
+    state: { ...backend.state, cached_result_keys: ['s02_mining'] },
+    tasks_executed: ['association_rules', 'manifold'],
+    component_status: {
+      association_rules: { status: 'failed', message: 'Check predictor values and try again.' },
+      manifold: { status: 'completed' },
+    },
+    association_rules: { error: 'Check predictor values and try again.' },
+    manifold: { method: 'pca', scatter },
+  } }));
+  await page.route('**/api/workbench/s02/advanced_mining*', route => route.fulfill({ json: {
+    state: { ...backend.state, cached_result_keys: ['s02_mining', 's02_advanced_mining'] },
+    component_status: {
+      cluster_stability_ari: { status: 'failed', message: 'Check complete numeric rows and the requested cluster count.' },
+      distance_correlation: { status: 'partial', message: 'See the affected predictors.' },
+    },
+    analysis_scope: { distance_correlation: { predictor_status: {
+      x: { status: 'failed', message: 'Check the numeric predictor and target values.' },
+    } } },
+    hopkins_clustering_tendency: { hopkins: 0.4 },
+  } }));
+  await page.goto('/');
+  await openStudio(page, '02');
+  await page.getByRole('button', { name: /3\. Data Mining Lab/ }).click();
+  await page.getByRole('button', { name: /Execute Data Mining Suite/ }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Check predictor values and try again.' })).toBeVisible();
+  await expect(page.getByText('Manifold Embedding (PCA)')).toBeVisible();
+  await expect(page.getByText(/0 rules discovered/)).toHaveCount(0);
+  await page.getByRole('button', { name: 'Run Advanced Mining (Beam + ARI + dCor)' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Check complete numeric rows and the requested cluster count.' })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: 'Check the numeric predictor and target values.' })).toBeVisible();
+  await expect(page.locator('pre').filter({ hasText: '"hopkins": 0.4' })).toBeVisible();
+});
+
 test('forecast gaps and missing interval bounds are not plotted as fabricated zeros or bands', async ({ page }) => {
   const backend = new MockWorkbench({
     s08_forecast: {

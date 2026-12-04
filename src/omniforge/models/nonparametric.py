@@ -737,10 +737,11 @@ def _selection_score(y: np.ndarray, predictions: np.ndarray, classification: boo
     return _safe_r2(actual, prediction), float(root_mean_squared_error(actual, prediction))
 
 
-def _inner_validation(
+def prepare_nonparametric_tuning(
     X: pd.DataFrame, controls: pd.DataFrame, y: np.ndarray, *, config: SplitConfig,
     classification: bool, prepare_workbench_inputs: bool,
 ) -> _ValidationData | None:
+    """Fit a tuning input schema on the inner fit partition and apply it to validation."""
     if len(X) < 20:
         return None
     if config.strategy in ("group", "time_series"):
@@ -899,13 +900,13 @@ class NonParametricAnalyticalSuite:
         for tr_i, va_i in splits:
             X_tr, preprocessor = _fit_input_schema(X.iloc[tr_i], prepare_workbench_inputs)
             X_va = X.iloc[va_i] if preprocessor is None else preprocessor.transform(X.iloc[va_i])
-            inner = _inner_validation(
+            inner = prepare_nonparametric_tuning(
                 X.iloc[tr_i], controls.iloc[tr_i], y_arr[tr_i], config=config, classification=is_clf,
                 prepare_workbench_inputs=prepare_workbench_inputs,
             )
             fold_inputs.append((_ValidationData(X_tr, y_arr[tr_i], X_va, y_arr[va_i]), inner))
         X_fit, final_preprocessor = _fit_input_schema(X, prepare_workbench_inputs)
-        final_tuning = _inner_validation(
+        final_tuning = prepare_nonparametric_tuning(
             X, controls, y_arr, config=config, classification=is_clf,
             prepare_workbench_inputs=prepare_workbench_inputs,
         )

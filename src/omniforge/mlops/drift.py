@@ -17,12 +17,40 @@ from omniforge.core.types import DriftStatus
 logger = get_logger(__name__)
 
 
+class NumericDriftCoverage(BaseModel):
+    """Coverage of the finite numeric cohort used for drift comparisons."""
+
+    total: int
+    observed: int
+    missing_fraction: float | None
+    nonfinite_fraction: float | None = Field(
+        description="Fraction of all rows with infinite or unparseable nonmissing values."
+    )
+
+
+def _numeric_drift_cohort(series: pd.Series) -> tuple[np.ndarray, NumericDriftCoverage]:
+    missing = series.isna().to_numpy()
+    values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+    observed = values[np.isfinite(values)]
+    total = len(values)
+    missing_count = int(missing.sum())
+    return observed, NumericDriftCoverage(
+        total=total,
+        observed=len(observed),
+        missing_fraction=missing_count / total if total else None,
+        nonfinite_fraction=(total - len(observed) - missing_count) / total if total else None,
+    )
+
+
 class FeatureDriftResult(BaseModel):
     """Drift diagnostic metrics for an individual feature."""
 
     column: str
     dtype: str
     status: DriftStatus
+    reference_coverage: NumericDriftCoverage | None = None
+    current_coverage: NumericDriftCoverage | None = None
+    unavailable_reason: Literal["insufficient_finite_samples", "material_exclusion", "nonfinite_metric"] | None = None
     psi: float | None = None
     ks_statistic: float | None = None
     ks_p_value: float | None = None
@@ -36,8 +64,11 @@ class DriftReport(BaseModel):
 
     overall_status: DriftStatus
     drifted_feature_count: int
-    total_features: int
+    total_features: int = Field(description="Number of reported features, including unavailable assessments.")
     drifted_feature_ratio: float
+    assessed_feature_count: int = Field(default=0, description="Denominator for the drifted feature ratio.")
+    unavailable_feature_count: int = 0
+    max_numeric_excluded_fraction: float = 0.2
     features: list[FeatureDriftResult] = Field(default_factory=list)
     recommendations: list[str] = Field(default_factory=list)
     evaluated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -53,32 +84,55 @@ class DriftDetector:
         psi_critical: float = 0.25,
         ks_alpha: float = 0.05,
         n_bins: int = 10,
+        max_numeric_excluded_fraction: float = 0.2,
     ) -> None:
         self.psi_warning = psi_warning
         self.psi_critical = psi_critical
         self.ks_alpha = ks_alpha
         self.n_bins = max(4, int(n_bins))
+        if not 0 <= max_numeric_excluded_fraction < 1:
+            raise DataValidationError("max_numeric_excluded_fraction must be in [0, 1).")
+        self.max_numeric_excluded_fraction = max_numeric_excluded_fraction
 
     def detect(self, reference_df: pd.DataFrame, current_df: pd.DataFrame) -> DriftReport:
-        """Compare ``current_df`` against ``reference_df`` across all shared columns."""
+        """Compare shared columns. Numeric metrics use only finite observations.
+
+        A numeric assessment requires at least five finite values on each side
+        and an excluded fraction within the configured tolerance on both sides.
+        """
         shared_cols = [c for c in reference_df.columns if c in current_df.columns]
         feature_results: list[FeatureDriftResult] = []
 
         for col in shared_cols:
-            ref_s = reference_df[col].dropna()
-            cur_s = current_df[col].dropna()
-            if len(ref_s) < 5 or len(cur_s) < 5:
-                continue
-
+            ref_s, cur_s = reference_df[col], current_df[col]
             if pd.api.types.is_numeric_dtype(ref_s) and not pd.api.types.is_bool_dtype(ref_s):
-                r_vals = ref_s.astype(float).to_numpy()
-                c_vals = pd.to_numeric(cur_s, errors="coerce").dropna().to_numpy(dtype=float)
-                if len(c_vals) < 5:
+                r_vals, ref_coverage = _numeric_drift_cohort(ref_s)
+                c_vals, cur_coverage = _numeric_drift_cohort(cur_s)
+                feature = FeatureDriftResult(
+                    column=str(col),
+                    dtype=str(ref_s.dtype),
+                    status=DriftStatus.UNKNOWN,
+                    reference_coverage=ref_coverage,
+                    current_coverage=cur_coverage,
+                )
+                feature_results.append(feature)
+                if len(r_vals) < 5 or len(c_vals) < 5:
+                    feature.unavailable_reason = "insufficient_finite_samples"
                     continue
+                if any(
+                    (coverage.total - coverage.observed) / coverage.total > self.max_numeric_excluded_fraction
+                    for coverage in (ref_coverage, cur_coverage)
+                ):
+                    feature.unavailable_reason = "material_exclusion"
+                    continue
+
                 psi = self.compute_psi(r_vals, c_vals, n_bins=self.n_bins)
                 ks_res = stats.ks_2samp(r_vals, c_vals)
                 w_dist = float(stats.wasserstein_distance(r_vals, c_vals))
                 js_div = self._compute_js_numeric(r_vals, c_vals, n_bins=self.n_bins)
+                if not np.isfinite([psi, ks_res.statistic, ks_res.pvalue, w_dist, js_div]).all():
+                    feature.unavailable_reason = "nonfinite_metric"
+                    continue
 
                 if psi >= self.psi_critical:
                     status = DriftStatus.CRITICAL
@@ -87,19 +141,16 @@ class DriftDetector:
                 else:
                     status = DriftStatus.HEALTHY
 
-                feature_results.append(
-                    FeatureDriftResult(
-                        column=str(col),
-                        dtype=str(ref_s.dtype),
-                        status=status,
-                        psi=round(psi, 6),
-                        ks_statistic=round(float(ks_res.statistic), 6),
-                        ks_p_value=round(float(ks_res.pvalue), 6),
-                        wasserstein_distance=round(w_dist, 6),
-                        js_divergence=round(js_div, 6),
-                    )
-                )
+                feature.status = status
+                feature.psi = round(psi, 6)
+                feature.ks_statistic = round(float(ks_res.statistic), 6)
+                feature.ks_p_value = round(float(ks_res.pvalue), 6)
+                feature.wasserstein_distance = round(w_dist, 6)
+                feature.js_divergence = round(js_div, 6)
             else:
+                ref_s, cur_s = ref_s.dropna(), cur_s.dropna()
+                if len(ref_s) < 5 or len(cur_s) < 5:
+                    continue
                 r_raw = ref_s.astype(str).value_counts()
                 c_raw = cur_s.astype(str).value_counts()
                 cats = sorted(set(r_raw.index) | set(c_raw.index))
@@ -146,22 +197,30 @@ class DriftDetector:
                     )
                 )
 
-        drifted = [f for f in feature_results if f.status != DriftStatus.HEALTHY]
+        unavailable = [f for f in feature_results if f.status == DriftStatus.UNKNOWN]
+        drifted = [f for f in feature_results if f.status in (DriftStatus.WARNING, DriftStatus.CRITICAL)]
         critical = [f for f in feature_results if f.status == DriftStatus.CRITICAL]
-        total = max(len(feature_results), 1)
-        ratio = len(drifted) / total
+        assessed_count = len(feature_results) - len(unavailable)
+        ratio = len(drifted) / max(assessed_count, 1)
 
-        if len(feature_results) == 0:
+        if assessed_count == 0:
             overall = DriftStatus.UNKNOWN
         elif critical or ratio >= 0.4:
             overall = DriftStatus.CRITICAL
         elif drifted:
             overall = DriftStatus.WARNING
+        elif unavailable:
+            overall = DriftStatus.UNKNOWN
         else:
             overall = DriftStatus.HEALTHY
 
         recs: list[str] = []
-        if overall == DriftStatus.UNKNOWN:
+        if unavailable:
+            recs.append(
+                f"Numeric drift unavailable for {[f.column for f in unavailable]}. "
+                "Review finite coverage and the reason for each feature."
+            )
+        if overall == DriftStatus.UNKNOWN and not unavailable:
             recs.append("Insufficient shared columns or valid samples (>= 5) to evaluate drift.")
         elif overall == DriftStatus.CRITICAL:
             recs.append(
@@ -169,7 +228,7 @@ class DriftDetector:
             )
         elif overall == DriftStatus.WARNING:
             recs.append("Moderate distribution shift detected. Increase monitoring frequency and inspect upstream feeds.")
-        else:
+        elif overall == DriftStatus.HEALTHY:
             recs.append("No statistically material distribution drift detected.")
 
         logger.info("drift_evaluated", status=overall.value, drifted=len(drifted), total=len(feature_results))
@@ -177,6 +236,9 @@ class DriftDetector:
             overall_status=overall,
             drifted_feature_count=len(drifted),
             total_features=len(feature_results),
+            assessed_feature_count=assessed_count,
+            unavailable_feature_count=len(unavailable),
+            max_numeric_excluded_fraction=self.max_numeric_excluded_fraction,
             drifted_feature_ratio=round(ratio, 4),
             features=feature_results,
             recommendations=recs,
@@ -188,13 +250,13 @@ class DriftDetector:
         current: np.ndarray,
         n_bins: int = 10,
     ) -> float:
-        """Compute Lin (1991) base-2 Jensen-Shannon Divergence in ``[0, 1]`` using outlier-resilient quantile bins."""
+        """Compute Lin (1991) base-2 Jensen-Shannon Divergence in ``[0, 1]`` using quantile bins. An empty finite cohort yields NaN."""
         ref = np.asarray(reference, dtype=float).ravel()
         cur = np.asarray(current, dtype=float).ravel()
         ref = ref[np.isfinite(ref)]
         cur = cur[np.isfinite(cur)]
         if len(ref) == 0 or len(cur) == 0:
-            return 0.0
+            return float("nan")
         combined = np.concatenate([ref, cur])
         quantiles = np.linspace(0.0, 1.0, max(2, int(n_bins)) + 1)
         edges = np.unique(np.quantile(combined, quantiles))
@@ -219,13 +281,13 @@ class DriftDetector:
 
     @staticmethod
     def compute_psi(reference: np.ndarray, current: np.ndarray, n_bins: int = 10) -> float:
-        """Compute Population Stability Index (PSI) with open outer bins, binary/constant support, and renormalized probabilities."""
+        """Compute Population Stability Index (PSI) with open outer bins, binary/constant support, and normalized probabilities. An empty finite cohort yields NaN."""
         ref = np.asarray(reference, dtype=float).ravel()
         cur = np.asarray(current, dtype=float).ravel()
         ref = ref[np.isfinite(ref)]
         cur = cur[np.isfinite(cur)]
         if len(ref) == 0 or len(cur) == 0:
-            return 0.0
+            return float("nan")
 
         uniq_ref = np.unique(ref)
         if len(uniq_ref) == 1:

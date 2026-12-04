@@ -13,7 +13,7 @@ from sklearn.model_selection import TimeSeriesSplit
 from omniforge.core.carbon import CarbonTracker
 from omniforge.core.exceptions import DataValidationError, ForecastingError
 from omniforge.core.logging import get_logger
-from omniforge.core.numeric_metrics import symmetric_mean_absolute_percentage_error
+from omniforge.core.numeric_metrics import seasonal_mean_absolute_scaled_error, symmetric_mean_absolute_percentage_error
 from omniforge.core.types import CarbonReport
 from omniforge.data.temporal import resolve_temporal_axis
 from omniforge.evaluation.robustness import split_conformal_quantile
@@ -63,11 +63,10 @@ def _forecast_metrics(
     mae = float(np.mean(np.abs(yt - yp)))
     smape = symmetric_mean_absolute_percentage_error(yt, yp)
     res: dict[str, float] = {"rmse": round(rmse, 6), "mae": round(mae, 6), "smape": smape}
-    if y_train_ref is not None and len(y_train_ref) > seasonal_period:
-        naive_diffs = np.abs(y_train_ref[seasonal_period:] - y_train_ref[:-seasonal_period])
-        scale = float(np.mean(naive_diffs)) if len(naive_diffs) > 0 else 0.0
-        if scale > 1e-9:
-            res["mase"] = round(mae / scale, 6)
+    if y_train_ref is not None:
+        mase = seasonal_mean_absolute_scaled_error(mae, y_train_ref, seasonal_period)
+        if np.isfinite(mase):
+            res["mase"] = round(mase, 6)
     if y_lo is not None and y_hi is not None:
         lo = np.asarray(y_lo, dtype=float).ravel()[observed]
         hi = np.asarray(y_hi, dtype=float).ravel()[observed]

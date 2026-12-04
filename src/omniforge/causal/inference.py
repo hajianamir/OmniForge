@@ -561,48 +561,7 @@ class CausalInferenceEngine:
         if method == "iv_2sls":
             if Z is None:
                 raise CausalInferenceError("Method 'iv_2sls' requires 'instrument_col'.")
-            n = len(X)
-            # First stage: restricted T ~ [1, X] vs unrestricted T ~ [1, X, Z]
-            X_r = np.column_stack([np.ones(n), X])
-            X_u = np.column_stack([np.ones(n), X, Z])
-            beta1_r, *_ = np.linalg.lstsq(X_r, T, rcond=None)
-            beta1_u, *_ = np.linalg.lstsq(X_u, T, rcond=None)
-            rss_r = float(np.sum((T - X_r @ beta1_r) ** 2))
-            rss_u = float(np.sum((T - X_u @ beta1_u) ** 2))
-            k_u = X_u.shape[1]
-            df_denom = max(n - k_u, 1)
-            q_excl = 1  # single excluded instrument
-            partial_r2 = max(0.0, (rss_r - rss_u) / max(rss_r, 1e-12))
-            partial_f = max(0.0, ((rss_r - rss_u) / float(q_excl)) / max(rss_u / float(df_denom), 1e-12))
-
-            # Second stage using first-stage fitted T_hat
-            t_hat = X_u @ beta1_u
-            W_hat = np.column_stack([np.ones(n), X, t_hat])
-            W_actual = np.column_stack([np.ones(n), X, T])
-            beta2, *_ = np.linalg.lstsq(W_hat, Y, rcond=None)
-            # Structural residuals MUST use actual T (not t_hat) for valid 2SLS variance!
-            u_struct = Y - W_actual @ beta2
-            k_2 = W_hat.shape[1]
-            wtw_inv = np.linalg.pinv(W_hat.T @ W_hat)
-            meat = (W_hat * (u_struct**2)[:, None]).T @ W_hat
-            dof_adj = float(n) / max(float(n - k_2), 1.0)
-            vcov_hc1 = dof_adj * (wtw_inv @ meat @ wtw_inv)
-            se_2sls = float(np.sqrt(max(float(vcov_hc1[-1, -1]), 0.0)))
-
-            # Stock & Yogo (2005) critical value for 10% maximal IV Wald size distortion (1 instrument) = 16.38
-            return (
-                float(beta2[-1]),
-                None,
-                {
-                    "first_stage_partial_f": round(partial_f, 4),
-                    "first_stage_partial_r2": round(partial_r2, 4),
-                    "first_stage_r2_instrument": round(partial_r2, 4),
-                    "stock_yogo_10pct_cv": 16.38,
-                    "weak_instrument_warning": bool(partial_f < 16.38),
-                    "se_method": "2sls_structural_hc1",
-                },
-                se_2sls,
-            )
+            return self._estimate_iv_2sls(X, T, Y, Z)
 
         if method == "s_learner":
             reg = RandomForestRegressor(n_estimators=80, max_depth=6, random_state=self.random_seed)
@@ -677,6 +636,89 @@ class CausalInferenceEngine:
             eif_se,
         )
 
+    @staticmethod
+    def _estimate_iv_2sls(
+        X: np.ndarray, T: np.ndarray, Y: np.ndarray, Z: np.ndarray,
+    ) -> tuple[float, None, dict[str, Any], float]:
+        """Solve the just-identified 2SLS equation after projecting out the intercept and controls."""
+        n = len(T)
+        # Standardize the design before checking its rank so changing units does
+        # not turn a redundant instrument into a numerically independent one.
+        controls = np.column_stack((np.ones(n), X))
+        scales = np.max(np.abs(controls), axis=0)
+        controls = controls / np.where(scales > 0, scales, 1.0)
+        controls[:, 1:] -= controls[:, 1:].mean(axis=0)
+        norms = np.linalg.norm(controls, axis=0)
+        controls /= np.where(norms > 0, norms, 1.0)
+        u, singular_values, _ = np.linalg.svd(controls, full_matrices=False)
+        tolerance = np.finfo(float).eps * max(controls.shape)
+        basis = u[:, singular_values > tolerance * singular_values[0]]
+        residual_dof = n - basis.shape[1] - 1
+        if residual_dof < 1:
+            raise CausalInferenceError(
+                "IV-2SLS requires positive residual degrees of freedom after adjustment.",
+                suggestions=["Use fewer adjustment columns or provide more complete observations."],
+            )
+
+        def residualize(vector: np.ndarray) -> np.ndarray:
+            return np.asarray(vector - basis @ (basis.T @ vector), dtype=float)
+
+        instrument_scale = float(np.max(np.abs(Z)))
+        z = Z / instrument_scale if instrument_scale else Z
+        z = z - z.mean()
+        z_residual = residualize(z)
+        z_norm = float(np.linalg.norm(z_residual))
+        if z_norm <= tolerance * np.linalg.norm(z):
+            raise CausalInferenceError(
+                "IV-2SLS is unidentified: the instrument has no independent variation after adjustment.",
+                suggestions=["Choose an instrument that varies independently of the specified adjustment columns."],
+            )
+        z_unit = z_residual / z_norm
+
+        treatment_scale = float(np.max(np.abs(T))) or 1.0
+        t = T / treatment_scale
+        t = t - t.mean()
+        t_residual = residualize(t)
+        t_norm = float(np.linalg.norm(t_residual))
+        first_stage = float(z_unit @ t_residual)
+        if t_norm <= tolerance * np.linalg.norm(t) or abs(first_stage) <= tolerance * t_norm:
+            raise CausalInferenceError(
+                "IV-2SLS is unidentified: the instrument does not explain treatment variation after adjustment.",
+                suggestions=["Choose an instrument with a measurable conditional association with treatment."],
+            )
+
+        first_stage_error = float(np.linalg.norm(t_residual - first_stage * z_unit))
+        perfect_first_stage = first_stage_error <= tolerance * t_norm
+        partial_r2 = min((first_stage / t_norm) ** 2, 1.0)
+        partial_f = None if perfect_first_stage else (first_stage / first_stage_error) ** 2 * residual_dof
+
+        outcome_scale = float(np.max(np.abs(Y))) or 1.0
+        y = Y / outcome_scale
+        y_residual = residualize(y - y.mean())
+        standardized_effect = float(z_unit @ y_residual) / first_stage
+        # The HC1 sandwich uses structural residuals with actual treatment.
+        structural_residuals = y_residual - standardized_effect * t_residual
+        standardized_se = float(np.sqrt(n / residual_dof) * np.linalg.norm(z_unit * structural_residuals)) / abs(first_stage)
+        scale_ratio = outcome_scale / treatment_scale
+        se = standardized_se * scale_ratio
+        effect = standardized_effect * scale_ratio
+        if not np.isfinite([effect, se]).all():
+            raise CausalInferenceError(
+                "IV-2SLS produced a non-finite effect or standard error.",
+                suggestions=["Check the numerical scale and conditional relevance of the instrument."],
+            )
+
+        # Stock–Yogo (2005) benchmark for one excluded instrument and one endogenous regressor.
+        return effect, None, {
+            "first_stage_partial_f": round(partial_f, 4) if partial_f is not None else None,
+            "first_stage_partial_r2": round(partial_r2, 4),
+            "first_stage_r2_instrument": round(partial_r2, 4),
+            "first_stage_fit": "perfect" if perfect_first_stage else "estimated",
+            "stock_yogo_10pct_cv": 16.38,
+            "weak_instrument_warning": partial_f is not None and partial_f < 16.38,
+            "se_method": "2sls_structural_hc1",
+        }, se
+
     def _fit_propensity_with_raw(
         self, X: np.ndarray, T: np.ndarray, X_eval: np.ndarray | None = None
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -707,13 +749,27 @@ class CausalInferenceEngine:
         original_se: float,
     ) -> dict[str, Any]:
         rng = np.random.default_rng(self.random_seed + 101)
-        # 1. Placebo treatment test (permuted treatment should give ATE ~ 0)
+        def estimate(
+            controls: np.ndarray, treatment: np.ndarray, outcome: np.ndarray, instrument: np.ndarray | None,
+        ) -> float | dict[str, Any]:
+            try:
+                effect, _, _, _ = self._dispatch_estimator(method, controls, treatment, outcome, instrument)
+            except CausalInferenceError as exc:
+                if method != "iv_2sls":
+                    raise
+                return {"status": "unavailable", "reason": exc.message}
+            return effect
+
+        # Treatment permutation destroys the identifying first stage of IV-2SLS.
         T_placebo = rng.permutation(T)
-        placebo_ate, _, _, _ = self._dispatch_estimator(method, X, T_placebo, Y, Z)
+        placebo_ate = (
+            {"status": "unavailable", "reason": "Permuting treatment breaks the instrument–treatment relationship."}
+            if method == "iv_2sls" else estimate(X, T_placebo, Y, Z)
+        )
 
         # 2. Random common cause (adding noise confounder should not materially shift ATE)
         X_aug = np.column_stack([X, rng.normal(0.0, 1.0, size=len(X))])
-        rcc_ate, _, _, _ = self._dispatch_estimator(method, X_aug, T, Y, Z)
+        rcc_ate = estimate(X_aug, T, Y, Z)
 
         # 3. 80% data subset stability check (preserve >=2 per arm for binary-treatment estimators)
         sub_size = max(4, int(len(Y) * 0.8))
@@ -723,9 +779,7 @@ class CausalInferenceEngine:
                 if int(np.sum(T[sub_idx] == 1)) >= 2 and int(np.sum(T[sub_idx] == 0)) >= 2:
                     break
                 sub_idx = rng.choice(len(Y), size=sub_size, replace=False)
-        sub_ate, _, _, _ = self._dispatch_estimator(
-            method, X[sub_idx], T[sub_idx], Y[sub_idx], Z[sub_idx] if Z is not None else None
-        )
+        sub_ate = estimate(X[sub_idx], T[sub_idx], Y[sub_idx], Z[sub_idx] if Z is not None else None)
 
         # Sensitivity diagnostics, not hypothesis tests. Both the relative
         # term and the uncertainty floor scale with the outcome's units.
@@ -733,7 +787,9 @@ class CausalInferenceEngine:
         scale = original_se if se_available else float(np.std(Y, ddof=1) / np.sqrt(len(Y)))
         scale_basis = "ate_standard_error" if se_available else "outcome_sd_over_sqrt_n"
 
-        def assess(estimate: float, reference: float, relative: float, se_multiplier: float) -> dict[str, Any]:
+        def assess(estimate: float | dict[str, Any], reference: float, relative: float, se_multiplier: float) -> dict[str, Any]:
+            if isinstance(estimate, dict):
+                return estimate
             tolerance = max(abs(original_ate) * relative, se_multiplier * scale)
             return {
                 "estimated_ate": round(float(estimate), 6),

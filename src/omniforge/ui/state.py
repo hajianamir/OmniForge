@@ -493,6 +493,7 @@ def get_audit_anomaly_dataframe(state: dict[str, Any], df: pd.DataFrame | None =
     return get_analysis_dataframe(state, df)
 
 
+_CLEANING_FIT_ATTR = "omniforge.cleaning_fit_positions"
 _AUDIT_COLUMNS_ATTR = "omniforge.audit_only_columns"
 _ENGINEERED_SOURCES_ATTR = "omniforge.engineered_feature_sources"
 
@@ -864,6 +865,7 @@ def load_new_dataset(
 ) -> None:
     """Store a newly ingested DataFrame, snapshot raw copy, run format audit, and clear stale caches."""
     clean_df = _ensure_unique_str_columns(df.copy())
+    clean_df.attrs[_CLEANING_FIT_ATTR] = []
     set_audit_only_columns(clean_df, [])
     state["uap_df"] = clean_df
     state["uap_raw_df"] = clean_df.copy()
@@ -987,7 +989,63 @@ def _reject_failed_split_audit(audit: dict[str, Any]) -> None:
     )
 
 
+def _check_cleaning_fit_scope(frame: pd.DataFrame, train: list[int]) -> None:
+    scope = frame.attrs.get(_CLEANING_FIT_ATTR)
+    if scope is None:
+        return
+    positions = scope.get("fit") if isinstance(scope, dict) else scope
+    historical_holdout = scope.get("holdout", []) if isinstance(scope, dict) else []
+    fitted = _locked_positions(positions, len(frame))
+    coupled = _locked_positions(historical_holdout, len(frame))
+    training = set(train)
+    if fitted is None or not training.issuperset(fitted) or coupled is None or not training.isdisjoint(coupled):
+        raise DataValidationError(
+            "This Split Lock cannot certify the active cleaning fit. Restore the raw dataset, "
+            "lock the intended split, then apply cleaning on its training rows."
+        )
+
+
+def _carry_cleaning_fit_scope(
+    previous: pd.DataFrame, updated: pd.DataFrame, *, index_preserved: bool, fit_index: pd.Index | None,
+    holdout_index: pd.Index | None,
+) -> None:
+    """Track all surviving rows that contributed to any inherited statistical cleaning fit."""
+    old_scope = previous.attrs.get(_CLEANING_FIT_ATTR)
+    if old_scope in (None, []) and fit_index is None:
+        updated.attrs[_CLEANING_FIT_ATTR] = []
+        return
+    if old_scope == "unknown" or not index_preserved or not previous.index.is_unique or not updated.index.is_unique:
+        updated.attrs[_CLEANING_FIT_ATTR] = "unknown"
+        return
+    if not updated.index.isin(previous.index).all():
+        updated.attrs[_CLEANING_FIT_ATTR] = "unknown"
+        return
+    if old_scope == "all":
+        updated.attrs[_CLEANING_FIT_ATTR] = "all"
+        return
+    prior_fit = old_scope.get("fit") if isinstance(old_scope, dict) else old_scope or []
+    prior_holdout = old_scope.get("holdout", []) if isinstance(old_scope, dict) else []
+    old_positions = _locked_positions(prior_fit, len(previous))
+    old_holdout = _locked_positions(prior_holdout, len(previous))
+    if old_positions is None or old_holdout is None:
+        updated.attrs[_CLEANING_FIT_ATTR] = "unknown"
+        return
+    fitted = previous.index.take(old_positions)
+    if fit_index is not None:
+        fitted = fitted.union(fit_index, sort=False)
+    positions = np.flatnonzero(updated.index.isin(fitted)).tolist()
+    heldout = previous.index.take(old_holdout)
+    if holdout_index is not None:
+        heldout = heldout.union(holdout_index, sort=False)
+    holdout_positions = np.flatnonzero(updated.index.isin(heldout)).tolist()
+    if holdout_positions:
+        updated.attrs[_CLEANING_FIT_ATTR] = {"fit": positions, "holdout": holdout_positions}
+    else:
+        updated.attrs[_CLEANING_FIT_ATTR] = "all" if len(positions) == len(updated) else positions
+
+
 def _verify_locked_partitions(lock: dict[str, Any], frame: pd.DataFrame, train: list[int], test: list[int]) -> dict[str, Any]:
+    _check_cleaning_fit_scope(frame, train)
     gap = lock.get("gap", 0)
     if isinstance(gap, bool) or not isinstance(gap, (int, np.integer)) or gap < 0:
         raise DataValidationError("The Split Lock has an invalid temporal gap.")
@@ -1088,6 +1146,8 @@ def update_active_dataset(
     preserve_stage: str | None = None,
     *,
     row_index_preserved: bool = False,
+    cleaning_fit_index: pd.Index | None = None,
+    cleaning_holdout_index: pd.Index | None = None,
 ) -> None:
     """Update the dataset with Undo, safe Split Lock realignment and stage-aware invalidation.
 
@@ -1101,6 +1161,11 @@ def update_active_dataset(
         set_audit_only_columns(snapshot, get_audit_only_columns(state, previous))
         state["uap_prev_df"] = snapshot
     updated = new_df.copy()
+    if isinstance(previous, pd.DataFrame):
+        _carry_cleaning_fit_scope(
+            previous, updated, index_preserved=row_index_preserved, fit_index=cleaning_fit_index,
+            holdout_index=cleaning_holdout_index,
+        )
     if _AUDIT_COLUMNS_ATTR not in updated.attrs:
         set_audit_only_columns(updated, get_audit_only_columns(state, previous))
     else:
@@ -1378,6 +1443,7 @@ def lock_leakage_safe_split(
             "The requested temporal gap and test size must leave at least five training and two test rows for Split Lock.",
             suggestions=["Adjust the gap or test size, or provide more chronological rows."],
         )
+    _check_cleaning_fit_scope(df, list(res.train_indices))
     lock_payload: dict[str, Any] = {
         "active": True,
         "strategy": res.strategy_used,
@@ -1695,7 +1761,32 @@ def restore_workspace_project_bytes(
         state.setdefault("uap_excluded_columns", [])
         state.setdefault("uap_deleted_records_log", [])
         get_selected_targets(state, state["uap_df"])
-        get_active_split_frames(state, state["uap_df"])
+        frame = state["uap_df"]
+        if _CLEANING_FIT_ATTR not in frame.attrs:
+            get_active_split_frames(state, frame)  # Verify any legacy split itself before downgrading its cleaning provenance.
+        # Older signed workspaces did not preserve the training row identities of every
+        # cleaning pass. Keep both frames accessible for undo/reset and re-fitting.
+        report = state.get("uap_clean_report")
+        ever_cleaned = state.get("uap_s01_cleaned") or report or any(
+            item.get("stage") == "Cleaning" for item in state.get("uap_lineage") or [] if isinstance(item, dict)
+        )
+        if ever_cleaned:
+            raw = state.get("uap_raw_df")
+            for key in ("uap_df", "uap_prev_df"):
+                stored = state.get(key)
+                if isinstance(stored, pd.DataFrame) and _CLEANING_FIT_ATTR not in stored.attrs:
+                    if not isinstance(raw, pd.DataFrame) or not stored.equals(raw):
+                        stored.attrs[_CLEANING_FIT_ATTR] = "unknown"
+        lock = state.get("uap_split_lock")
+        if frame.attrs.get(_CLEANING_FIT_ATTR) == "unknown" and isinstance(lock, dict) and lock.get("active"):
+            _invalidate_split_results(state)
+            reason = "Historical cleaning fit rows are unavailable. Restore raw data or undo cleaning, then rebuild the Split Lock."
+            audit = {"passed": False, "warnings": [reason]}
+            state["uap_split_lock"] = {**lock, "cleaning_fit_unverified": True, "audit_report": audit}
+            state["uap_split_audit_report"] = audit
+            record_lineage(state, "Split Lock", "Historical cleaning fit remains unverified", reason)
+        else:
+            get_active_split_frames(state, frame)
         if not state.get("uap_format_audit"):
             run_format_audit(state, state["uap_df"])
 

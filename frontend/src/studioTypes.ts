@@ -98,6 +98,10 @@ export interface NumberParsePreview {
 
 export interface CleaningReport {
   percentage_policies?: Record<string, string>;
+  rare_category_grouping?: Record<string, {
+    threshold: number; bucket: string; training_observed_rows: number; training_rare_levels: number;
+    grouped_rows: number; unseen_rows: number;
+  }>;
   outlier_policy?: { method: string; action: string; parameters: Record<string, number> };
   rows_before?: number;
   rows_after?: number;
@@ -255,7 +259,13 @@ export interface ManifoldPayload {
   [key: string]: unknown;
 }
 
+export interface MiningComponentStatus {
+  status: 'completed' | 'unavailable' | 'partial' | 'failed';
+  message?: string;
+}
+
 export interface MiningResponse extends StateEnvelope {
+  component_status?: Record<string, MiningComponentStatus>;
   target?: string | null;
   tasks_executed?: string[];
   association_rules?: { rules?: JsonRow[] } | null;
@@ -272,12 +282,16 @@ interface SubgroupEvidence {
 }
 
 export interface AdvancedMiningResult {
+  component_status?: Record<string, MiningComponentStatus>;
   target?: string | null;
   beam_subgroups?: unknown;
   cluster_stability_ari?: unknown;
   hopkins_clustering_tendency?: unknown;
   distance_correlation?: unknown;
-  analysis_scope?: { beam_search?: SubgroupEvidence };
+  analysis_scope?: {
+    beam_search?: SubgroupEvidence;
+    distance_correlation?: { predictor_status?: Record<string, MiningComponentStatus> };
+  };
 }
 
 export interface AdvancedMiningResponse extends AdvancedMiningResult, StateEnvelope {}

@@ -17,7 +17,7 @@ from omniforge.core.types import DriftStatus
 from omniforge.core.utils import to_json_safe
 from omniforge.data.splitting import temporal_row_order
 from omniforge.evaluation.interpretability import InterpretabilityEngine
-from omniforge.mlops.drift import DriftDetector, DriftReport, FeatureDriftResult
+from omniforge.mlops.drift import DriftDetector, DriftReport, FeatureDriftResult, NumericDriftCoverage
 
 logger = get_logger(__name__)
 
@@ -30,6 +30,9 @@ class DriftedFeature(BaseModel):
 
     column: str
     status: DriftStatus
+    reference_coverage: NumericDriftCoverage | None = None
+    current_coverage: NumericDriftCoverage | None = None
+    unavailable_reason: str | None = None
     psi: float | None = None
     wasserstein_distance: float | None = None
     js_divergence: float | None = None
@@ -497,6 +500,9 @@ class DriftRootCauseAnalyzer:
             d = DriftedFeature(
                 column=col,
                 status=fres.status,
+                reference_coverage=fres.reference_coverage,
+                current_coverage=fres.current_coverage,
+                unavailable_reason=fres.unavailable_reason,
                 psi=fres.psi,
                 wasserstein_distance=fres.wasserstein_distance,
                 js_divergence=fres.js_divergence,
@@ -516,11 +522,14 @@ class DriftRootCauseAnalyzer:
 
         # ---- Step 5: Remediation prescriptions -------------------------------
         prescriptions: list[str] = []
-        if drift_report.overall_status == DriftStatus.UNKNOWN:
+        unavailable_cols = [feature.column for feature in feature_details if feature.unavailable_reason]
+        if unavailable_cols:
+            prescriptions.append(f"Numeric drift could not be assessed for {unavailable_cols}. Review finite coverage.")
+        if drift_report.overall_status == DriftStatus.UNKNOWN and not unavailable_cols:
             prescriptions.append("Feature drift could not be assessed. Provide enough reference and current observations.")
-        elif not drifted_cols:
+        elif drift_report.overall_status == DriftStatus.HEALTHY:
             prescriptions.append("No material drift detected; no remediation required.")
-        else:
+        elif drifted_cols:
             # Build a lookup for confidence by column.
             conf_lookup = {f.column: f.root_cause_confidence for f in feature_details}
             for rc in root_causes:

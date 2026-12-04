@@ -43,6 +43,7 @@ class CleanReq(BaseModel):
     impute_categorical: str = "most_frequent"
     constant_fill_numeric: float = 0.0
     constant_fill_categorical: str = "MISSING"
+    rare_category_threshold: float = Field(default=0.0, ge=0.0, le=0.5)
     drop_duplicates: bool = True
     handle_outliers: str = "flag"
     outlier_method: str = "iqr"

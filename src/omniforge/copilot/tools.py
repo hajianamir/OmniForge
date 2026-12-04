@@ -390,6 +390,9 @@ class CopilotToolRegistry:
                     {
                         "column": f.column,
                         "status": str(f.status.value),
+                        "reference_coverage": f.reference_coverage.model_dump() if f.reference_coverage else None,
+                        "current_coverage": f.current_coverage.model_dump() if f.current_coverage else None,
+                        "unavailable_reason": f.unavailable_reason,
                         "psi": f.psi,
                         "delta_prediction": f.delta_prediction,
                         "is_root_cause": f.is_root_cause,

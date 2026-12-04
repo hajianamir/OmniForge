@@ -27,10 +27,15 @@ from omniforge.api.studios.schemas import (
 from omniforge.core.exceptions import FeatureEngineeringError
 from omniforge.core.types import TaskType
 from omniforge.core.utils import sanitize_spreadsheet_frame, to_json_object
+from omniforge.data.splitting import SplitConfig, SplitStrategyType
 from omniforge.features.inference import WorkbenchInputPreprocessor
 from omniforge.mlops.supervisory_monitor import SupervisoryPredictionMonitor
 from omniforge.models.deep import FTTransformerModel, MLPModel, ResNetTabularModel, TabNetModel
-from omniforge.models.nonparametric import NadarayaWatsonKernelModel, PenalizedSplineGAMModel
+from omniforge.models.nonparametric import (
+    NadarayaWatsonKernelModel,
+    PenalizedSplineGAMModel,
+    prepare_nonparametric_tuning,
+)
 from omniforge.ui.state import (
     clear_supervisory_evaluation,
     get_analysis_dataframe,
@@ -203,7 +208,40 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
     else:
         raise HTTPException(status_code=422, detail="Select a supported quick-training method.")
 
-    model.fit(X_tr, y_tr)
+    tuning_evidence = None
+    if isinstance(model, (PenalizedSplineGAMModel, NadarayaWatsonKernelModel)):
+        design: SplitStrategyType = lock["strategy"] if lock else ("stratified" if is_clf else "random")
+        roles = pd.DataFrame({"outcome": y_tr.to_numpy()})
+        group_column = lock.get("group_col") if lock and design == "group" else None
+        time_column = lock.get("time_col") if lock and design == "time_series" else None
+        if group_column is not None:
+            roles["group"] = train_df[group_column].to_numpy()
+        if time_column is not None:
+            roles["time"] = train_df[time_column].to_numpy()
+        config = SplitConfig(
+            strategy=design, gap=int(lock.get("gap", 0)) if lock and design == "time_series" else 0,
+            group_col="group" if group_column is not None else None,
+            time_col="time" if time_column is not None else None,
+            random_seed=model.random_seed,
+        )
+        use_tuning = m_key == "nadaraya_watson" or (not is_clf and len(raw_train) >= 25)
+        tuning = prepare_nonparametric_tuning(
+            raw_train, roles, y_tr.to_numpy(), config=config, classification=is_clf, prepare_workbench_inputs=True,
+        ) if use_tuning else None
+        model.fit(X_tr, y_tr, tuning_data=tuning)
+        tuning_evidence = {
+            "status": "evaluated" if tuning is not None else "default_configuration",
+            "strategy": design, "requested_gap": config.gap,
+            "fit_rows": len(tuning.X_train) if tuning is not None else 0,
+            "validation_rows": len(tuning.X_validation) if tuning is not None else 0,
+            "preprocessing_fit_scope": "inner_fit_only" if tuning is not None else None,
+            "reason": None if tuning is not None else (
+                "The development rows cannot support the requested inner validation design."
+                if use_tuning else "The model uses its configured smoothing for this task or sample size."
+            ),
+        }
+    else:
+        model.fit(X_tr, y_tr)
     preds = model.predict(X_te)
     score = float(f1_score(y_te, preds, average="weighted", zero_division=0)) if is_clf else float(r2_score(y_te, preds))
     metric_name = "f1_weighted" if is_clf else "r2"
@@ -263,6 +301,7 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
             "family": family,
             "metric": metric_name,
             "score": round(score, 4),
+            **({"tuning": tuning_evidence} if tuning_evidence is not None else {}),
             "evaluation": {"partition": "test", "source": split_source,
                            "n_train": len(X_tr), "n_test": len(X_te)},
             "models": models_clean,

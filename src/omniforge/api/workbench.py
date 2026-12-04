@@ -1057,6 +1057,7 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     sid = _sid(x_session_id)
     state = get_session_state(sid)
     df = _require_df(state)
+    original_split = state.get("uap_split_lock")
     before_cols = list(df.columns)
     work_in = df.copy()
     train_df, test_df, lock = get_active_split_frames(state, work_in)
@@ -1140,6 +1141,7 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
         if invalid or not cfg.infer_types:
             raise HTTPException(status_code=422, detail="Percentage declarations require type inference and eligible predictor columns.")
     cfg.percentage_units = req.percentage_units
+    cfg.rare_category_threshold = req.rare_category_threshold
     cfg.causal_time_series = bool(locked_time)
     cfg.time_column = locked_time
     cleaner = DataCleaner(cfg)
@@ -1169,6 +1171,10 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
         for k_i, v_i in rep_te.imputed_columns.items():
             merged_imputed[k_i] = int(merged_imputed.get(k_i, 0) + v_i)
         rep_dict["imputed_columns"] = merged_imputed
+        for column, audit in rep_te.rare_category_grouping.items():
+            aggregate = rep_dict["rare_category_grouping"][column]
+            aggregate["grouped_rows"] += audit.grouped_rows
+            aggregate["unseen_rows"] += audit.unseen_rows
         merged_reasons: dict[str, int] = dict(rep_tr.removed_rows_by_reason)
         for k_r, v_r in rep_te.removed_rows_by_reason.items():
             merged_reasons[k_r] = int(merged_reasons.get(k_r, 0) + v_r)
@@ -1275,6 +1281,34 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
                 "output_checksum": compute_dataframe_checksum(output_partition),
                 "fitted_here": name == "train",
             }
+    learned_imputations = []
+    for column in rep_dict["imputed_columns"]:
+        output_column = rename_map.get(column, column)
+        if output_column in cleaned:
+            method = cfg.numeric_imputation if pd.api.types.is_numeric_dtype(cleaned[output_column]) else cfg.categorical_imputation
+            if method not in {"constant", "none"}:
+                learned_imputations.append(column)
+    fit_operations = {
+        "inferred_types": bool(set(rep_dict.get("type_conversions") or {}) - set(cfg.percentage_units)),
+        "imputation": bool(learned_imputations),
+        "indicator_columns": bool(rep_dict["columns_added"]),
+        "outlier_treatment": bool(rep_dict["outliers_detected"]) and cfg.outlier_action not in {"none", "flag"},
+        "column_selection": bool(rep_dict["columns_dropped"]),
+        "row_selection": bool(removed_idx),
+        "rare_category_grouping": bool(rep_dict["rare_category_grouping"]),
+    }
+    fitted_steps = [name for name, used in fit_operations.items() if used]
+    fit_scope = ("locked_training_rows" if split_safe_used else "full_active_frame") if fitted_steps else "row_local"
+    rep_dict["cleaning_fit_scope"] = fit_scope
+    rep_dict["fit_rows"] = len(train_df) if fitted_steps else 0
+    rep_dict["fitted_operations"] = fitted_steps
+    # These operations can use one holdout row to transform another. Partial
+    # reassignment of those rows to training would invalidate the new holdout.
+    coupled_holdout = split_safe_used and (
+        rep_te.exact_duplicates_removed > 0 or rep_te.fuzzy_duplicates_removed > 0 or
+        (bool(rep_te.imputed_columns) and cfg.numeric_imputation in {"ffill", "bfill", "interpolate"})
+    )
+    rep_dict["holdout_rows_transformed_jointly"] = coupled_holdout
     rep_dict["split_safe_used"] = split_safe_used
     rep_dict["steps_executed"] = executed_codes
 
@@ -1304,6 +1338,8 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
             a_name = parts[2] if len(parts) > 2 else "handled"
             tot_out = sum(int(v) for v in (rep_dict.get("outliers_detected") or {}).values())
             return f"{idx_num}. Detect & handle statistical outliers ({m_name} -> {a_name}; {tot_out} detected)"
+        if code == "group_rare_categories":
+            return f"{idx_num}. Apply fitted rare category grouping"
         if code == "impute_missing":
             imp_cols = rep_dict.get("imputed_columns") or {}
             tot_imp = sum(int(v) for v in imp_cols.values())
@@ -1329,6 +1365,10 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
                 }
             )
     rep_dict["deleted_records"] = deleted_records_list
+
+    active_at_commit = state.get("uap_df")
+    if not isinstance(active_at_commit, pd.DataFrame) or active_at_commit is not df or state.get("uap_split_lock") is not original_split:
+        raise HTTPException(status_code=409, detail="The active dataset or split changed during cleaning. Run cleaning again.")
 
     if req.preview_only:
         return _cache_and_respond(
@@ -1404,6 +1444,8 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
         details=f"Rows {len(df):,} -> {len(cleaned):,} | Cols {df.shape[1]} -> {cleaned.shape[1]}",
         preserve_stage="s01",
         row_index_preserved=True,  # DataCleaner and recombine_split_frames retain surviving row labels.
+        cleaning_fit_index=train_df.index if fitted_steps else None,
+        cleaning_holdout_index=test_df.index if coupled_holdout and test_df is not None else None,
     )
     state["uap_clean_report"] = rep_dict
     return _cache_and_respond(
@@ -2128,21 +2170,27 @@ def s02_data_mining(req: MiningReq, x_session_id: str | None = Header(default="d
 
     if "subgroups" in tasks and target is None:
         raise HTTPException(status_code=400, detail="Select a study target before running subgroup discovery.")
-    out: dict[str, Any] = {"mode": mode, "target": target, "tasks_executed": tasks}
+    component_status: dict[str, dict[str, str]] = {}
+    out: dict[str, Any] = {"mode": mode, "target": target, "tasks_executed": tasks, "component_status": component_status}
     if "association_rules" in tasks:
-        out["association_rules"] = AssociationRuleMiner().mine(
-            predictors,
-            min_support=req.min_support,
-            min_confidence=req.min_confidence,
-            min_lift=req.min_lift,
+        out["association_rules"], component_status["association_rules"] = run_mining_component(
+            "association_rules",
+            lambda: AssociationRuleMiner().mine(
+                predictors, min_support=req.min_support, min_confidence=req.min_confidence, min_lift=req.min_lift,
+            ),
+            "Association rules could not evaluate the selected predictors. Check predictor values and try again.",
         )
     if "subgroups" in tasks and target:
-        out["subgroups"] = SubgroupDiscoveryMiner().discover(
-            df.drop(columns=[c for c in targets if c != target]),
-            target_col=target, positive_category=req.positive_category,
+        out["subgroups"], component_status["subgroups"] = run_mining_component(
+            "subgroups",
+            lambda: SubgroupDiscoveryMiner().discover(
+                df.drop(columns=[c for c in targets if c != target]),
+                target_col=target, positive_category=req.positive_category,
+            ),
+            "Subgroup discovery could not evaluate this study. Check the target and eligible predictor cohorts.",
         )
     if "manifold" in tasks:
-        try:
+        def project() -> dict[str, Any]:
             color = req.color_col or target or (targets[0] if len(targets) == 1 else None)
             if color is not None and color not in df.columns:
                 raise DataValidationError(
@@ -2154,14 +2202,12 @@ def s02_data_mining(req: MiningReq, x_session_id: str | None = Header(default="d
                 proj_df, _ = _prepare_numeric_feature_frame(proj_df, set(), None, min_cols=2)
             if color is not None:
                 proj_df = proj_df.assign(**{color: df[color]})
-            out["manifold"] = ManifoldProjector().project(
-                proj_df,
-                method=req.manifold_method,
-                color_col=color,
-            )
-        except Exception as exc:
-            logger.warning("manifold_projection_failed", error_type=type(exc).__name__)
-            out["manifold"] = {"error": "The manifold method could not evaluate the selected study columns."}
+            return ManifoldProjector().project(proj_df, method=req.manifold_method, color_col=color)
+
+        out["manifold"], component_status["manifold"] = run_mining_component(
+            "manifold", project,
+            "The manifold method could not evaluate the selected study columns. Check predictor and color selections.",
+        )
     state["uap_mining_result"] = out
     record_lineage(state, "Data Mining", f"Executed Data Mining ({mode})", f"Tasks={', '.join(tasks)}")
     return _cache_and_respond(state, sid, "s02_mining", dict(out))
@@ -2173,7 +2219,7 @@ def s02_data_mining(req: MiningReq, x_session_id: str | None = Header(default="d
 from omniforge.api.studios.charts_hub import router as charts_hub_router  # noqa: E402
 from omniforge.api.studios.s00_ingestion import router as s00_router  # noqa: E402
 from omniforge.api.studios.s01_cleaning import router as s01_router  # noqa: E402
-from omniforge.api.studios.s02_mining import resolve_mining_target  # noqa: E402
+from omniforge.api.studios.s02_mining import resolve_mining_target, run_mining_component  # noqa: E402
 from omniforge.api.studios.s02_mining import router as s02_router  # noqa: E402
 from omniforge.api.studios.s03_eda import router as s03_router  # noqa: E402
 from omniforge.api.studios.s04_stats import router as s04_router  # noqa: E402

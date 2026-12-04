@@ -119,7 +119,11 @@ class ContinuousTrainingOrchestrator:
         if not should_retrain:
             return {
                 "retrained": False,
-                "reason": f"Drift status is '{drift_report.overall_status.value}'; retraining not required.",
+                "reason": (
+                    "Drift assessment is unavailable. Automatic retraining was not triggered."
+                    if drift_report.overall_status == DriftStatus.UNKNOWN
+                    else f"Drift status is '{drift_report.overall_status.value}'; automatic retraining was not triggered."
+                ),
                 "drift_report": drift_report.model_dump(),
             }
 

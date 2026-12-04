@@ -43,13 +43,13 @@ def test_spa_static_bundle_gzip_and_all_13_studios_e2e() -> None:
     r_qual = client.post("/api/workbench/s01/quality", headers=hdr)
     assert r_qual.status_code == 200 and r_qual.json()["quality"]["overall_score"] > 0
 
-    r_clean = client.post("/api/workbench/s01/clean", json={"drop_duplicates": True, "handle_outliers": "clip"}, headers=hdr)
-    assert r_clean.status_code == 200
-
     # Global Column Exclusions & Split Lock
     num_cols = st["numeric_columns"]
     r_lock = client.post("/api/workbench/split-lock", json={"strategy": "auto", "test_size": 0.2, "cv_folds": 3}, headers=hdr)
     assert r_lock.status_code == 200 and r_lock.json()["state"]["split_lock"]["active"] is True
+
+    r_clean = client.post("/api/workbench/s01/clean", json={"drop_duplicates": True, "handle_outliers": "clip"}, headers=hdr)
+    assert r_clean.status_code == 200
 
     # 3. Studio 02: Clustering Preview (PREVIEW ONLY) + Anomaly Screening + Commit
     r_cl = client.post("/api/workbench/s02/clustering", json={"algorithm": "kmeans", "n_clusters": 3, "run_auto_k": False}, headers=hdr)

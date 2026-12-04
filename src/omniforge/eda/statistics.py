@@ -428,48 +428,74 @@ class StatisticalAnalyzer:
             )
 
         n_a, n_b = len(a), len(b)
-        mean_a, mean_b = float(np.mean(a)), float(np.mean(b))
-        var_a = float(np.var(a, ddof=1))
-        var_b = float(np.var(b, ddof=1))
-        diff_mean = mean_a - mean_b
-        pooled_sd = float(np.sqrt(((n_a - 1) * var_a + (n_b - 1) * var_b) / max(n_a + n_b - 2, 1)))
-
         if parametric:
-            stat, p_val = stats.ttest_ind(a, b, equal_var=equal_var, alternative=alternative)
             name = "student_t_test" if equal_var else "welch_t_test"
-            effect_val = float(diff_mean / pooled_sd) if pooled_sd > 1e-12 else 0.0
+            if alternative not in {"two-sided", "less", "greater"}:
+                raise DataValidationError("alternative must be two-sided, less, or greater.")
+
+            # Exact binary scaling keeps variance in range even
+            # when the data are expressed in very small or large units.
+            _, exponent = np.frexp(max(np.abs(a).max(), np.abs(b).max()))
+            a_scaled = np.ldexp(a, -int(exponent))
+            b_scaled = np.ldexp(b, -int(exponent))
+            a_offset, b_offset = a_scaled[0], b_scaled[0]
+            a_centered, b_centered = a_scaled - a_offset, b_scaled - b_offset
+            a_mean, b_mean = a_centered.mean(), b_centered.mean()
+            var_a, var_b = a_centered.var(ddof=1), b_centered.var(ddof=1)
+            diff_mean = (a_offset - b_offset) + (a_mean - b_mean)
+            pooled_sd = float(np.sqrt(((n_a - 1) * var_a + (n_b - 1) * var_b) / (n_a + n_b - 2)))
+            with np.errstate(over="ignore"):
+                extra_details: dict[str, Any] = {
+                    "mean_a": float(np.ldexp(a_offset + a_mean, exponent)),
+                    "mean_b": float(np.ldexp(b_offset + b_mean, exponent)),
+                    "mean_diff": float(np.ldexp(diff_mean, exponent)),
+                    "n_a": n_a,
+                    "n_b": n_b,
+                }
+            if pooled_sd == 0.0:
+                return HypothesisTestResult(
+                    test_name=name,
+                    statistic=float("nan"),
+                    p_value=float("nan"),
+                    alpha=alpha,
+                    reject_null=False,
+                    interpretation="The t-test is undefined because both groups have zero within-group variance.",
+                    details={**extra_details, "df": None},
+                )
+
+            effect_val = float(diff_mean / pooled_sd)
             es_name = "cohens_d"
             if equal_var:
                 se_diff = float(pooled_sd * np.sqrt(1.0 / n_a + 1.0 / n_b))
-                df_t = float(max(n_a + n_b - 2, 1))
+                df_t = float(n_a + n_b - 2)
             else:
-                se_a2 = var_a / n_a
-                se_b2 = var_b / n_b
-                se_diff = float(np.sqrt(se_a2 + se_b2))
-                # Exact Welch-Satterthwaite effective degrees of freedom
-                ws_denom = (se_a2**2) / max(n_a - 1, 1) + (se_b2**2) / max(n_b - 1, 1)
-                df_t = float(((se_a2 + se_b2) ** 2) / ws_denom) if ws_denom > 1e-18 else float(max(n_a + n_b - 2, 1))
+                se_a2, se_b2 = var_a / n_a, var_b / n_b
+                total_se2 = se_a2 + se_b2
+                se_diff = float(np.sqrt(total_se2))
+                # Normalize before squaring to get dimensionless
+                # Welch–Satterthwaite weights.
+                weight_a, weight_b = se_a2 / total_se2, se_b2 / total_se2
+                df_t = float(1.0 / (weight_a**2 / (n_a - 1) + weight_b**2 / (n_b - 1)))
+
+            stat = float(diff_mean / se_diff)
             if alternative == "greater":
-                t_crit = float(stats.t.ppf(1.0 - alpha, df=max(df_t, 1.0)))
-                ci_low = diff_mean - t_crit * se_diff
+                p_val = stats.t.sf(stat, df=df_t)
+                ci_low = diff_mean - stats.t.isf(alpha, df=df_t) * se_diff
                 ci_high = float("inf")
             elif alternative == "less":
-                t_crit = float(stats.t.ppf(1.0 - alpha, df=max(df_t, 1.0)))
+                p_val = stats.t.cdf(stat, df=df_t)
                 ci_low = float("-inf")
-                ci_high = diff_mean + t_crit * se_diff
+                ci_high = diff_mean + stats.t.isf(alpha, df=df_t) * se_diff
             else:
-                t_crit = float(stats.t.ppf(1.0 - alpha / 2.0, df=max(df_t, 1.0)))
-                ci_low = diff_mean - t_crit * se_diff
-                ci_high = diff_mean + t_crit * se_diff
-            extra_details: dict[str, Any] = {
-                "mean_a": mean_a,
-                "mean_b": mean_b,
-                "mean_diff": round(diff_mean, 6),
-                "df": round(df_t, 4),
-                "n_a": n_a,
-                "n_b": n_b,
-            }
+                p_val = 2.0 * stats.t.sf(abs(stat), df=df_t)
+                margin = stats.t.isf(alpha / 2.0, df=df_t) * se_diff
+                ci_low, ci_high = diff_mean - margin, diff_mean + margin
+            with np.errstate(over="ignore"):
+                ci_low = float(np.ldexp(ci_low, exponent))
+                ci_high = float(np.ldexp(ci_high, exponent))
+            extra_details["df"] = df_t
         else:
+            mean_a, mean_b = float(np.mean(a)), float(np.mean(b))
             stat, p_val = stats.mannwhitneyu(a, b, alternative=alternative)
             name = "mann_whitney_u"
             # Kerby (2014) simple difference rank-biserial correlation:
@@ -512,8 +538,8 @@ class StatisticalAnalyzer:
             reject_null=reject,
             effect_size=round(effect_val, 4),
             effect_size_name=es_name,
-            ci_low=round(ci_low, 4) if np.isfinite(ci_low) else ci_low,
-            ci_high=round(ci_high, 4) if np.isfinite(ci_high) else ci_high,
+            ci_low=ci_low if parametric else round(ci_low, 4),
+            ci_high=ci_high if parametric else round(ci_high, 4),
             interpretation=(
                 f"Statistically significant difference between groups (p={p_val:.4g}, {es_name}={effect_val:.2f})."
                 if reject

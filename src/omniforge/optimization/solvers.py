@@ -19,6 +19,7 @@ logger = get_logger(__name__)
 _LP_FEASIBILITY_TOLERANCE = 1e-7
 _MILP_FEASIBILITY_TOLERANCE = 1e-6
 _PORTFOLIO_FEASIBILITY_TOLERANCE = 1e-9
+_PORTFOLIO_OPTIMALITY_TOLERANCE = 1e-6
 
 
 def _numeric_array(values: Any, name: str) -> np.ndarray:
@@ -132,6 +133,19 @@ def _check_linear_solution(
             suggestions=["Check constraint scaling and bounds before retrying."],
         )
     return obj_value, {"feasibility_tolerance": tolerance, **residuals}
+
+
+def _bounded_budget_minimizer(cost: np.ndarray, min_weight: float, max_weight: float) -> np.ndarray:
+    """Minimize a linear objective with common box bounds and a unit budget."""
+    weights = np.full(len(cost), min_weight, dtype=float)
+    remaining = 1.0 - len(cost) * min_weight
+    for index in np.argsort(cost, kind="stable"):
+        if remaining <= 0:
+            break
+        increment = min(max_weight - min_weight, remaining)
+        weights[index] += increment
+        remaining -= increment
+    return weights
 
 
 class OptimizationResult(BaseModel):
@@ -357,46 +371,73 @@ class OptimizationEngine:
             raise OptimizationError(
                 f"Infeasible portfolio weight bounds [{min_weight}, {max_weight}] for {n} assets summing to 1."
             )
-        cov_sym = 0.5 * (cov + cov.T)
+        cov_sym = 0.5 * cov + 0.5 * cov.T
         if shrinkage_alpha is not None:
             alpha_s = float(np.clip(shrinkage_alpha, 0.0, 1.0))
-            mu_trace = float(np.trace(cov_sym)) / max(n, 1)
+            mu_trace = float(np.sum(np.diag(cov_sym) / n))
             cov_sym = (1.0 - alpha_s) * cov_sym + alpha_s * mu_trace * np.eye(n, dtype=float)
             shrinkage_used = alpha_s
             cov_method = "linear_identity_shrinkage"
-        # Project any slight numerical negative eigenvalues to PSD cone for strict convexity
-        eigvals, eigvecs = np.linalg.eigh(cov_sym)
-        if float(np.min(eigvals)) < -1e-8:
+        # Check and repair covariance relative to its scale, before solving.
+        covariance_scale = float(np.max(np.abs(cov_sym))) or 1.0
+        eigvals, eigvecs = np.linalg.eigh(cov_sym / covariance_scale)
+        if float(eigvals[0]) < -1e-8:
             raise OptimizationError("Covariance matrix is not positive semi-definite.")
-        if float(np.min(eigvals)) < 0.0:
-            cov_sym = (eigvecs * np.maximum(eigvals, 0.0)) @ eigvecs.T
-            cov_sym = 0.5 * (cov_sym + cov_sym.T)
+        if float(eigvals[0]) < 0.0:
+            repaired = (eigvecs * np.maximum(eigvals, 0.0)) @ eigvecs.T
+            cov_sym = (0.5 * repaired + 0.5 * repaired.T) * covariance_scale
+
+        # Express the objective in deviations from equal weights. Feasible
+        # deviations sum to zero, so constants and common covariance components
+        # may be removed before choosing the objective's numerical scale.
+        w0 = np.full(n, 1.0 / n)
+        cov_rows_centered = cov_sym - np.sum(cov_sym / n, axis=1, keepdims=True)
+        cov_budget = cov_rows_centered - np.sum(cov_rows_centered / n, axis=0, keepdims=True)
+        marginal_risk = cov_rows_centered.T @ w0
+
+        if risk_aversion == 0.0:
+            linear = -mu
+            hessian = np.zeros_like(cov_budget)
+        else:
+            linear = (mu[0] - mu) + risk_aversion * marginal_risk
+            hessian = risk_aversion * (0.5 * cov_budget + 0.5 * cov_budget.T)
+        if not np.isfinite(linear).all() or not np.isfinite(hessian).all():
+            raise OptimizationError("Portfolio objective could not be represented at the supplied numerical scale.")
+
+        linear_cost = linear
+        scale = max(float(np.max(np.abs(linear))), float(np.max(np.abs(hessian)))) or 1.0
+        linear = linear / scale
+        hessian = hessian / scale
 
         def objective(w: np.ndarray) -> float:
-            port_ret = float(w @ mu)
-            port_var = float(w @ cov_sym @ w)
-            return -(port_ret - 0.5 * risk_aversion * port_var)
+            deviation = w - w0
+            return float(linear @ deviation + 0.5 * deviation @ hessian @ deviation)
 
         def gradient(w: np.ndarray) -> np.ndarray:
-            return np.asarray(-(mu - risk_aversion * (cov_sym @ w)), dtype=float)
+            return np.asarray(linear + hessian @ (w - w0), dtype=float)
 
-        w0 = np.clip(np.full(n, 1.0 / n, dtype=float), min_weight, max_weight)
-        w0 = w0 / max(float(w0.sum()), 1e-12)
-        bounds = [(min_weight, max_weight) for _ in range(n)]
-        constraints = [{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0), "jac": lambda w: np.ones(n, dtype=float)}]
-        res = minimize(
-            objective,
-            w0,
-            jac=gradient,
-            method="SLSQP",
-            bounds=bounds,
-            constraints=constraints,
-            options={"ftol": 1e-12, "maxiter": 500},
-        )
-        if not res.success:
-            raise OptimizationError(f"Portfolio optimization failed: {res.message}")
+        if not np.any(hessian):
+            # The greedy allocation is exact for the box-constrained linear
+            # problem and does not depend on a numerical solver's tolerances.
+            w_opt = w0 if np.all(linear_cost == linear_cost[0]) else _bounded_budget_minimizer(linear_cost, min_weight, max_weight)
+            solver, iterations = "bounded_budget_linear", 0
+        else:
+            res = minimize(
+                objective,
+                w0,
+                jac=gradient,
+                method="SLSQP",
+                bounds=[(min_weight, max_weight)] * n,
+                constraints=[{
+                    "type": "eq", "fun": lambda w: float(np.sum(w) - 1.0), "jac": lambda w: np.ones(n),
+                }],
+                options={"ftol": 1e-12, "maxiter": 500},
+            )
+            if not res.success:
+                raise OptimizationError(f"Portfolio optimization failed: {res.message}")
+            w_opt = np.asarray(res.x, dtype=float)
+            solver, iterations = "scipy_slsqp", int(res.nit)
 
-        w_opt = np.asarray(res.x, dtype=float)
         if w_opt.shape != mu.shape or not np.isfinite(w_opt).all():
             raise OptimizationError("Portfolio solver returned a non-finite or malformed solution.")
         budget_residual = abs(float(w_opt.sum()) - 1.0)
@@ -406,10 +447,23 @@ class OptimizationEngine:
                 "Portfolio solver reported success but the returned weights violate the budget or bounds.",
                 context={"budget_residual": budget_residual, "max_bound_violation": bound_violation},
             )
+        # For a convex objective the linearized improvement over the feasible
+        # set bounds the distance in objective value to the global optimum.
+        grad = gradient(w_opt)
+        direction = w_opt - _bounded_budget_minimizer(grad, min_weight, max_weight)
+        raw_gap = float(grad @ direction)
+        if not np.isfinite(raw_gap) or raw_gap > _PORTFOLIO_OPTIMALITY_TOLERANCE:
+            raise OptimizationError(
+                "Portfolio solver did not meet the normalized optimality tolerance.",
+                context={"normalized_optimality_gap": raw_gap} if np.isfinite(raw_gap) else {},
+            )
+        optimality_gap = max(0.0, raw_gap)
         port_ret = float(w_opt @ mu)
-        port_vol = float(np.sqrt(max(float(w_opt @ cov_sym @ w_opt), 0.0)))
+        port_var = max(float(w_opt @ cov_sym @ w_opt), 0.0)
+        port_vol = float(np.sqrt(port_var))
+        utility = port_ret - (0.5 * risk_aversion) * port_var
         sharpe = (port_ret - float(risk_free_rate)) / port_vol if port_vol > 0.0 else None
-        if not np.isfinite([port_ret, port_vol, objective(w_opt)]).all():
+        if not np.isfinite([port_ret, port_vol, utility]).all():
             raise OptimizationError("Portfolio solver returned non-finite return, volatility, or utility.")
         sharpe_status = "undefined_zero_volatility" if sharpe is None else "available"
         if sharpe is not None and not np.isfinite(sharpe):
@@ -426,10 +480,10 @@ class OptimizationEngine:
             problem_type="portfolio_mean_variance",
             status="optimal",
             optimal=True,
-            objective_value=-objective(w_opt),
+            objective_value=utility,
             solution=weights_map,
-            solver="scipy_slsqp",
-            iterations=int(res.nit),
+            solver=solver,
+            iterations=iterations,
             details={
                 "expected_return": port_ret,
                 "volatility": port_vol,
@@ -438,6 +492,8 @@ class OptimizationEngine:
                 "feasibility_tolerance": _PORTFOLIO_FEASIBILITY_TOLERANCE,
                 "budget_residual": budget_residual,
                 "max_bound_violation": bound_violation,
+                "normalized_optimality_gap": optimality_gap,
+                "normalized_optimality_tolerance": _PORTFOLIO_OPTIMALITY_TOLERANCE,
                 "covariance_estimator": cov_method,
                 "shrinkage_intensity": round(shrinkage_used, 6),
             },

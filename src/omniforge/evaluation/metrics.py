@@ -33,7 +33,7 @@ from sklearn.metrics import (
 )
 
 from omniforge.core.exceptions import EvaluationError
-from omniforge.core.numeric_metrics import symmetric_mean_absolute_percentage_error
+from omniforge.core.numeric_metrics import seasonal_mean_absolute_scaled_error, symmetric_mean_absolute_percentage_error
 from omniforge.core.tail_risk import empirical_tail_risk
 from omniforge.core.types import TaskType
 from omniforge.core.utils import model_supports_class_probabilities
@@ -413,7 +413,7 @@ class MetricsEvaluator:
         mae = float(mean_absolute_error(yt, yp))
         r2 = float(r2_score(yt, yp)) if len(yt) >= 2 else float("nan")
         expl_var = float(explained_variance_score(yt, yp)) if len(yt) >= 2 else float("nan")
-        non_zero = np.abs(yt) > 1e-12
+        non_zero = yt != 0
         mape = float(np.mean(np.abs((yt[non_zero] - yp[non_zero]) / yt[non_zero])) * 100.0) if np.any(non_zero) else float("nan")
         smape = symmetric_mean_absolute_percentage_error(yt, yp)
 
@@ -453,12 +453,14 @@ class MetricsEvaluator:
         smape = symmetric_mean_absolute_percentage_error(yt, yp)
         res: dict[str, float] = {"rmse": round(rmse, 6), "mae": round(mae, 6), "smape": round(smape, 4)}
 
-        if y_train is not None and len(y_train) > seasonal_period:
-            tr = np.asarray(y_train, dtype=float).ravel()
-            naive_mae = float(np.mean(np.abs(tr[seasonal_period:] - tr[:-seasonal_period])))
-            res["mase"] = round(mae / max(naive_mae, 1e-9), 6)
+        if y_train is not None:
+            res["mase"] = seasonal_mean_absolute_scaled_error(mae, y_train, seasonal_period)
 
+        if (y_lower is None) != (y_upper is None):
+            raise EvaluationError("Supply both lower and upper interval bounds.")
         if y_lower is not None and y_upper is not None:
+            if not 0 < alpha < 1:
+                raise EvaluationError("Interval alpha must be strictly between zero and one.")
             lo = np.asarray(y_lower, dtype=float).ravel()
             hi = np.asarray(y_upper, dtype=float).ravel()
             if len(lo) != len(yt) or len(hi) != len(yt):
@@ -467,19 +469,22 @@ class MetricsEvaluator:
                     f"({len(yt)}), got {len(lo)} and {len(hi)}.",
                     suggestions=['Supply one ordered pair of interval bounds per true observation.'],
                 )
-            inverted = lo > hi
+            usable = np.isfinite(lo) & np.isfinite(hi)
+            inverted = usable & (lo > hi)
             if np.any(inverted):
                 n_inv = int(inverted.sum())
                 raise EvaluationError(
                     f"Inverted prediction intervals: {n_inv} sample(s) have y_lower > y_upper.",
                     suggestions=["Supply one ordered pair of interval bounds per true observation."],
                 )
-            coverage = float(np.mean((yt >= lo) & (yt <= hi)))
-            width = hi - lo
-            penalty = (2.0 / max(alpha, 1e-6)) * (np.maximum(lo - yt, 0.0) + np.maximum(yt - hi, 0.0))
-            winkler = float(np.mean(width + penalty))
-            res["interval_coverage"] = round(coverage, 4)
-            res["winkler_score"] = round(winkler, 6)
+            res["interval_coverage_n"] = int(np.count_nonzero(usable))
+            if usable.any():
+                actual, lo, hi = yt[usable], lo[usable], hi[usable]
+                res["interval_coverage"] = float(np.mean((actual >= lo) & (actual <= hi)))
+                excess = np.maximum(lo - actual, 0.0) + np.maximum(actual - hi, 0.0)
+                res["winkler_score"] = float(np.mean(hi - lo + 2.0 * excess / alpha))
+            else:
+                res["interval_coverage"] = res["winkler_score"] = float("nan")
         return res
 
     @staticmethod
@@ -578,18 +583,15 @@ class MetricsEvaluator:
             sortino = 0.0
 
         # Log-space cumulative equity starting at initial wealth W_0 = 1.0 (log W_0 = 0.0)
-        wiped_out = bool(np.any(r <= -1.0))
-        log_equity = np.concatenate(([0.0], np.cumsum(np.log1p(np.clip(r, -0.999999, 1e6)))))
-        log_peaks = np.maximum.accumulate(log_equity)
-        drawdowns = np.expm1(np.clip(log_equity - log_peaks, -700.0, 0.0))
-        max_dd = -1.0 if wiped_out else float(np.min(drawdowns))
-
-        # Exact geometric Compound Annual Growth Rate (CAGR): (W_T)^(periods_per_year / T) - 1
-        if wiped_out:
-            cagr = -1.0
+        if np.any(r <= -1.0):
+            max_dd = cagr = -1.0
         else:
-            ann_log_growth = float(log_equity[-1]) * (float(p_yr) / float(len(r)))
-            cagr = float(np.expm1(np.clip(ann_log_growth, -700.0, 700.0)))
+            log_equity = np.concatenate(([0.0], np.cumsum(np.log1p(r))))
+            log_peaks = np.maximum.accumulate(log_equity)
+            max_dd = float(np.min(np.expm1(log_equity - log_peaks)))
+            ann_log_growth = float(log_equity[-1]) * (p_yr / len(r))
+            with np.errstate(over="ignore"):
+                cagr = float(np.expm1(ann_log_growth))
 
         # Young (1991) Calmar Ratio: CAGR / |MaxDD|
         if abs(max_dd) > 1e-12:

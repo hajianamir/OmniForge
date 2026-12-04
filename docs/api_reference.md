@@ -82,6 +82,8 @@ Each studio follows the pattern: `POST /api/workbench/sXX/<action>` with an `X-S
 
 The optional `percentage_units` object maps a predictor name to the convention for bare numbers. A value of `fraction` reads `0.25` as 25%. A value of `percentage_points` reads `25` as 25%. Both declarations convert marked values such as `25%` to 0.25 and issue the column in fractional units. With no declaration, columns containing percentage suffixes during fitting retain their text representation. Studio 01 exposes the choices after a cleaning preview.
 
+The report field `cleaning_fit_scope` distinguishes `row_local`, `locked_training_rows`, and `full_active_frame`. A locked split must include all surviving rows that contributed to learned cleaning operations in its training partition. For example, to change a holdout after full-frame median imputation, undo that cleaning or restore raw data, lock the intended split, and run cleaning again. Deterministic operations such as a fixed constant fill allow a later split. Workspaces saved before cleaning row provenance was recorded may require the same raw-data recovery.
+
 The cleaning report's top-level shapes, missing counts and SHA-256 checksums describe the input active dataset and the final output dataset. With a locked split, `partitions` records the training, test and reserved cohorts separately, including which cohort supplied the fitted cleaning parameters.
 
 ---
@@ -90,11 +92,14 @@ The cleaning report's top-level shapes, missing counts and SHA-256 checksums des
 
 | Endpoint | Method | Description |
 |---|---|---|
-| `/s02/mine` | POST | Clustering, anomaly screening, association rules |
+| `/s02/clustering` | POST | Fit and compare clustering models |
+| `/s02/anomaly` | POST | Preview anomaly screening |
+| `/s02/mining` | POST | Run association rules, subgroup discovery and manifold projection |
+| `/s02/advanced_mining` | POST | Run beam subgroup discovery, bootstrap stability, Hopkins and distance correlation |
 
-**Request Body (`ClusterReq`):** `algorithm`, `n_clusters`, `n_steps`, `preview_only`, etc.
-
-**Response:** Cluster assignments, anomaly flags, association rules, silhouette scores.
+Both mining routes expose `component_status` and retain successful components when another
+component fails. Check the status before interpreting an empty result. The advanced route
+can return partial distance correlations when only some predictors could be evaluated.
 
 ---
 
@@ -544,6 +549,20 @@ scope, subject to its diagnostic caps. The list must not name an outcome. Call `
 `apply_to_run: true` on a locked training cohort to obtain a `run_scope` object to pass into one
 modelling request. This cannot be combined with a session-wide `commit: true`.
 
+### Studio 08 instrumental variables
+
+IV-2SLS requires instrument variation after adjustment and an identified first stage.
+A constant instrument, one explained by the adjustment set, or a numerically zero
+conditional first stage returns HTTP 400 before an effect or interval is published.
+A weak but identifiable instrument still carries its first-stage diagnostic.
+
+### Studio 14 quick-train tuning
+
+When GAM or kernel smoothing uses inner validation under a Split Lock, the tuning
+partition follows the outer split design. Input encoding and imputation for the
+inner fit use its training rows. The response reports the tuning status and partition
+sizes. An infeasible tuning partition uses the model's configured default.
+
 ### Diagnostic sampling and correction families
 
 Studio 03 discloses `n_scanned`, `sampled_from`, `columns_skipped`, and `scan_limits` for the
@@ -560,7 +579,9 @@ before the display limit. Discovery-only runs leave inferential values unavailab
 ### Split, validation, and deep evaluation notes
 
 Split Locks store zero-based row positions. A proposed lock with cross-partition exact duplicates
-is rejected before installation. A prior valid lock remains active after a failed replacement.
+is rejected before installation. A statistical cleaning fit must also be compatible with the proposed training rows.
+If an earlier full-frame fit used reserved observations, undo the cleaning or restore
+the raw data, lock the intended split, then clean again. A prior valid lock remains active after a failed replacement.
 An explicit time column keeps equal instants together at train and test boundaries. Use the
 achieved partition counts when a timestamp group spans the requested boundary. Request-schema
 validation returns HTTP 422 with `error_code: REQUEST_VALIDATION_ERROR`, `trace_id`, and a

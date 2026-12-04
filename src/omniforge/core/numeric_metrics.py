@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from omniforge.core.exceptions import EvaluationError
+
 
 def symmetric_mean_absolute_percentage_error(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     """Return sMAPE in percent with an exact zero contribution for double zeros."""
@@ -18,3 +20,18 @@ def symmetric_mean_absolute_percentage_error(y_true: np.ndarray, y_pred: np.ndar
         np.abs(actual - predicted), denominator, out=np.zeros_like(scale, dtype=float), where=nonzero,
     )
     return float(np.mean(error) * 200.0)
+
+
+def seasonal_mean_absolute_scaled_error(mae: float, history: np.ndarray, period: int) -> float:
+    """Scale forecast MAE by observed seasonal-naïve errors at the original lag."""
+    if isinstance(period, bool) or not isinstance(period, (int, np.integer)) or period < 1:
+        raise EvaluationError("The seasonal period must be a positive integer.")
+    train = np.asarray(history, dtype=float).ravel()
+    if period >= len(train):
+        return float("nan")
+    previous, current = train[:-period], train[period:]
+    observed = np.isfinite(previous) & np.isfinite(current)
+    if not observed.any():
+        return float("nan")
+    scale = np.mean(np.abs(current[observed] - previous[observed]))
+    return float(mae / scale) if scale > 0 and np.isfinite(scale) else float("nan")

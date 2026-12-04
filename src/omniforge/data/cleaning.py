@@ -36,6 +36,49 @@ _CURRENCY_RE = re.compile(r"^[\s$€£¥+-]*\d+(?:\.\d+)?%?[\s]*$")
 FRACTION_COLUMNS_ATTR = "omniforge.fraction_columns"
 
 
+def _fit_elliptic_envelope(values: np.ndarray, contamination: float) -> EllipticEnvelope:
+    """Fit an envelope only when the training block supports invertible covariance."""
+    rows, columns = values.shape
+    suggestions = ["Exclude constant or redundant predictors, add more training rows, or select isolation forest."]
+    try:
+        # Check centered rank in comparable units without changing what the estimator sees.
+        magnitude = np.max(np.abs(values), axis=0)
+        scaled = values / np.where(magnitude > 0, magnitude, 1.0)
+        centered = scaled - scaled[:1]
+        spread = np.max(np.abs(centered), axis=0)
+        normalized = centered / np.where(spread > 0, spread, 1.0)
+        if rows <= columns or np.linalg.matrix_rank(normalized) < columns:
+            raise DataCleaningError(
+                "Elliptic envelope requires a full-rank numeric training block. Its covariance is singular.",
+                suggestions=suggestions,
+            )
+
+        detector = EllipticEnvelope(contamination=contamination, random_state=42).fit(values)
+        covariance = detector.covariance_
+        variances = np.diag(covariance)
+        if (
+            not np.isfinite(covariance).all()
+            or (variances <= 0).any()
+            or not np.isfinite(detector.dist_).all()
+            or not np.isfinite(detector.offset_)
+        ):
+            raise DataCleaningError("Elliptic envelope produced an unusable robust covariance.", suggestions=suggestions)
+        scales = np.sqrt(variances)
+        correlation = covariance / scales / scales[:, None]
+        if np.linalg.matrix_rank(correlation) < columns:
+            raise DataCleaningError("Elliptic envelope produced a singular robust covariance.", suggestions=suggestions)
+        return detector
+    except (DataCleaningError, ValueError, np.linalg.LinAlgError, FloatingPointError) as exc:
+        logger.warning("elliptic_envelope_fit_unavailable", rows=rows, columns=columns, failure_type=type(exc).__name__)
+        if isinstance(exc, DataCleaningError):
+            raise
+        raise DataCleaningError(
+            "Elliptic envelope could not estimate a usable robust covariance on the training rows.",
+            suggestions=suggestions,
+            cause=exc,
+        ) from exc
+
+
 def normalize_percentage_column(frame: pd.DataFrame, column: str, bare_unit: str) -> None:
     """Convert one declared column in place, retaining the normalized unit across repeated cleaning."""
     normalized = list(frame.attrs.get(FRACTION_COLUMNS_ATTR, []))
@@ -112,6 +155,17 @@ class CleaningConfig(BaseModel):
         return out
 
 
+class RareCategoryGrouping(BaseModel):
+    """Audit for one training-fitted categorical grouping rule."""
+
+    threshold: float
+    bucket: str
+    training_observed_rows: int
+    training_rare_levels: int
+    grouped_rows: int
+    unseen_rows: int
+
+
 class CleaningReport(BaseModel):
     """Structured audit report describing every mutation applied during cleaning."""
 
@@ -126,6 +180,7 @@ class CleaningReport(BaseModel):
     missing_values_before: int = 0
     missing_values_after: int = 0
     imputed_columns: dict[str, int] = Field(default_factory=dict)
+    rare_category_grouping: dict[str, RareCategoryGrouping] = Field(default_factory=dict)
     exact_duplicates_removed: int = 0
     fuzzy_duplicates_removed: int = 0
     outliers_detected: dict[str, int] = Field(default_factory=dict)
@@ -140,13 +195,22 @@ class CleaningReport(BaseModel):
 
 
 @dataclass
+class _RareCategoryRule:
+    threshold: float
+    bucket: str
+    frequent: set[str]
+    rare: set[str]
+    observed_rows: int
+
+
+@dataclass
 class _FittedCleanerState:
     dropped_cols: list[str] = field(default_factory=list)
     numeric_fill_values: dict[str, float] = field(default_factory=dict)
     causal_last_values: dict[str, float] = field(default_factory=dict)
     causal_last_times: dict[str, Any] = field(default_factory=dict)
     categorical_fill_values: dict[str, Any] = field(default_factory=dict)
-    frequent_categories: dict[str, set[str]] = field(default_factory=dict)
+    rare_category_rules: dict[str, _RareCategoryRule] = field(default_factory=dict)
     knn_imputer: KNNImputer | None = None
     knn_columns: list[str] = field(default_factory=list)
     iterative_imputer: IterativeImputer | None = None
@@ -226,6 +290,7 @@ class DataCleaner:
 
         work = df.copy()
         self._state = _FittedCleanerState()
+        self._is_fitted = False
         excluded = set(self.config.exclude_columns)
 
         # Canonical Stage 1 & 2: Clean strings BEFORE standardizing missing sentinel tokens
@@ -347,10 +412,7 @@ class DataCleaner:
                     n_jobs=parallel_n_jobs(),
                 ).fit(arr)
             elif self.config.outlier_method in ("elliptic", "elliptic_envelope"):
-                det = EllipticEnvelope(
-                    contamination=self.config.contamination,
-                    random_state=42,
-                ).fit(arr)
+                det = _fit_elliptic_envelope(arr, self.config.contamination)
             else:
                 n_neighbors = min(20, max(2, len(work) - 1))
                 det = LocalOutlierFactor(
@@ -441,8 +503,11 @@ class DataCleaner:
                 rows=len(work),
             )
 
+        unresolved = set(unresolved_number_columns(df)) | set(self._state.percentage_policies)
         for col in cat_cols:
             non_null = work[col].dropna()
+            if self.config.rare_category_threshold > 0 and col not in unresolved:
+                non_null = self._fit_rare_categories(str(col), work[col], non_null)
             if len(non_null) == 0 or self.config.categorical_imputation == "constant":
                 self._state.categorical_fill_values[str(col)] = self.config.constant_fill_categorical
             else:
@@ -599,6 +664,10 @@ class DataCleaner:
             added_cols.extend(outlier_flags)
             steps.append(f"outliers:{self.config.outlier_method}:{self.config.outlier_action}")
 
+        rare_category_grouping = self._group_rare_categories(work)
+        if rare_category_grouping:
+            steps.append("group_rare_categories")
+
         # Canonical Stage 11: Impute remaining missing values using post-outlier Train statistics
         imputed_counts: dict[str, int] = {}
         work, imputed_counts = self._impute_missing(work, excluded, use_training_history=use_training_history)
@@ -633,6 +702,7 @@ class DataCleaner:
             missing_values_before=missing_before,
             missing_values_after=missing_after,
             imputed_columns=imputed_counts,
+            rare_category_grouping=rare_category_grouping,
             exact_duplicates_removed=exact_dups_removed,
             fuzzy_duplicates_removed=fuzzy_dups_removed,
             outliers_detected=outliers_detected,
@@ -883,6 +953,58 @@ class DataCleaner:
         if pd.api.types.is_numeric_dtype(values):
             return values.replace([np.inf, -np.inf], np.nan)
         return pd.to_datetime(values, errors="coerce", utc=True, format="mixed")
+
+    def _fit_rare_categories(self, column: str, series: pd.Series, observed: pd.Series) -> pd.Series:
+        if observed.empty or not observed.map(lambda value: isinstance(value, str)).all():
+            return observed
+        text = observed.astype("string")
+        if unresolved_comma_numbers(text).any() or has_padded_integer_text(text):
+            return observed
+        counts = observed.value_counts()
+        counts = counts.loc[counts > 0]
+        frequent = set(counts.index[counts.div(len(observed)).ge(self.config.rare_category_threshold)])
+        rare = set(counts.index) - frequent
+        reserved = set(counts.index) | {self.config.constant_fill_categorical}
+        if isinstance(series.dtype, pd.CategoricalDtype):
+            reserved.update(series.cat.categories)
+        bucket = "__OTHER__"
+        suffix = 2
+        while bucket in reserved:
+            bucket = f"__OTHER__{suffix}"
+            suffix += 1
+
+        self._state.rare_category_rules[column] = _RareCategoryRule(
+            self.config.rare_category_threshold, bucket, frequent, rare, len(observed),
+        )
+        # Missing values follow the independent imputation policy, without reviving a rare level.
+        return observed.loc[observed.isin(frequent)]
+
+    def _group_rare_categories(self, frame: pd.DataFrame) -> dict[str, RareCategoryGrouping]:
+        reports: dict[str, RareCategoryGrouping] = {}
+        # Saved cleaners created before grouping have no fitted bucket mappings.
+        rules: dict[str, _RareCategoryRule] = getattr(self._state, "rare_category_rules", {})
+        for column, rule in rules.items():
+            if column not in frame.columns:
+                continue
+            values = frame[column]
+            bucket = rule.bucket
+            grouped = values.notna() & ~values.isin(rule.frequent)
+            if grouped.any():
+                if isinstance(values.dtype, pd.CategoricalDtype):
+                    if bucket not in values.cat.categories:
+                        values = values.cat.add_categories([bucket])
+                elif not (pd.api.types.is_string_dtype(values.dtype) or pd.api.types.is_object_dtype(values.dtype)):
+                    values = values.astype(object)
+                frame[column] = values.mask(grouped, bucket)
+            reports[column] = RareCategoryGrouping(
+                threshold=rule.threshold,
+                bucket=bucket,
+                training_observed_rows=rule.observed_rows,
+                training_rare_levels=len(rule.rare),
+                grouped_rows=int(grouped.sum()),
+                unseen_rows=int((grouped & ~values.isin(rule.rare)).sum()),
+            )
+        return reports
 
     def _impute_missing(
         self, df: pd.DataFrame, excluded: set[str], *, use_training_history: bool,
