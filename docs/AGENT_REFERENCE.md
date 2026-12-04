@@ -321,12 +321,13 @@ variables **only**.
 `uvicorn omniforge.api.main:app` does not read `.env`.
 ### 7.2 Settings that are actually consumed **[V]**
 | Setting | Consumer |
-
 |---|---|
-| `default_tenant_id` | `core.security`, `api.auth` |
-| `paths.audit_log_path` | `api.auth`, `mlops.registry`, `mlops.continuous_training` |
-| `paths.workspace_dir` | `data.connectors` (allowed local DB roots) |
-| `security.api_key` | `api.auth` |
+| `default_tenant_id` | `core.security`, `api.auth`, MLOps audit fallbacks |
+| `random_seed` | `api.main` REST AutoML and forecasting; see [settings and seed audit](SETTINGS_AND_SEED_AUDIT.md) for scope |
+| `paths.audit_log_path` | `core.security`, `api.auth`, `mlops.registry`, `mlops.continuous_training` |
+| `paths.workspace_dir` | Tenant stores, jobs DB fallback, workspace sessions, version store, and connectors; also the default base for the other `paths` fields |
+| `security.api_key`, `security.jwt_*` | `api.auth` (API key resolution and JWT manager) |
+| `paths.artifact_store_dir`, `tracking_db_path`, `registry_db_path` | `mlops.tracking` and `mlops.registry` as SDK constructor defaults |
 | `security.auto_bootstrap_local_ui` | `api.auth` |
 | `api.cors_origins`, `api.cors_allow_credentials` | `api.main` |
 | `api.rate_limit_*` | `api.main` via `core.rate_limit.build_rate_limiter` |
@@ -334,13 +335,12 @@ variables **only**.
 | `api.csp_report_only_*`, `api.hsts_*` | `api.main` security-header middleware |
 | `jobs.*` (`max_workers`, `max_history`, `max_queue_depth`, `db_path`, `worker_timeout_seconds`) | `api.jobs` (job manager construction) **[V]** |
 | `paths.feature_store_dir` | `api.workbench` (tenant feature-store root; default tenant only) **[V]** |
-### 7.3 Declared but not consumed by any runtime code **[V][!]**
+### 7.3 Declared but not consumed through typed runtime settings **[V][!]**
 - `logging.*`, `compute.*`, `carbon.*`, `data.*`, `modeling.*` (including `always_compare_baselines`), 
 `automl.*`, `mlops.*` (including `drift_psi_*` and `retrain_on_critical_drift`), `copilot.*`, `ui.*`.
-- `security.enable_rbac`, `jwt_*`, `encryption_key`, `artifact_signing_key`, `encrypt_artifacts_at_rest`, 
-`pii_detection_enabled`, `compliance_profiles`.
-- `paths.{artifact_store_dir, cache_dir, tracking_db_path, registry_db_path}` (note: `feature_store_dir` **is** consumed - see 7.2). Registries 
-and trackers hard-code `./.omniforge_workspace/...` relative to the **current working directory** (`mlops/registry.py`, `mlops/tracking.py`). Run the server from a stable directory. `ensure_workspace_dirs()` also creates the configured paths, so the settings are not entirely inert **[V]**.
+- `security.enable_rbac`, `encryption_key`, `artifact_signing_key`, `encrypt_artifacts_at_rest`,
+`pii_detection_enabled`, `compliance_profiles`. Artifact-signing and encryption key resolution read environment variables directly.
+- `paths.cache_dir` is used only by explicit `ensure_workspace_dirs()`; no runtime cache consumer was found. Registry and tracker SDK constructor defaults, and the Workbench feature-store root, are consumed (see 7.2).
 - `api.host` and `api.port`. The real bind addresses come from the CLI, the launcher and the Makefile.
 ### 7.4 Defaults worth knowing **[V]**
 - CORS allows `http://localhost|127.0.0.1` on ports 8501, 8000 and 5173. `cors_allow_credentials=True` is 
@@ -649,10 +649,14 @@ always audited.
 15. Logs, audits and `to_dict()` outputs contain no raw PII or secrets.
 ⚠16. Anything that accepts a path or URL from a client must add its own confinement. `DataIngestionEngine.ingest` does not confine local paths. Only built-in `step_type` strings are accepted from JSON, so arbitrary Python callables are **not** reachable from the API.
 ### 17.1 Environment variables recognised
-Direct `os.getenv` / `os.environ` reads found by scanning `src/`, `scripts/` and `installer/` **[V]**. Any `OMNIFORGE_<SECTION>__<FIELD>` also maps onto a settings field via pydantic-settings (see 7.1); `.env.example` lists many such settings-driven vars (e.g. `OMNIFORGE_DEBUG`, `OMNIFORGE_API_HOST`, `OMNIFORGE_DATABASE_URL`) that do not appear as direct `os.getenv` calls. See 7.3 for settings that do nothing.
+The table lists direct environment reads in source, scripts, and installer code. Typed settings use
+`OMNIFORGE_<SECTION>__<FIELD>` for nested fields (see §7.1 and §7.3). For example, `OMNIFORGE_API__PORT`
+is a typed field with no binding consumer, whereas `OMNIFORGE_API_PORT` affects launch behavior.
+`OMNIFORGE_RANDOM_SEED` is a top-level typed setting consumed by the REST app: set it before startup.
+See the [settings and seed audit](SETTINGS_AND_SEED_AUDIT.md) for details.
+
 | Group | Variables |
 |---|---|
-
 | Mode and keys | `OMNIFORGE_ENVIRONMENT` / `ENVIRONMENT`, `OMNIFORGE_KEY_DIR`, 
 `OMNIFORGE_API_KEY`, `OMNIFORGE_SECURITY__API_KEY`, `OMNIFORGE_JWT_SECRET_KEY`, `OMNIFORGE_SECURITY__JWT_SECRET_KEY`, `OMNIFORGE_ENCRYPTION_KEY`, `OMNIFORGE_SECURITY__ENCRYPTION_KEY`, `OMNIFORGE_ARTIFACT_SIGNING_KEY`, `OMNIFORGE_SECURITY__ARTIFACT_SIGNING_KEY`, `OMNIFORGE_SECURITY__AUTO_BOOTSTRAP_LOCAL_UI` |
 | Pseudonymization | `OMNIFORGE_PSEUDONYM_SALT__<TENANT>`, 

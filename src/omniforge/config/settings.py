@@ -232,7 +232,7 @@ class UISettings(BaseModel):
 
 
 class OmniForgeSettings(BaseSettings):
-    """Master typed settings object populated from defaults, YAML, and ``OMNIFORGE_*`` env vars."""
+    """Runtime settings populated from typed defaults and ``OMNIFORGE_*`` environment variables."""
 
     model_config = SettingsConfigDict(
         env_prefix="OMNIFORGE_",
@@ -243,7 +243,7 @@ class OmniForgeSettings(BaseSettings):
 
     environment: str = "development"
     debug: bool = False
-    random_seed: int = 42
+    random_seed: int = Field(default=42, ge=0, le=2**32 - 1)
     default_tenant_id: str = "default-tenant"
 
     paths: PathsSettings = Field(default_factory=PathsSettings)
