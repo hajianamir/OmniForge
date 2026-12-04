@@ -610,7 +610,7 @@ export const App: React.FC = () => {
                     </select>
                   </label>
                   <label className="field">Test Ratio
-                    <input type="number" step={0.05} min={0.1} max={0.4} value={splitTestSize} onChange={(e) => setSplitTestSize(Number(e.target.value))} />
+                    <input type="number" step={0.05} min={0.05} max={0.4} value={splitTestSize} onChange={(e) => setSplitTestSize(Number(e.target.value))} />
                   </label>
                   <label className="field">CV Folds
                     <input type="number" min={2} max={10} value={splitCvFolds} onChange={(e) => setSplitCvFolds(Number(e.target.value))} />
@@ -628,6 +628,9 @@ export const App: React.FC = () => {
                       <input type="number" min={0} step={1} value={splitGap} onChange={(e) => setSplitGap(Number(e.target.value))} />
                     </label>
                   </div>
+                )}
+                {Boolean(ws.split_lock?.feature_fit_exclusions?.length) && (
+                  <p role="status">Excluded from the locked analysis because their fit rows could not be certified: {ws.split_lock?.feature_fit_exclusions?.join(', ')}. These columns remain in the dataset. Refit engineered features on the locked training rows to make them eligible for an outer fit.</p>
                 )}
                 {splitError && <div className="alert alert-error" role="alert">{splitError}</div>}
                 <div className="row">

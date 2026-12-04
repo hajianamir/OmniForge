@@ -87,10 +87,12 @@ def _builtin_step_handlers() -> dict[str, Callable[..., Any]]:
         target = ctx.get("split_target")
         if target is not None:
             kw["exclude_columns"] = list(dict.fromkeys([*(kw.get("exclude_columns") or []), target]))
-        if split_cfg is not None and split_cfg.time_col and ctx.get("split_result").strategy_used == "time_series":
-            kw["time_column"] = split_cfg.time_col
-            kw["causal_time_series"] = True
-            kw["exclude_columns"] = list(dict.fromkeys([*(kw.get("exclude_columns") or []), split_cfg.time_col]))
+        if split_cfg is not None:
+            if ctx.get("split_result").strategy_used == "time_series":
+                kw["time_column"] = split_cfg.time_col
+                kw["causal_time_series"] = True
+            controls = [column for column in (split_cfg.time_col, split_cfg.group_col) if column is not None]
+            kw["exclude_columns"] = list(dict.fromkeys([*(kw.get("exclude_columns") or []), *controls]))
         cleaner = DataCleaner(CleaningConfig(**kw))
         if isinstance(tr_df, pd.DataFrame) and isinstance(te_df, pd.DataFrame):
             tr_clean, report = cleaner.fit_transform(tr_df)
@@ -149,6 +151,10 @@ def _builtin_step_handlers() -> dict[str, Callable[..., Any]]:
     ) -> Any:
         from omniforge.features.engineering import FeatureConfig, FeatureEngineeringPipeline
 
+        split_cfg = ctx.get("split_config")
+        if split_cfg is not None:
+            controls = [column for column in (split_cfg.time_col, split_cfg.group_col) if column is not None]
+            kw["exclude_columns"] = list(dict.fromkeys([*(kw.get("exclude_columns") or []), *controls]))
         fe = FeatureEngineeringPipeline(FeatureConfig(**kw))
         tr_df = ctx.get("train_data")
         te_df = ctx.get("test_data")
@@ -245,6 +251,12 @@ def _builtin_step_handlers() -> dict[str, Callable[..., Any]]:
     ) -> Any:
         from omniforge.automl.pipeline_search import AutoMLPipelineSearch
 
+        if ctx.get("preprocessing_fit_scope") == "train_only":
+            raise PipelineError(
+                "AutoML cannot reuse preprocessing fitted on the outer training partition for inner validation. "
+                "Run AutoML on the split raw inputs so preprocessing is fitted within its training folds."
+            )
+
         fit_full = bool(kw.pop("fit_full_data", False))
         df = _prepare_train_and_holdout(ctx, input_key, target_column, fit_full_data=fit_full).dropna(subset=[target_column])
         X = df.drop(columns=[target_column])
@@ -256,7 +268,22 @@ def _builtin_step_handlers() -> dict[str, Callable[..., Any]]:
             if observed.empty:
                 raise PipelineError("The independent holdout has no observed target values.")
             holdout = (observed.drop(columns=[target_column]), observed[target_column])
-        res = AutoMLPipelineSearch(**kw).fit(X, y, holdout=holdout)
+        split_cfg = ctx.get("split_config")
+        holdout_strategy = None
+        if split_cfg is not None:
+            holdout_strategy = ctx.get("split_result").strategy_used
+            contract = {
+                "split_strategy": holdout_strategy,
+                "group_col": split_cfg.group_col if holdout_strategy == "group" else None,
+                "time_col": split_cfg.time_col if holdout_strategy == "time_series" else None,
+                "gap": split_cfg.gap if holdout_strategy == "time_series" else 0,
+                "random_seed": split_cfg.random_seed,
+            }
+            for key, value in contract.items():
+                if key in kw and kw[key] != value and not (key == "split_strategy" and kw[key] == "auto"):
+                    raise PipelineError(f"AutoML {key} must match the declared split contract.")
+            kw.update(contract)
+        res = AutoMLPipelineSearch(**kw).fit(X, y, holdout=holdout, holdout_strategy=holdout_strategy)
         ctx.set("automl_result", res)
         ctx.set("trained_model", res.best_model)
         return res

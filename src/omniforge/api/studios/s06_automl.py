@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -22,6 +23,7 @@ from omniforge.api.studios.schemas import (
 )
 from omniforge.automl.backends import AutoMLBackendHub, probe_automl_backends
 from omniforge.core.exceptions import DataValidationError, EvaluationError, FeatureEngineeringError
+from omniforge.core.types import TaskType
 from omniforge.core.utils import model_supports_class_probabilities, to_json_object
 from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig, SplitStrategyType
 from omniforge.evaluation.equations import ModelEquationExtractor, portable_formula_warning
@@ -32,6 +34,7 @@ from omniforge.evaluation.metrics import (
     validate_predicted_labels,
 )
 from omniforge.features.inference import WorkbenchInputPreprocessor
+from omniforge.features.workbench_selection import PreparedSelectionFoldTransform, PreparedSelectionRecipe
 from omniforge.models.baselines import BaselineBenchmarkSuite, BaselineEvidence, baseline_feature_evidence
 from omniforge.models.deep import (
     CNN1DModel,
@@ -42,7 +45,12 @@ from omniforge.models.deep import (
     TabNetModel,
 )
 from omniforge.models.nonparametric import NonParametricAnalyticalSuite
-from omniforge.ui.state import clear_supervisory_evaluation, record_active_holdout
+from omniforge.ui.state import (
+    clear_supervisory_evaluation,
+    get_studio_results,
+    record_active_holdout,
+    verify_model_fit_scope,
+)
 
 router = APIRouter(tags=["workbench-s06"])
 
@@ -80,6 +88,25 @@ def _modeling_scope(
     return target, columns
 
 
+def _prepared_selection_scope(state: dict[str, Any], target: str) -> dict[str, Any] | None:
+    prepared = get_studio_results(state).get("s05_select")
+    if not isinstance(prepared, dict) or prepared.get("run_scope_target") != target:
+        return None
+    scope = prepared.get("run_scope")
+    return {**scope, "id": prepared.get("run_scope_id"), "fold_recipe": prepared.get("fold_recipe")} if isinstance(scope, dict) else None
+
+
+def _reject_precomputed_selection(scope: dict[str, Any] | None, ignored: list[str]) -> None:
+    """Catch the legacy Studio 05 handoff, including partial reuse or additional manual exclusions."""
+    preselected = set(scope.get("ignored_columns") or ()) if scope is not None else set()
+    if preselected.intersection(ignored):
+        raise HTTPException(
+            status_code=400,
+            detail="Studio 05 exclusions were fitted on the outer training rows. Use the Multi-Layer Stacker's "
+                   "fold-local Studio 05 recipe, or run without these prepared exclusions.",
+        )
+
+
 @router.get("/s06/backends")
 def s06_list_backends() -> dict[str, Any]:
     return to_json_object({"automl_backends": probe_automl_backends()})
@@ -93,6 +120,18 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
     df = _wb().get_analysis_dataframe(state, active_df)
     targets = _wb().get_selected_targets(state, active_df)
     target, columns = _modeling_scope(df, targets, req.target, req.ignored_columns)
+    prepared = _prepared_selection_scope(state, target)
+    _reject_precomputed_selection(prepared, req.ignored_columns)
+    recipe = None
+    if req.prepared_selection_id is not None:
+        if (
+            not prepared or prepared.get("id") != req.prepared_selection_id
+            or not isinstance(prepared.get("fold_recipe"), dict) or not state.get("uap_split_lock")
+        ):
+            raise HTTPException(status_code=409, detail="Prepare a new Studio 05 scope for this target and Split Lock.")
+        if req.backend.strip().lower() != "multi_layer_stacker":
+            raise HTTPException(status_code=400, detail="Only the Multi-Layer Stacker can refit a Studio 05 recipe inside every fold.")
+        recipe = PreparedSelectionRecipe.model_validate(prepared["fold_recipe"])
     scope_lock = state.get("uap_split_lock")
     scope_targets = tuple(targets)
     scope_exclusions = tuple(_wb().get_excluded_columns(state, active_df))
@@ -104,6 +143,7 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
         columns = [column for column in columns if column not in controls]
     if len(columns) < 2:
         raise HTTPException(status_code=400, detail="No predictors remain after removing Split Lock control columns.")
+    verify_model_fit_scope(active_df, columns, None, nested=True)
     automl_source = train_df.loc[:, columns]
     if int(automl_source[target].notna().sum()) < 10:
         raise HTTPException(status_code=400, detail="The training partition needs at least 10 observed target values.")
@@ -148,6 +188,11 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
         holdout = _prepare_holdout(test_source, target, input_preprocessor)
         work_df = X.copy()
         work_df[target] = y.to_numpy()
+        fold_options = split_options(target)
+        if recipe is not None:
+            fold_options["fold_transform_factory"] = partial(
+                PreparedSelectionFoldTransform, recipe=recipe, classification=task != TaskType.REGRESSION,
+            )
         res = AutoMLBackendHub.run(
             work_df,
             target_col=target,
@@ -159,7 +204,8 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
             max_inference_latency_ms=req.max_inference_latency_ms,
             holdout=holdout,
             holdout_strategy=holdout_strategy,
-            **split_options(target),
+            strict_native_duplicates=holdout is None,
+            **fold_options,
         )
         if cancellation_token is not None:
             cancellation_token.checkpoint()
@@ -177,6 +223,9 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
 
         regression = task == _wb().TaskType.REGRESSION
         evaluation = res.extra.get("evaluation") or {}
+        if recipe is not None:
+            evaluation["feature_selection_fit_scope"] = "each_training_fold"
+            evaluation["prepared_selection_id"] = req.prepared_selection_id
         if lock:
             evaluation.update({
                 "split_lock_strategy": strategy,
@@ -212,7 +261,7 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
         if (
             state.get("uap_df") is not active_df
             or state.get("uap_split_lock") is not scope_lock
-            or tuple(state.get("uap_targets") or ()) != scope_targets
+            or tuple(_wb().get_selected_targets(state, active_df)) != scope_targets
             or tuple(_wb().get_excluded_columns(state, active_df)) != scope_exclusions
         ):
             raise HTTPException(status_code=409, detail="The workspace changed during training. Start a new AutoML run.")
@@ -380,10 +429,12 @@ def s06_run_nonparametric_analytical(
     df = _wb().get_analysis_dataframe(state, active_df)
     targets = _wb().get_selected_targets(state, df)
     target, columns = _modeling_scope(df, targets, req.target, req.ignored_columns)
+    _reject_precomputed_selection(_prepared_selection_scope(state, target), req.ignored_columns)
     train_df, test_df, lock = _wb().get_active_split_frames(state, active_df)
     if lock:
         controls = {lock.get(key) for key in ("row_id_col", "group_col", "time_col")}
         columns = [column for column in columns if column == target or column not in controls]
+    verify_model_fit_scope(active_df, columns, None, nested=True)
     observed = train_df.loc[train_df[target].notna()]
     X, y = observed.loc[:, [column for column in columns if column != target]], observed[target]
     if len(X) < 12 or X.shape[1] < 1:
@@ -489,6 +540,7 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
     df = _wb().get_analysis_dataframe(state, active_df)
     targets = _wb().get_selected_targets(state, active_df)
     target, columns = _modeling_scope(df, targets, req.target, req.ignored_columns)
+    _reject_precomputed_selection(_prepared_selection_scope(state, target), req.ignored_columns)
     scope_lock = state.get("uap_split_lock")
     scope_exclusions = tuple(_wb().get_excluded_columns(state, active_df))
     train, test, lock = _wb().get_active_split_frames(state, active_df)
@@ -561,6 +613,7 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
     if selection.audit_report is None or not selection.audit_report.passed:
         raise HTTPException(status_code=400, detail="The development split failed its leakage audit.")
     fit = train.iloc[selection.train_indices].loc[:, columns]
+    verify_model_fit_scope(active_df, columns, fit.index)
     validation = train.iloc[selection.test_indices].loc[:, columns]
     if len(fit) < 2 or len(validation) < 2:
         raise HTTPException(status_code=400, detail="At least two rows are required in each development partition.")

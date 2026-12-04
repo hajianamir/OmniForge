@@ -507,9 +507,21 @@ def _discretize_series(ser: pd.Series, max_bins: int = 6) -> pd.Series:
             return binned.astype(str).where(ser.notna(), "Missing")
         except Exception:
             pass
-    str_ser = ser.where(ser.notna(), "Missing").astype(str)
-    top = list(str_ser.value_counts().head(max_bins).index)
-    return str_ser.map(lambda v: v if v in top else "Other")
+    labels = ser.astype("string")
+    counts = labels.value_counts()
+    occupied = set(counts.index)
+
+    def bucket(name: str) -> str:
+        label = name
+        index = 2
+        while label in occupied:
+            label = f"{name} ({index})"
+            index += 1
+        return label
+
+    top = counts.head(max_bins).index
+    missing, other = bucket("Missing"), bucket("Other")
+    return labels.where(labels.isna() | labels.isin(top), other).fillna(missing)
 
 
 @dataclass
@@ -1963,8 +1975,8 @@ def _build_empirical_ecdf_ks(
     else:
         tr_df, te_df, lock = get_active_split_frames(state, df)
         if tr_df is not None and te_df is not None and lock is not None and col_x in tr_df.columns and col_x in te_df.columns:
-            tr_a = pd.to_numeric(tr_df[col_x], errors="coerce").dropna().to_numpy(dtype=float)
-            te_a = pd.to_numeric(te_df[col_x], errors="coerce").dropna().to_numpy(dtype=float)
+            tr_a = ser.reindex(tr_df.index).dropna().to_numpy(dtype=float)
+            te_a = ser.reindex(te_df.index).dropna().to_numpy(dtype=float)
             if len(tr_a) >= 3 and len(te_a) >= 3:
                 raw_groups = [("Train Split", tr_a), ("Test Split", te_a)]
                 group_desc = "Train vs. Locked Test Split"

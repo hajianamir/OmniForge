@@ -70,7 +70,7 @@ SUPPORTED_CLOUD_SCHEMES: Final[tuple[str, ...]] = (
     "https",
 )
 
-# Regional grid carbon intensity defaults (gCO2eq per kWh)
+# Legacy regional grid assumptions (gCO2eq per kWh); original dataset and reference year were not recorded.
 CARBON_INTENSITY_BY_COUNTRY: Final[dict[str, float]] = {
     "DEU": 380.0,
     "USA": 379.0,

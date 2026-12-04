@@ -108,7 +108,7 @@ class SplitConfig(BaseModel):
     """Configuration governing leakage-safe train/validation/test splitting and cross-validation."""
 
     strategy: SplitStrategyType = "auto"
-    test_size: float = Field(default=0.20, gt=0.05, lt=0.60)
+    test_size: float = Field(default=0.20, ge=0.05, lt=0.60)
     val_size: float = Field(default=0.0, ge=0.0, lt=0.40)
     cv_folds: int = Field(default=5, ge=2, le=20)
     group_col: str | None = None
@@ -190,11 +190,14 @@ class LeakageSafeSplitter:
         work = df.reset_index(drop=True)
         n = len(work)
         strategy = self.resolve_strategy(work, target_col=target_col)
+        requested_strategy = strategy
+        allocation_warnings: list[str] = []
         all_pos = np.arange(n, dtype=int)
 
         train_idx: np.ndarray
         val_idx = np.array([], dtype=int)
         test_idx: np.ndarray
+        strat_vec: np.ndarray | None = None
 
         if strategy == "time_series":
             clock = _temporal_clock(work, self.config.time_col)
@@ -235,7 +238,12 @@ class LeakageSafeSplitter:
             tr_raw, te_raw = next(gss.split(all_pos, groups=groups))
             train_idx = np.asarray(tr_raw, dtype=int)
             test_idx = np.asarray(te_raw, dtype=int)
-            if self.config.val_size > 0.0 and len(np.unique(groups[train_idx])) >= 2:
+            if self.config.val_size > 0.0:
+                if len(np.unique(groups[train_idx])) < 2:
+                    raise DataValidationError(
+                        "Grouped validation requires at least two groups after reserving the test partition.",
+                        suggestions=["Reduce the test size or provide more groups; do not split the same group across partitions."],
+                    )
                 rel_val = min(0.45, self.config.val_size / max(1.0 - self.config.test_size, 0.2))
                 gss_v = GroupShuffleSplit(n_splits=1, test_size=rel_val, random_state=self.config.random_seed + 1)
                 sub_tr, sub_va = next(gss_v.split(train_idx, groups=groups[train_idx]))
@@ -243,7 +251,6 @@ class LeakageSafeSplitter:
                 train_idx = train_idx[sub_tr]
 
         elif strategy == "stratified":
-            strat_vec: np.ndarray | None = None
             if target_col and target_col in work.columns:
                 t_ser = work[target_col]
                 if pd.api.types.is_numeric_dtype(t_ser) and t_ser.nunique(dropna=True) > 15:
@@ -262,10 +269,13 @@ class LeakageSafeSplitter:
                         strat_vec = cand
 
             if strat_vec is not None:
-                n_test_est = max(1, int(np.floor(n * self.config.test_size)))
-                if n_test_est < len(np.unique(strat_vec)):
+                n_test_est = int(np.ceil(n * self.config.test_size))
+                if min(n_test_est, n - n_test_est) < len(np.unique(strat_vec)):
                     strat_vec = None
 
+            if strat_vec is None:
+                strategy = "random"
+                allocation_warnings.append("Stratification was infeasible; train/test allocation was unstratified.")
             tr_raw, te_raw = train_test_split(
                 all_pos,
                 test_size=self.config.test_size,
@@ -277,11 +287,13 @@ class LeakageSafeSplitter:
             if self.config.val_size > 0.0 and len(train_idx) >= 6:
                 rel_val = min(0.45, self.config.val_size / max(1.0 - self.config.test_size, 0.2))
                 sub_strat = strat_vec[train_idx] if strat_vec is not None else None
+                n_val_est = int(np.ceil(len(train_idx) * rel_val))
                 if sub_strat is not None and (
                     pd.Series(sub_strat).value_counts().min() < 2
-                    or int(np.floor(len(train_idx) * rel_val)) < len(np.unique(sub_strat))
+                    or min(n_val_est, len(train_idx) - n_val_est) < len(np.unique(sub_strat))
                 ):
                     sub_strat = None
+                    allocation_warnings.append("Validation stratification was infeasible; validation allocation was unstratified.")
                 sub_tr, sub_va = train_test_split(
                     train_idx, test_size=rel_val, random_state=self.config.random_seed + 1, stratify=sub_strat
                 )
@@ -301,6 +313,12 @@ class LeakageSafeSplitter:
                 train_idx = np.asarray(sub_tr, dtype=int)
                 val_idx = np.asarray(sub_va, dtype=int)
 
+        if requested_strategy == "stratified" and strategy == "stratified":
+            if strat_vec is not None:
+                n_strata = len(np.unique(strat_vec))
+                for label, indices in (("train", train_idx), ("test", test_idx), ("validation", val_idx)):
+                    if len(indices) and len(np.unique(strat_vec[indices])) < n_strata:
+                        allocation_warnings.append(f"The {label} partition does not contain every requested stratum.")
         train_df = work.iloc[train_idx].copy()
         test_df = work.iloc[test_idx].copy()
         val_df = work.iloc[val_idx].copy() if len(val_idx) > 0 else None
@@ -312,6 +330,7 @@ class LeakageSafeSplitter:
             val_idx=val_idx,
             strategy_used=strategy,
         )
+        audit.warnings.extend(allocation_warnings)
         logger.info(
             "leakage_safe_split_created",
             strategy=strategy,

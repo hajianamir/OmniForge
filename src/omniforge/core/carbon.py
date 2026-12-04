@@ -20,6 +20,16 @@ logger = get_logger(__name__)
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+def _nonnegative_finite(value: object) -> float | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
 class CarbonTracker:
     """Context manager measuring compute energy (kWh) and emissions (kgCO2eq).
 
@@ -35,6 +45,8 @@ class CarbonTracker:
         *,
         country_iso: str = "DEU",
         grid_intensity_g_per_kwh: float | None = None,
+        grid_intensity_reference: str | None = None,
+        grid_intensity_reference_year: int | None = None,
         pue: float = 1.25,
         cpu_tdp_watts: float = 65.0,
         gpu_tdp_watts: float = 250.0,
@@ -47,8 +59,12 @@ class CarbonTracker:
         self.grid_intensity = (
             float(grid_intensity_g_per_kwh)
             if grid_intensity_g_per_kwh is not None
-            else CARBON_INTENSITY_BY_COUNTRY.get(self.country_iso, 475.0)
+            else CARBON_INTENSITY_BY_COUNTRY.get(self.country_iso, CARBON_INTENSITY_BY_COUNTRY["GLOBAL"])
         )
+        self._grid_factor_reference = grid_intensity_reference if grid_intensity_g_per_kwh is not None else None
+        self._grid_factor_year = grid_intensity_reference_year if grid_intensity_g_per_kwh is not None else None
+        self._grid_factor_source = "caller_configured" if grid_intensity_g_per_kwh is not None else "legacy_undocumented"
+        self._grid_factor_region = self.country_iso if grid_intensity_g_per_kwh is not None or self.country_iso in CARBON_INTENSITY_BY_COUNTRY else "GLOBAL"
         self.pue = max(1.0, float(pue))
         self.cpu_tdp_watts = float(cpu_tdp_watts)
         self.gpu_tdp_watts = float(gpu_tdp_watts)
@@ -61,6 +77,7 @@ class CarbonTracker:
         self._started_at: str = ""
         self._process = psutil.Process()
         self._cc_tracker: Any = None
+        self._codecarbon_start_failure: str | None = None
         self.report: CarbonReport | None = None
 
     def start(self) -> None:
@@ -71,6 +88,8 @@ class CarbonTracker:
         self._start_wall = time.perf_counter()
         cpu_times = self._process.cpu_times()
         self._start_cpu_time = float(cpu_times.user + cpu_times.system)
+        self._cc_tracker = None
+        self._codecarbon_start_failure = None
         if self.use_codecarbon:
             try:
                 from codecarbon import OfflineEmissionsTracker
@@ -86,6 +105,14 @@ class CarbonTracker:
             except Exception as exc:
                 logger.warning("codecarbon_fallback", error_type=type(exc).__name__)
                 self._cc_tracker = None
+                self._codecarbon_start_failure = "codecarbon_start_failed"
+
+    def _grid_provenance(self, *, applied: bool) -> dict[str, Any]:
+        return {
+            "source": self._grid_factor_source, "reference": self._grid_factor_reference,
+            "reference_year": self._grid_factor_year, "region": self._grid_factor_region,
+            "applied_to_emissions": applied,
+        }
 
     def stop(self) -> CarbonReport:
         """Stop measurement and produce a :class:`CarbonReport`."""
@@ -94,7 +121,10 @@ class CarbonTracker:
             self.report = CarbonReport(
                 operation_name=self.operation_name,
                 tracker_backend="disabled",
-                metadata={"energy_source": "unmeasured", "emissions_source": "unmeasured"},
+                metadata={
+                    "energy_source": "unmeasured", "emissions_source": "unmeasured",
+                    "grid_intensity_provenance": self._grid_provenance(applied=False),
+                },
                 country_iso=self.country_iso,
                 grid_intensity_g_per_kwh=self.grid_intensity,
                 pue=self.pue,
@@ -133,20 +163,33 @@ class CarbonTracker:
         backend = "omniforge_hardware_estimator"
         energy_source = emissions_source = "modeled_estimate"
 
+        fallback_reason = self._codecarbon_start_failure
         if self._cc_tracker is not None:
             try:
                 cc_emissions_kg = self._cc_tracker.stop()
                 cc_data = getattr(self._cc_tracker, "final_emissions_data", None)
-                cc_energy = getattr(cc_data, "energy_consumed", None)
-                if cc_emissions_kg is not None and math.isfinite(cc_emissions_kg) and cc_emissions_kg >= 0:
-                    emissions_kg = float(cc_emissions_kg)
+                cc_energy = _nonnegative_finite(getattr(cc_data, "energy_consumed", None))
+                cc_emissions = _nonnegative_finite(cc_emissions_kg)
+                if cc_energy is None:
+                    # Do not pair CodeCarbon emissions with an energy estimate
+                    # that came from a different activity calculation.
+                    fallback_reason = "invalid_codecarbon_energy"
+                elif cc_emissions is None or not math.isfinite(cc_emissions * 1000.0):
+                    fallback_reason = "invalid_codecarbon_emissions"
+                    if math.isfinite(cc_energy * self.grid_intensity):
+                        energy_kwh = cc_energy
+                        emissions_g = energy_kwh * self.grid_intensity
+                        emissions_kg = emissions_g / 1000.0
+                        backend = "codecarbon_energy_with_offline_factor"
+                        energy_source = "codecarbon"
+                else:
+                    energy_kwh = cc_energy
+                    emissions_kg = cc_emissions
                     emissions_g = emissions_kg * 1000.0
-                    backend = emissions_source = "codecarbon"
-                if cc_energy is not None and math.isfinite(cc_energy) and cc_energy >= 0:
-                    energy_kwh = float(cc_energy)
-                    backend = energy_source = "codecarbon"
+                    backend = energy_source = emissions_source = "codecarbon"
             except Exception as exc:
                 logger.warning("codecarbon_stop_failed", error_type=type(exc).__name__)
+                fallback_reason = "codecarbon_stop_failed"
 
         # Green score rewards lower emissions per run (exponentially decaying scale)
         green_score = round(100.0 * float(pow(2.718281828, -emissions_g / 50.0)), 2)
@@ -155,8 +198,10 @@ class CarbonTracker:
             operation_name=self.operation_name,
             tracker_backend=backend,
             metadata={
+                "grid_intensity_provenance": self._grid_provenance(applied=emissions_source == "modeled_estimate"),
                 "energy_source": energy_source,
                 "emissions_source": emissions_source,
+                "codecarbon_fallback_reason": fallback_reason,
                 "gpu_attribution": gpu_attribution,
                 "modeled_cpu_tdp_watts": self.cpu_tdp_watts,
                 "modeled_ram_watts_per_gib": 0.3725,

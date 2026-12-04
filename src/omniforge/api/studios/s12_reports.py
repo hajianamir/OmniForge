@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import math
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -17,6 +18,7 @@ from omniforge.api.studios.schemas import ReportCompileReq, wb_cache_and_respond
 from omniforge.core.performance import downsample_table_for_plot
 from omniforge.core.utils import to_json_object
 from omniforge.reporting import REPORT_PRESETS, REPORT_SECTIONS_CATALOG, ReportGenerator, compute_raw_vs_processed_diff
+from omniforge.ui.state import StudySnapshot, study_lock
 
 router = APIRouter(tags=["workbench-s12"])
 
@@ -84,10 +86,75 @@ def s12_report_catalog(x_session_id: str | None = Header(default="default")) -> 
     )
 
 
-def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dict[str, Any]:
+# Compilers consume only these published inputs alongside the study projection.
+_REPORT_INPUT_KEYS = (
+    "uap_active_model_metrics",
+    "uap_active_model_name",
+    "uap_anomaly_meta",
+    "uap_automl",
+    "uap_causal_result",
+    "uap_clean_report",
+    "uap_clustering_result",
+    "uap_dataset_name",
+    "uap_deleted_records_log",
+    "uap_diag_report",
+    "uap_dl_benchmark_df",
+    "uap_eda_report",
+    "uap_exclusions",
+    "uap_fairness_result",
+    "uap_forecast_report",
+    "uap_fs_scores",
+    "uap_fs_selected_cols",
+    "uap_future_prediction_result",
+    "uap_hypothesis_battery",
+    "uap_intake_audit",
+    "uap_lineage",
+    "uap_mining_result",
+    "uap_model_equations",
+    "uap_opt_result",
+    "uap_quality",
+    "uap_raw_df",
+    "uap_risk_report",
+    "uap_sim_result",
+    "uap_supervisory_result",
+    "uap_supervisory_scored_df",
+)
+
+
+@dataclass(frozen=True)
+class _ReportInputs:
+    study: StudySnapshot
+    values: dict[str, Any]
+    refs: dict[str, Any]
+
+    @classmethod
+    def capture(cls, state: dict[str, Any]) -> _ReportInputs:
+        study = StudySnapshot.capture(state, _wb()._require_df(state))
+        refs = {key: state.get(key) for key in _REPORT_INPUT_KEYS}
+        # Append-only logs must not grow inside an in-progress report. Other
+        # values are published by replacement, so avoid cloning model objects.
+        values = {key: list(value) if isinstance(value, list) else value for key, value in refs.items()}
+        return cls(study, values, refs)
+
+    def check(self, state: dict[str, Any]) -> None:
+        if not self.study.is_current(state) or any(
+            state.get(key) is not original
+            or (isinstance(original, list) and len(original) != len(self.values[key]))
+            for key, original in self.refs.items()
+        ):
+            raise HTTPException(status_code=409, detail="The study scope or report inputs changed while compiling. Compile the report again.")
+
+
+def _compile_report_payload(
+    state: dict[str, Any], req: ReportCompileReq, *, inputs: _ReportInputs | None = None,
+) -> dict[str, Any]:
+    """Build a report from captured inputs without publishing it."""
+    if inputs is None:
+        with study_lock(state):
+            inputs = _ReportInputs.capture(state)
+    state = inputs.values
     wb = _wb()
-    active_df = wb._require_df(state)
-    df = wb.get_analysis_dataframe(state, active_df)
+    active_df, df = inputs.study.active, inputs.study.frame
     omitted = set(active_df.columns) - set(df.columns)
     raw_df = state.get("uap_raw_df")
     # Workspace quality describes the full active dataset. A scoped report
@@ -98,8 +165,7 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
     q_dict: dict[str, Any] = to_json_object(
         quality.model_dump() if hasattr(quality, "model_dump") else quality
     )
-    targets = wb.get_selected_targets(state, df)
-    study_targets = tuple(targets)
+    targets = list(inputs.study.targets)
     modeling = state.get("uap_automl")
     model_name = state.get("uap_active_model_name")
     metrics = state.get("uap_active_model_metrics") or {}
@@ -139,7 +205,9 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
         if "data_exclusions" in selected_set:
             # Compare complete row populations for the forensic audit, excluding
             # the original source columns of study exclusions even after renaming.
-            raw_vs_processed = compute_raw_vs_processed_diff(raw_df.drop(columns=list(excluded_sources)), df)
+            raw_vs_processed = compute_raw_vs_processed_diff(
+                raw_df.drop(columns=list(excluded_sources)), df, column_sources=chart_sources,
+            )
     payload = gen.build_report(
         title=req.title,
         author=req.author,
@@ -345,21 +413,12 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
                 }
             )
 
-    if (
-        state.get("uap_df") is not active_df
-        or tuple(state.get("uap_targets") or ()) != study_targets
-        or omitted != (set(wb.get_excluded_columns(state, active_df)) | set(wb.get_audit_only_columns(state, active_df)))
-    ):
-        raise HTTPException(status_code=409, detail="The study scope changed while compiling. Compile the report again.")
-    if not omitted and state.get("uap_quality") is None:
-        state["uap_quality"] = quality
     payload["study_scope"] = {
         "study_rows": len(df),
         "study_columns": df.shape[1],
         "omitted_columns": len(omitted),
         "derived_table_and_chart_rows": len(report_df),
     }
-    state["uap_report_payload"] = payload
     return cast(dict[str, Any], payload)
 
 
@@ -367,8 +426,9 @@ def _compile_report_payload(state: dict[str, Any], req: ReportCompileReq) -> dic
 def s12_compile_report(req: ReportCompileReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
-    payload = _compile_report_payload(state, req)
-    _wb().record_lineage(state, "Reporting", f"Compiled '{req.title}'", f"Sections={len(payload.get('sections', []))}")
+    with study_lock(state):
+        inputs = _ReportInputs.capture(state)
+    payload = _compile_report_payload(state, req, inputs=inputs)
     chart_previews = []
     for ch in (payload.get("charts") or [])[:12]:
         if isinstance(ch, dict):
@@ -400,43 +460,36 @@ def s12_compile_report(req: ReportCompileReq, x_session_id: str | None = Header(
                 "columns": [str(c) for c in trows.columns],
                 "preview": trows.head(15).to_dict(orient="records"),
             }
-    return wb_cache_and_respond(
-        state,
-        sid,
-        "s12_report",
-        {
-            "title": payload.get("title"),
-            "executive_summary": payload.get("executive_summary"),
-            "sections": [
-                {
-                    "id": s.get("section_id") or s.get("id"),
-                    "title": s.get("title") or s.get("heading"),
-                    "category": s.get("category", "Report"),
-                    "narrative": s.get("narrative") if s.get("narrative") is not None else s.get("body"),
-                    "highlights": s.get("bullets") or s.get("highlights") or [],
-                }
-                for s in payload.get("sections", [])
-            ],
-            "table_names": list((payload.get("tables") or {}).keys()),
-            "table_previews": table_previews,
-            "n_charts": len(payload.get("charts") or []),
-            "chart_previews": chart_previews,
-            **({"decision_results": payload["decision_results"]} if "decision_results" in payload else {}),
-            "study_scope": payload["study_scope"],
-        },
-    )
+    body = {
+        "title": payload.get("title"),
+        "executive_summary": payload.get("executive_summary"),
+        "sections": [
+            {
+                "id": s.get("section_id") or s.get("id"),
+                "title": s.get("title") or s.get("heading"),
+                "category": s.get("category", "Report"),
+                "narrative": s.get("narrative") if s.get("narrative") is not None else s.get("body"),
+                "highlights": s.get("bullets") or s.get("highlights") or [],
+            }
+            for s in payload.get("sections", [])
+        ],
+        "table_names": list((payload.get("tables") or {}).keys()),
+        "table_previews": table_previews,
+        "n_charts": len(payload.get("charts") or []),
+        "chart_previews": chart_previews,
+        **({"decision_results": payload["decision_results"]} if "decision_results" in payload else {}),
+        "study_scope": payload["study_scope"],
+    }
+    with study_lock(state):
+        inputs.check(state)
+        state["uap_report_payload"] = payload
+        _wb().record_lineage(state, "Reporting", f"Compiled '{req.title}'", f"Sections={len(payload.get('sections', []))}")
+        return wb_cache_and_respond(state, sid, "s12_report", body)
 
 
 @router.get("/s12/export/{fmt}", dependencies=[Depends(require_permission("report:generate"))])
 def s12_export_report(fmt: str, x_session_id: str | None = Header(default="default")) -> StreamingResponse:
     state = _wb().get_session_state(_wb()._sid(x_session_id))
-    payload = state.get("uap_report_payload")
-    if payload is None:
-        payload = _compile_report_payload(state, ReportCompileReq())
-    elif "study_scope" not in payload:
-        active_df = _wb()._require_df(state)
-        if _wb().get_analysis_dataframe(state, active_df) is not active_df:
-            raise HTTPException(status_code=409, detail="Compile this saved report again to apply the current study scope.")
     ext_map = {
         "docx": (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
         "pdf": (".pdf", "application/pdf"),
@@ -451,11 +504,24 @@ def s12_export_report(fmt: str, x_session_id: str | None = Header(default="defau
     key = fmt.lower()
     if key not in ext_map:
         raise HTTPException(status_code=400, detail=f"Unsupported export format '{fmt}'. Supported: {sorted(ext_map.keys())}")
+    with study_lock(state):
+        study = StudySnapshot.capture(state, _wb()._require_df(state))
+        saved = state.get("uap_report_payload")
+        inputs = _ReportInputs.capture(state) if saved is None else None
+        if saved is not None and "study_scope" not in saved and study.frame is not study.active:
+            raise HTTPException(status_code=409, detail="Compile this saved report again to apply the current study scope.")
+    payload = _compile_report_payload(state, ReportCompileReq(), inputs=inputs) if inputs is not None else saved
     ext, media = ext_map[key]
     with tempfile.TemporaryDirectory() as tmpd:
         out_path = Path(tmpd) / f"omniforge_report{ext}"
         exported = ReportGenerator().export(payload, out_path, fmt=cast(Any, key))
         data = exported.read_bytes()
+    with study_lock(state):
+        if not study.is_current(state) or state.get("uap_report_payload") is not saved:
+            raise HTTPException(status_code=409, detail="The study or compiled report changed during export. Export again.")
+        if inputs is not None:
+            inputs.check(state)
+            state["uap_report_payload"] = payload
     return StreamingResponse(
         io.BytesIO(data),
         media_type=media,

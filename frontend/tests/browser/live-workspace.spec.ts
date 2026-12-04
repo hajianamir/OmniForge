@@ -398,3 +398,88 @@ test('failed chronological lock shows the audit error and allows a corrected spl
   expect((await accepted.json()).split_lock).toMatchObject({ time_col: 'clock', gap: 2, audit_report: { passed: true } });
   await expect(page.getByRole('button', { name: /Split Locked.*Audit passed/ })).toBeVisible();
 });
+
+test('locked analysis discloses an uncertified feature and clears the warning after a training-only refit', async ({ page }) => {
+  await page.addInitScript((key) => localStorage.setItem('omniforge_api_key', key), apiKey!);
+  await page.goto('/');
+  const rows = ['clock,part,target', ...Array.from({ length: 60 }, (_, i) => `${i},part-${i},${i * i + 1}`)];
+  await page.locator('input[accept=".csv,.tsv,.xlsx,.xls,.xlsm,.parquet,.json"]').setInputFiles({
+    name: 'feature-fit.csv', mimeType: 'text/csv', buffer: Buffer.from(rows.join('\n')),
+  });
+  await expect(page.getByText(/Ingested 'feature-fit.csv'/)).toBeVisible();
+  await page.locator('[data-studio="05"]').click();
+  const generate = page.getByRole('button', { name: /Generate & Commit Features/ });
+  await generate.click();
+  await expect(page.getByText(/Created \d+ engineered features/)).toBeVisible();
+  await page.getByRole('button', { name: 'Split Lock', exact: true }).click();
+  const dialog = page.locator('.modal-panel');
+  await dialog.getByLabel('Strategy').selectOption('time_series');
+  await dialog.getByLabel('Time column').selectOption('clock');
+  await dialog.getByRole('button', { name: 'Lock Train/Test Split' }).click();
+  const locked = page.getByRole('button', { name: /^Split Locked/ });
+  await locked.click();
+  const warning = dialog.getByRole('status').filter({ hasText: 'could not be certified' });
+  await expect(warning).toContainText('part__freq');
+  await dialog.getByRole('button', { name: 'Lock Train/Test Split' }).click();
+  await expect(dialog).toBeHidden();
+  const refresh = page.waitForResponse(r => r.url().endsWith('/s05/engineer') && r.request().method() === 'POST');
+  await generate.click();
+  const response = await refresh;
+  expect(response.ok()).toBe(true);
+  expect((await response.json()).state.split_lock.feature_fit_exclusions).not.toContain('part__freq');
+  await locked.click();
+  await expect(warning).toHaveCount(0);
+});
+
+test('Studio 06 sends the prepared recipe identifier instead of outer-selected columns', async ({ page }) => {
+  test.setTimeout(75_000);
+  await page.addInitScript((key) => localStorage.setItem('omniforge_api_key', key), apiKey!);
+  await page.goto('/');
+  const rows = ['signal,noise,target', ...Array.from({ length: 144 }, (_, i) => `${i},${(17 * i) % 37},${3 * i + i % 11}`)];
+  await page.locator('input[accept=".csv,.tsv,.xlsx,.xls,.xlsm,.parquet,.json"]').setInputFiles({
+    name: 'fold-local-selection.csv', mimeType: 'text/csv', buffer: Buffer.from(rows.join('\n')),
+  });
+  await expect(page.getByText(/Ingested 'fold-local-selection.csv'/)).toBeVisible();
+  await page.getByRole('button', { name: 'Split Lock', exact: true }).click();
+  await page.getByRole('button', { name: 'Lock Train/Test Split' }).click();
+  await expect(page.getByRole('button', { name: /^Split Locked/ })).toBeVisible();
+  await page.locator('[data-studio="05"]').click();
+  const [prepared] = await Promise.all([
+    page.waitForResponse('**/api/workbench/s05/select'),
+    page.getByRole('button', { name: 'Prepare Scope for One Run' }).click(),
+  ]);
+  expect(prepared.ok()).toBe(true);
+  const scope = await prepared.json();
+  expect(scope.run_scope.ignored_columns).toEqual(['noise']);
+  await page.locator('[data-studio="06"]').click();
+  await expect(page.getByText(/Use Multi-Layer Stacker to refit/)).toBeVisible();
+  await page.getByText('Multi-Layer Stack Ensemble (AutoGluon-Style Native)', { exact: true }).click();
+  await page.getByLabel('Refit the Studio 05 selection recipe inside each training fold').check();
+  await page.getByLabel('CV Folds').fill('2');
+  const [ran] = await Promise.all([
+    page.waitForResponse('**/api/workbench/s06/automl', { timeout: 50_000 }),
+    page.getByRole('button', { name: 'Launch AutoML Tournament' }).click(),
+  ]);
+  expect(ran.request().postDataJSON()).toMatchObject({ backend: 'multi_layer_stacker', prepared_selection_id: scope.run_scope_id });
+  expect(ran.request().postDataJSON()).not.toHaveProperty('ignored_columns');
+  expect(ran.ok()).toBe(true);
+  expect((await ran.json()).metadata.evaluation).toMatchObject({
+    feature_selection_fit_scope: 'each_training_fold', best_score_partition: 'test',
+  });
+});
+
+test('Studio 01 shows the methods actually used in a cleaning preview', async ({ page }) => {
+  await page.addInitScript((key) => localStorage.setItem('omniforge_api_key', key), apiKey!);
+  await page.goto('/');
+  await page.locator('input[accept=".csv,.tsv,.xlsx,.xls,.xlsm,.parquet,.json"]').setInputFiles({
+    name: 'missing-reading.csv', mimeType: 'text/csv',
+    buffer: Buffer.from('reading,response\n2,4\n10,5\n,6\n12,7\n'),
+  });
+  await expect(page.getByText(/Ingested 'missing-reading.csv'/)).toBeVisible();
+  await page.locator('[data-studio="01"]').click();
+  await page.getByRole('button', { name: 'Dry-Run Preview' }).click();
+  await page.locator('summary').filter({ hasText: 'Applied numeric imputation' }).click();
+  const row = page.getByRole('row').filter({ has: page.getByRole('cell', { name: 'reading', exact: true }) });
+  await expect(row).toContainText('median');
+  await expect(row.getByRole('cell', { name: '1', exact: true })).toBeVisible();
+});

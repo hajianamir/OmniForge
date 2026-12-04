@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -228,6 +229,7 @@ class UniversalDiagnosticsSuite:
         baseline_partitions: tuple[pd.DataFrame, pd.DataFrame] | None = None,
         ignored_columns: list[str] | None = None,
         baseline_split_strategy: str | None = None,
+        baseline_fit_guard: Callable[[list[str], pd.Index], None] | None = None,
         sequential_clock: pd.Series | None = None,
     ) -> UniversalDiagnosticsReport:
         """Execute user-selected statistical tests, baseline benchmarks, and risk audits with exact criteria."""
@@ -568,6 +570,12 @@ class UniversalDiagnosticsSuite:
                         report.recommendations.append(f"Skipped baseline for '{t_col}': no nonconstant predictors in the training partition.")
                         continue
 
+                    if baseline_fit_guard is not None:
+                        try:
+                            baseline_fit_guard([*pred_cols, t_col], train.index)
+                        except DataValidationError as exc:
+                            report.recommendations.append(f"Skipped baseline for '{t_col}': {exc.message}")
+                            continue
                     preprocessor = WorkbenchInputPreprocessor(mode="numeric").fit(train[pred_cols])
                     X_tr = preprocessor.transform(train[pred_cols])
                     report.baseline_split[t_col] = {
@@ -610,10 +618,12 @@ class UniversalDiagnosticsSuite:
                     if is_clf:
                         bl_metrics, bl_models = BaselineBenchmarkSuite.run_classification_detailed(
                             X_tr, y_tr, X_val, y_val, evidence=baseline_evidence, predictions=baseline_predictions,
+                            fixed_hyperparameters=True,
                         )
                     else:
                         bl_metrics, bl_models = BaselineBenchmarkSuite.run_regression_detailed(
                             X_tr, y_tr, X_val, y_val, evidence=baseline_evidence, predictions=baseline_predictions,
+                            fixed_hyperparameters=True,
                         )
                     report.baseline_benchmarks[t_col] = bl_metrics
                     report.baseline_feature_cols[t_col] = list(pred_cols)
@@ -786,20 +796,28 @@ class UniversalDiagnosticsSuite:
                 for t_col in targets:
                     if pd.api.types.is_numeric_dtype(df[t_col]):
                         if baseline_partitions is None:
-                            vals = full_df[t_col].dropna().to_numpy(dtype=float)
+                            series = full_df[t_col].dropna()
+                            vals = series.to_numpy(dtype=float)
                             split_i = max(10, int(len(vals) * (1.0 - cfg.holdout_ratio)))
+                            training_index = series.index[:split_i]
                             train_vals, test_vals = vals[:split_i], vals[split_i:]
                             source = "diagnostics_chronological_holdout"
                         else:
-                            train_vals, test_vals = (
-                                part[t_col].dropna().to_numpy(dtype=float) for part in baseline_partitions
-                            )
+                            train_series, test_series = (part[t_col].dropna() for part in baseline_partitions)
+                            training_index = train_series.index
+                            train_vals, test_vals = train_series.to_numpy(dtype=float), test_series.to_numpy(dtype=float)
                             source = "split_lock"
                         if len(train_vals) < 10 or len(test_vals) < 2:
                             continue
                         report.baseline_split[t_col] = {
                             "source": source, "training_rows": len(train_vals), "holdout_rows": len(test_vals),
                         }
+                        if baseline_fit_guard is not None:
+                            try:
+                                baseline_fit_guard([t_col], training_index)
+                            except DataValidationError as exc:
+                                report.recommendations.append(f"Skipped baseline for '{t_col}': {exc.message}")
+                                continue
                         fc_metrics, fc_models = BaselineBenchmarkSuite.run_forecasting_detailed(
                             train_vals, test_vals
                         )

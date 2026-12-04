@@ -403,7 +403,7 @@ class GraphAutoencoderLinkModel:
             pos_cnt = float(target_adj[observed_t].sum().item())
             total_pairs = float(observed.sum())
             neg_cnt = max(total_pairs - pos_cnt, 1.0)
-            pos_weight = torch.tensor([min(neg_cnt / max(pos_cnt, 1.0), 20.0)], dtype=torch.float32)
+            pos_weight_tensor = torch.tensor([min(neg_cnt / max(pos_cnt, 1.0), 20.0)], dtype=torch.float32)
             recon_norm = total_pairs / max(2.0 * neg_cnt, 1.0)
 
             net.train()
@@ -411,7 +411,9 @@ class GraphAutoencoderLinkModel:
             for _ in range(self.epochs):
                 opt.zero_grad()
                 logits, mu, logstd = net(Xt, At)
-                bce = recon_norm * F.binary_cross_entropy_with_logits(logits[observed_t], target_adj[observed_t], pos_weight=pos_weight)
+                bce = recon_norm * F.binary_cross_entropy_with_logits(
+                    logits[observed_t], target_adj[observed_t], pos_weight=pos_weight_tensor,
+                )
                 if logstd is not None:
                     # Total KL across N nodes divided by N^2 matches mean-reduced BCE over N^2 adjacency entries
                     kl_total = -0.5 * torch.sum(1.0 + 2.0 * logstd - mu.pow(2) - torch.exp(2.0 * logstd))

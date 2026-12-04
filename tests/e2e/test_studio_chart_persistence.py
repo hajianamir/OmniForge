@@ -680,6 +680,7 @@ def test_audit_flags_survive_saved_workspace_without_entering_baseline_or_automl
     clean = client.post("/api/workbench/s01/clean", headers=headers, json={
         "mode": "custom", "add_missing_indicators": True, "standardize_column_names": True,
         "drop_duplicates": False, "handle_outliers": "flag",
+        "impute_numeric": "none", "impute_categorical": "none", "infer_types": False,
     })
     assert clean.status_code == 200, clean.text
     summary = clean.json()["state"]
@@ -690,6 +691,7 @@ def test_audit_flags_survive_saved_workspace_without_entering_baseline_or_automl
     assert not any(c.startswith("target_") for c in flags)
     assert flags <= set(summary["columns"])
     assert clean.json()["cleaning_report"]["split_lock_leakage_safe"]
+    assert clean.json()["cleaning_report"]["cleaning_fit_scope"] == "row_local"
     denied = client.post("/api/workbench/targets", headers=headers, json={"targets": ["signal_2_is_missing"]})
     assert denied.status_code == 400
     csv = client.get("/api/workbench/s01/export-clean/csv", headers=headers)
@@ -880,3 +882,22 @@ def test_baseline_and_feature_selection_screen_on_locked_training_rows_only() ->
         assert not payload["selected_source_columns"] and payload["run_scope"] is None
         assert payload["committed"] is False
         assert payload["state"]["columns"] == list(frame.columns)
+
+
+def test_studio01_preview_and_commit_disclose_the_same_imputation_fallback() -> None:
+    client, headers = _client()
+    source = b"reading,response\n2,4\n10,5\n,6\n12,7\n"
+    upload = client.post("/api/workbench/s01/upload", headers=headers, files={"file": ("tiny.csv", source, "text/csv")})
+    assert upload.status_code == 200, upload.text
+    controls = {"mode": "custom", "impute_numeric": "knn", "drop_duplicates": False}
+    audits = []
+    for dry_run in (True, False):
+        response = client.post("/api/workbench/s01/clean", headers=headers, json={**controls, "preview_only": dry_run})
+        assert response.status_code == 200, response.text
+        audit = response.json()["cleaning_report"]
+        assert audit["requested_numeric_imputation"] == "knn"
+        assert audit["effective_numeric_imputation"] == "median"
+        assert audit["numeric_imputation_by_column"] == {"reading": {"median": 1}}
+        assert audit["imputed_columns"] == {"reading": 1}
+        audits.append(audit)
+    assert audits[0]["output_checksum"] == audits[1]["output_checksum"]

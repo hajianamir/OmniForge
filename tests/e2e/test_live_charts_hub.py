@@ -113,7 +113,12 @@ def test_all_regression_and_dataset_chart_types_generate_and_export_svg_png_xlsx
 
     # Run upstream studios so workflow-backed charts also use real computed studio outputs
     assert client.post("/api/workbench/s01/quality", headers=headers).status_code == 200
-    assert client.post("/api/workbench/s01/clean", headers=headers, json={"mode": "auto"}).status_code == 200
+    # Fill the known missing label without learning category frequencies from evaluation rows.
+    clean = client.post("/api/workbench/s01/clean", headers=headers, json={
+        "mode": "custom", "impute_numeric": "none", "impute_categorical": "constant",
+        "infer_types": False, "handle_outliers": "none", "outlier_method": "none",
+    })
+    assert clean.status_code == 200 and clean.json()["cleaning_report"]["cleaning_fit_scope"] == "row_local", clean.text
     assert client.post("/api/workbench/s02/clustering", headers=headers, json={"mode": "auto", "n_clusters": 3}).status_code == 200
     assert client.post("/api/workbench/s03/run", headers=headers, json={"mode": "auto"}).status_code == 200
     assert client.post("/api/workbench/s05/select", headers=headers, json={"mode": "complete", "top_k": 5}).status_code == 200

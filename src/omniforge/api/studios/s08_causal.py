@@ -16,6 +16,7 @@ from omniforge.data.number_parsing import unresolved_number_columns
 from omniforge.forecasting.engine import ForecastingEngine
 from omniforge.optimization import optimize_portfolio_history
 from omniforge.simulation import MonteCarloSimulator
+from omniforge.ui.state import StudySnapshot, study_lock, verify_model_fit_scope
 
 router = APIRouter(tags=["workbench-s08"])
 
@@ -30,17 +31,19 @@ def _wb() -> Any:
 def s08_forecast(req: ForecastReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
-    lock = state.get("uap_split_lock")
-    if isinstance(lock, dict) and lock.get("active"):
-        raise HTTPException(
-            status_code=409,
-            detail="Forecasting uses its own chronological evaluation. Unlock the Workbench split before forecasting.",
-        )
-    df = _wb().get_analysis_dataframe(state, _wb()._require_df(state))
+    with study_lock(state):
+        study = StudySnapshot.capture(state, _wb()._require_df(state))
+        if study.split and study.split.get("active"):
+            raise HTTPException(
+                status_code=409,
+                detail="Forecasting uses its own chronological evaluation. Unlock the Workbench split before forecasting.",
+            )
+    active, df = study.active, study.frame
     if req.target_col not in df.columns:
         raise HTTPException(status_code=400, detail=f"Column '{req.target_col}' not found.")
     if req.target_col in unresolved_number_columns(df) or not pd.api.types.is_numeric_dtype(df[req.target_col]):
         raise HTTPException(status_code=400, detail="Select a typed numeric outcome with a resolved number format.")
+    verify_model_fit_scope(active, [c for c in (req.target_col, req.time_col) if c], None, nested=True)
     result = ForecastingEngine(
         confidence_level=req.confidence_level, include_deep=False, include_foundation=False,
     ).forecast(
@@ -72,20 +75,23 @@ def s08_forecast(req: ForecastReq, x_session_id: str | None = Header(default="de
         "time_axis": result.metadata["time_axis"],
     }
     fc_record = {"classical": cl_dump, **forecast}
-    if state.get("uap_split_lock") is not lock:
-        raise HTTPException(status_code=409, detail="The Workbench split changed during forecasting. Start a new forecast.")
-    state["uap_forecast_report"] = fc_record
-    state["uap_forecast_result"] = fc_record
-    _wb().record_lineage(
-        state, "Forecasting", f"Ran {execution['executed_architecture']} ({execution['backend']}) and classical selection",
-        f"Horizon={req.horizon}",
-    )
-    return wb_cache_and_respond(
-        state,
-        sid,
-        "s08_forecast",
-        {"history": history, **forecast, "classical_summary": cl_dump},
-    )
+    with study_lock(state):
+        if state.get("uap_split_lock") is not study.split:
+            raise HTTPException(status_code=409, detail="The Workbench split changed during forecasting. Start a new forecast.")
+        if not study.is_current(state):
+            raise HTTPException(status_code=409, detail="The study scope changed during forecasting. Start a new forecast.")
+        state["uap_forecast_report"] = fc_record
+        state["uap_forecast_result"] = fc_record
+        _wb().record_lineage(
+            state, "Forecasting", f"Ran {execution['executed_architecture']} ({execution['backend']}) and classical selection",
+            f"Horizon={req.horizon}",
+        )
+        return wb_cache_and_respond(
+            state,
+            sid,
+            "s08_forecast",
+            {"history": history, **forecast, "classical_summary": cl_dump},
+        )
 
 
 @router.post("/s08/causal")

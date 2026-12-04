@@ -274,7 +274,7 @@ When the study has multiple selected targets, choose one outcome for subgroup an
 - Ridge linear regression and logistic regression
 - All results include LaTeX and Python code for reproducibility
 
-**Thresholds:** `VIF > 10` indicates severe collinearity; `CVaR` measures expected tail loss beyond `VaR`.
+**Thresholds:** `VIF > 10` indicates severe collinearity. S03 lower and upper VaR/CVaR are expressed in the original variable’s units and sign, not necessarily in loss units.
 
 ---
 
@@ -907,7 +907,7 @@ algorithms; see §9.1. They are already listed there.
 | Apriori Lift | S02 | Lift(A ⇒ B) = P(A ∩ B) / (P(A)P(B)) |
 | Subgroup WRAcc | S02 | WRAcc(S) = \|S\|/N · (p_S − p₀) |
 | Variance Inflation Factor | S03 | VIFⱼ = 1 / (1 − Rⱼ²) |
-| Historical VaR / CVaR | S03 | VaR_α = −Q_α(r); CVaR_α = −E[r \| r ≤ −VaR_α] |
+| Historical VaR / CVaR | S03 | Lower and upper inverse empirical CDF cutoffs and means of exactly the selected tail mass |
 | Benjamini-Hochberg FDR | S03/04 | Reject H₍₁₎…H₍ₖ*₎ for largest k with p₍ₖ₎ ≤ (k/m)α |
 | Welch's t-test | S04 | t = (x̄₁ − x̄₂) / √(s₁²/n₁ + s₂²/n₂) |
 | Cohen's d | S04 | d = (x̄₁ − x̄₂) / s_pooled |
@@ -1280,7 +1280,7 @@ logger.info("processing_started", rows=1000, columns=25)
 
 ### 15.2 Carbon Tracking
 
-Green AI Carbon Tracker reports `emissions_g_co2eq` for every AutoML and forecasting run.
+The carbon tracker reports `emissions_g_co2eq` together with its measurement or estimation backend. Offline emissions multiply modeled energy by an assumed grid intensity. The built-in regional factors are legacy defaults: their original data source and reference year are undocumented. They are **not** current or verified grid measurements. Inspect `metadata.grid_intensity_provenance` for the region, reference, reference year, and whether that factor actually contributed to the result. Supply a sourced `grid_intensity_g_per_kwh` with `grid_intensity_reference` and `grid_intensity_reference_year` for comparisons that require a known reference period. When CodeCarbon provides a valid energy and emissions pair, or the tracker is disabled, the offline factor is not applied. If only CodeCarbon energy is valid, the tracker applies the offline factor to that energy. If CodeCarbon energy is invalid, both quantities use the internal model. `metadata.codecarbon_fallback_reason` identifies a backend failure or partial result.
 
 ---
 

@@ -17,7 +17,13 @@ from omniforge.core.types import DriftStatus
 from omniforge.core.utils import to_json_safe
 from omniforge.data.splitting import temporal_row_order
 from omniforge.evaluation.interpretability import InterpretabilityEngine
-from omniforge.mlops.drift import DriftDetector, DriftReport, FeatureDriftResult, NumericDriftCoverage
+from omniforge.mlops.drift import (
+    CategoricalDriftCoverage,
+    DriftDetector,
+    DriftReport,
+    FeatureDriftResult,
+    NumericDriftCoverage,
+)
 
 logger = get_logger(__name__)
 
@@ -30,8 +36,8 @@ class DriftedFeature(BaseModel):
 
     column: str
     status: DriftStatus
-    reference_coverage: NumericDriftCoverage | None = None
-    current_coverage: NumericDriftCoverage | None = None
+    reference_coverage: NumericDriftCoverage | CategoricalDriftCoverage | None = None
+    current_coverage: NumericDriftCoverage | CategoricalDriftCoverage | None = None
     unavailable_reason: str | None = None
     psi: float | None = None
     wasserstein_distance: float | None = None
@@ -524,7 +530,7 @@ class DriftRootCauseAnalyzer:
         prescriptions: list[str] = []
         unavailable_cols = [feature.column for feature in feature_details if feature.unavailable_reason]
         if unavailable_cols:
-            prescriptions.append(f"Numeric drift could not be assessed for {unavailable_cols}. Review finite coverage.")
+            prescriptions.append(f"Drift could not be assessed for {unavailable_cols}. Review observed or finite coverage.")
         if drift_report.overall_status == DriftStatus.UNKNOWN and not unavailable_cols:
             prescriptions.append("Feature drift could not be assessed. Provide enough reference and current observations.")
         elif drift_report.overall_status == DriftStatus.HEALTHY:

@@ -28,6 +28,14 @@ class NumericDriftCoverage(BaseModel):
     )
 
 
+class CategoricalDriftCoverage(BaseModel):
+    """Coverage of observed category values; missing rows are not categories."""
+
+    total: int
+    observed: int
+    missing_fraction: float | None
+
+
 def _numeric_drift_cohort(series: pd.Series) -> tuple[np.ndarray, NumericDriftCoverage]:
     missing = series.isna().to_numpy()
     values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
@@ -48,15 +56,17 @@ class FeatureDriftResult(BaseModel):
     column: str
     dtype: str
     status: DriftStatus
-    reference_coverage: NumericDriftCoverage | None = None
-    current_coverage: NumericDriftCoverage | None = None
-    unavailable_reason: Literal["insufficient_finite_samples", "material_exclusion", "nonfinite_metric"] | None = None
+    reference_coverage: NumericDriftCoverage | CategoricalDriftCoverage | None = None
+    current_coverage: NumericDriftCoverage | CategoricalDriftCoverage | None = None
+    unavailable_reason: Literal["insufficient_finite_samples", "insufficient_observed_samples", "material_exclusion", "nonfinite_metric", "unsupported_category_values"] | None = None
     psi: float | None = None
     ks_statistic: float | None = None
     ks_p_value: float | None = None
     wasserstein_distance: float | None = None
     js_divergence: float | None = None
     chi2_p_value: float | None = None
+    chi2_unavailable_reason: Literal["single_level", "sparse_expected_counts"] | None = None
+    chi2_min_expected_count: float | None = None
 
 
 class DriftReport(BaseModel):
@@ -69,6 +79,7 @@ class DriftReport(BaseModel):
     assessed_feature_count: int = Field(default=0, description="Denominator for the drifted feature ratio.")
     unavailable_feature_count: int = 0
     max_numeric_excluded_fraction: float = 0.2
+    max_categorical_missing_fraction: float = 0.2
     features: list[FeatureDriftResult] = Field(default_factory=list)
     recommendations: list[str] = Field(default_factory=list)
     evaluated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -85,6 +96,7 @@ class DriftDetector:
         ks_alpha: float = 0.05,
         n_bins: int = 10,
         max_numeric_excluded_fraction: float = 0.2,
+        max_categorical_missing_fraction: float = 0.2,
     ) -> None:
         self.psi_warning = psi_warning
         self.psi_critical = psi_critical
@@ -93,6 +105,9 @@ class DriftDetector:
         if not 0 <= max_numeric_excluded_fraction < 1:
             raise DataValidationError("max_numeric_excluded_fraction must be in [0, 1).")
         self.max_numeric_excluded_fraction = max_numeric_excluded_fraction
+        if not 0 <= max_categorical_missing_fraction < 1:
+            raise DataValidationError("max_categorical_missing_fraction must be in [0, 1).")
+        self.max_categorical_missing_fraction = max_categorical_missing_fraction
 
     def detect(self, reference_df: pd.DataFrame, current_df: pd.DataFrame) -> DriftReport:
         """Compare shared columns. Numeric metrics use only finite observations.
@@ -148,14 +163,37 @@ class DriftDetector:
                 feature.wasserstein_distance = round(w_dist, 6)
                 feature.js_divergence = round(js_div, 6)
             else:
+                ref_total, cur_total = len(ref_s), len(cur_s)
+                dtype = str(ref_s.dtype)
                 ref_s, cur_s = ref_s.dropna(), cur_s.dropna()
+                ref_missing = (ref_total - len(ref_s)) / ref_total if ref_total else None
+                cur_missing = (cur_total - len(cur_s)) / cur_total if cur_total else None
+                feature = FeatureDriftResult(
+                    column=str(col), dtype=dtype, status=DriftStatus.UNKNOWN,
+                    reference_coverage=CategoricalDriftCoverage(total=ref_total, observed=len(ref_s), missing_fraction=ref_missing),
+                    current_coverage=CategoricalDriftCoverage(total=cur_total, observed=len(cur_s), missing_fraction=cur_missing),
+                )
+                feature_results.append(feature)
                 if len(ref_s) < 5 or len(cur_s) < 5:
+                    feature.unavailable_reason = "insufficient_observed_samples"
                     continue
-                r_raw = ref_s.astype(str).value_counts()
-                c_raw = cur_s.astype(str).value_counts()
-                cats = sorted(set(r_raw.index) | set(c_raw.index))
-                r_freq = np.array([float(r_raw.get(k, 0)) / max(len(ref_s), 1) for k in cats], dtype=float)
-                c_freq = np.array([float(c_raw.get(k, 0)) / max(len(cur_s), 1) for k in cats], dtype=float)
+                if any(frac is not None and frac > self.max_categorical_missing_fraction for frac in (ref_missing, cur_missing)):
+                    feature.unavailable_reason = "material_exclusion"
+                    continue
+                # Pool the actual observed values, preserving category equality
+                # instead of conflating values with the same display string.
+                pooled = np.concatenate([ref_s.to_numpy(dtype=object), cur_s.to_numpy(dtype=object)])
+                try:
+                    codes, support = pd.factorize(pooled, sort=False)
+                except TypeError:
+                    feature.unavailable_reason = "unsupported_category_values"
+                    continue
+                cont = np.stack([
+                    np.bincount(codes[:len(ref_s)], minlength=len(support)),
+                    np.bincount(codes[len(ref_s):], minlength=len(support)),
+                ])
+                r_freq = cont[0] / len(ref_s)
+                c_freq = cont[1] / len(cur_s)
                 p_ref = np.clip(r_freq, 1e-6, 1.0)
                 p_cur = np.clip(c_freq, 1e-6, 1.0)
                 p_ref /= p_ref.sum()
@@ -170,32 +208,28 @@ class DriftDetector:
                 kl_rm = float(np.sum(r_prob[r_nz] * np.log2(r_prob[r_nz] / m_prob[r_nz])))
                 kl_cm = float(np.sum(c_prob[c_nz] * np.log2(c_prob[c_nz] / m_prob[c_nz])))
                 js_cat = float(np.clip(0.5 * (kl_rm + kl_cm), 0.0, 1.0))
-                # Two-sample Chi-square test of homogeneity on observed raw counts
-                cont = np.vstack(
-                    [
-                        [float(r_raw.get(k, 0)) for k in cats],
-                        [float(c_raw.get(k, 0)) for k in cats],
-                    ]
-                )
-                if cont.shape[1] >= 2 and np.all(cont.sum(axis=1) > 0):
-                    _, p_val, _, _ = stats.chi2_contingency(cont)
+                # The asymptotic p-value is disclosed only where all expected
+                # cell counts meet the conservative minimum of five. PSI and
+                # JSD are descriptive and remain available for sparse support.
+                p_val = None
+                if cont.shape[1] < 2:
+                    feature.chi2_unavailable_reason = "single_level"
                 else:
-                    p_val = 1.0
-                status = (
-                    DriftStatus.CRITICAL
-                    if psi >= self.psi_critical
-                    else (DriftStatus.WARNING if (psi >= self.psi_warning or p_val < self.ks_alpha) else DriftStatus.HEALTHY)
-                )
-                feature_results.append(
-                    FeatureDriftResult(
-                        column=str(col),
-                        dtype=str(ref_s.dtype),
-                        status=status,
-                        psi=round(psi, 6),
-                        js_divergence=round(js_cat, 6),
-                        chi2_p_value=round(float(p_val), 6),
-                    )
-                )
+                    expected = np.outer(cont.sum(axis=1), cont.sum(axis=0)) / cont.sum()
+                    feature.chi2_min_expected_count = float(expected.min())
+                    if feature.chi2_min_expected_count < 5.0:
+                        feature.chi2_unavailable_reason = "sparse_expected_counts"
+                    else:
+                        _, p_val, _, _ = stats.chi2_contingency(cont, correction=True)
+                        feature.chi2_p_value = round(float(p_val), 6)
+                if psi >= self.psi_critical:
+                    feature.status = DriftStatus.CRITICAL
+                elif psi >= self.psi_warning or (p_val is not None and p_val < self.ks_alpha):
+                    feature.status = DriftStatus.WARNING
+                else:
+                    feature.status = DriftStatus.HEALTHY
+                feature.psi = round(psi, 6)
+                feature.js_divergence = round(js_cat, 6)
 
         unavailable = [f for f in feature_results if f.status == DriftStatus.UNKNOWN]
         drifted = [f for f in feature_results if f.status in (DriftStatus.WARNING, DriftStatus.CRITICAL)]
@@ -217,8 +251,8 @@ class DriftDetector:
         recs: list[str] = []
         if unavailable:
             recs.append(
-                f"Numeric drift unavailable for {[f.column for f in unavailable]}. "
-                "Review finite coverage and the reason for each feature."
+                f"Drift unavailable for {[f.column for f in unavailable]}. "
+                "Review observed or finite coverage and the reason for each feature."
             )
         if overall == DriftStatus.UNKNOWN and not unavailable:
             recs.append("Insufficient shared columns or valid samples (>= 5) to evaluate drift.")
@@ -239,6 +273,7 @@ class DriftDetector:
             assessed_feature_count=assessed_count,
             unavailable_feature_count=len(unavailable),
             max_numeric_excluded_fraction=self.max_numeric_excluded_fraction,
+            max_categorical_missing_fraction=self.max_categorical_missing_fraction,
             drifted_feature_ratio=round(ratio, 4),
             features=feature_results,
             recommendations=recs,

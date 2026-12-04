@@ -93,6 +93,28 @@ def normalize_percentage_column(frame: pd.DataFrame, column: str, bare_unit: str
     frame.attrs[FRACTION_COLUMNS_ATTR] = [*normalized, column]
 
 
+_MULTIVARIATE_OUTLIER_METHODS = frozenset({"isolation_forest", "lof", "elliptic", "elliptic_envelope"})
+
+
+def effective_outlier_action(method: str, requested: str) -> str:
+    """Legacy multivariate 'clip' replaces the complete flagged vector with fitted medians."""
+    if method == "none":
+        return "none"
+    if method in _MULTIVARIATE_OUTLIER_METHODS and requested == "clip":
+        return "replace_with_training_median"
+    return requested
+
+
+def summarize_numeric_imputation(methods: dict[str, dict[str, int]]) -> str:
+    applied = {method for column in methods.values() for method, count in column.items() if count}
+    if not applied:
+        return "none"
+    if applied == {"causal_ffill", "constant"}:
+        # Keep the established temporal-policy label; the ledger discloses cold starts.
+        return "causal_ffill"
+    return next(iter(applied)) if len(applied) == 1 else "mixed"
+
+
 class CleaningConfig(BaseModel):
     """Configuration controlling all stages of :class:`DataCleaner`."""
 
@@ -114,7 +136,7 @@ class CleaningConfig(BaseModel):
     fuzzy_dedup_threshold: float = Field(default=0.97, ge=0.5, le=1.0)
     outlier_method: str = "iqr"  # iqr, zscore, mad, percentile, isolation_forest, lof, elliptic, none
     outlier_action: str = "clip"  # clip, remove, drop, nan, flag, none
-    outlier_threshold: float = 1.5
+    outlier_threshold: float = Field(default=1.5, gt=0.0, allow_inf_nan=False)
     lower_percentile: float = Field(default=0.01, ge=0.0, le=0.49)
     upper_percentile: float = Field(default=0.99, ge=0.51, le=1.0)
     rare_category_threshold: float = Field(default=0.0, ge=0.0, le=0.5)
@@ -184,8 +206,11 @@ class CleaningReport(BaseModel):
     exact_duplicates_removed: int = 0
     fuzzy_duplicates_removed: int = 0
     outliers_detected: dict[str, int] = Field(default_factory=dict)
+    requested_outlier_action: str | None = None
     outlier_action_applied: str = "none"
+    requested_numeric_imputation: str | None = None
     effective_numeric_imputation: str | None = None
+    numeric_imputation_by_column: dict[str, dict[str, int]] = Field(default_factory=dict)
     time_column: str | None = None
     removed_rows_count: int = 0
     removed_rows_by_reason: dict[str, int] = Field(default_factory=dict)
@@ -207,6 +232,7 @@ class _RareCategoryRule:
 class _FittedCleanerState:
     dropped_cols: list[str] = field(default_factory=list)
     numeric_fill_values: dict[str, float] = field(default_factory=dict)
+    numeric_fill_methods: dict[str, str] = field(default_factory=dict)
     causal_last_values: dict[str, float] = field(default_factory=dict)
     causal_last_times: dict[str, Any] = field(default_factory=dict)
     categorical_fill_values: dict[str, Any] = field(default_factory=dict)
@@ -455,15 +481,14 @@ class DataCleaner:
         # Always store fallback per-column numeric fill values (needed for leading NaNs in causal ffill too)
         for col in num_cols:
             non_null = work[col].dropna()
-            if len(non_null) == 0:
-                fill_val = self.config.constant_fill_numeric
+            if len(non_null) == 0 or self.config.numeric_imputation == "constant":
+                fill_val, fill_method = self.config.constant_fill_numeric, "constant"
             elif self.config.numeric_imputation == "mean":
-                fill_val = float(non_null.mean())
-            elif self.config.numeric_imputation == "constant":
-                fill_val = self.config.constant_fill_numeric
+                fill_val, fill_method = float(non_null.mean()), "mean"
             else:
-                fill_val = float(non_null.median())
+                fill_val, fill_method = float(non_null.median()), "median"
             self._state.numeric_fill_values[str(col)] = fill_val
+            self._state.numeric_fill_methods[str(col)] = fill_method
 
         if self.config.numeric_imputation == "knn" and num_cols and len(work) >= 5:
             usable = [c for c in num_cols if not work[c].isna().all()]
@@ -647,6 +672,7 @@ class DataCleaner:
 
         # Canonical Stage 10: Outlier detection & handling (before imputation)
         outliers_detected: dict[str, int] = {}
+        applied_action = "none"
         if self.config.outlier_method != "none" and self.config.outlier_action != "none":
             work, outliers_detected, outlier_flags, out_rem_df, out_rem_pos, out_rem_reasons = self._handle_outliers(
                 work, excluded
@@ -662,15 +688,17 @@ class DataCleaner:
                 keep_pos[out_rem_pos] = False
                 orig_row_ids = orig_row_ids[keep_pos]
             added_cols.extend(outlier_flags)
-            steps.append(f"outliers:{self.config.outlier_method}:{self.config.outlier_action}")
+            action = effective_outlier_action(self.config.outlier_method, self.config.outlier_action)
+            if outliers_detected or outlier_flags:
+                applied_action = action
+            steps.append(f"outliers:{self.config.outlier_method}:{action}")
 
         rare_category_grouping = self._group_rare_categories(work)
         if rare_category_grouping:
             steps.append("group_rare_categories")
 
         # Canonical Stage 11: Impute remaining missing values using post-outlier Train statistics
-        imputed_counts: dict[str, int] = {}
-        work, imputed_counts = self._impute_missing(work, excluded, use_training_history=use_training_history)
+        work, imputed_counts, numeric_methods = self._impute_missing(work, excluded, use_training_history=use_training_history)
         if imputed_counts:
             steps.append("impute_missing")
 
@@ -706,12 +734,11 @@ class DataCleaner:
             exact_duplicates_removed=exact_dups_removed,
             fuzzy_duplicates_removed=fuzzy_dups_removed,
             outliers_detected=outliers_detected,
-            outlier_action_applied=self.config.outlier_action,
-            effective_numeric_imputation=(
-                "causal_ffill"
-                if self.config.causal_time_series and self.config.numeric_imputation in {"ffill", "bfill", "interpolate"}
-                else self.config.numeric_imputation
-            ),
+            requested_outlier_action=self.config.outlier_action,
+            outlier_action_applied=applied_action,
+            requested_numeric_imputation=self.config.numeric_imputation,
+            effective_numeric_imputation=summarize_numeric_imputation(numeric_methods),
+            numeric_imputation_by_column=numeric_methods,
             time_column=self.config.time_column,
             removed_rows_count=int(len(self.last_removed_rows_)),
             removed_rows_by_reason=removed_by_reason,
@@ -939,7 +966,7 @@ class DataCleaner:
                     elif action == "nan":
                         df.loc[mask, cols_present] = np.nan
                     elif action == "clip":
-                        # Clip flagged rows to Train IQR bounds if available or training medians
+                        # Replace all fitted coordinates of a flagged row with training medians.
                         for c in cols_present:
                             med = self._state.multivariate_medians.get(c, 0.0)
                             df.loc[mask, c] = med
@@ -1008,8 +1035,16 @@ class DataCleaner:
 
     def _impute_missing(
         self, df: pd.DataFrame, excluded: set[str], *, use_training_history: bool,
-    ) -> tuple[pd.DataFrame, dict[str, int]]:
+    ) -> tuple[pd.DataFrame, dict[str, int], dict[str, dict[str, int]]]:
         imputed: dict[str, int] = {}
+        numeric_methods: dict[str, dict[str, int]] = {}
+        fitted_methods = getattr(self._state, "numeric_fill_methods", {})
+
+        def record_numeric(column: str, method: str, cells: int) -> None:
+            if cells > 0:
+                methods = numeric_methods.setdefault(column, {})
+                methods[method] = methods.get(method, 0) + cells
+                imputed[column] = imputed.get(column, 0) + cells
 
         if (
             self.config.numeric_imputation == "knn"
@@ -1022,8 +1057,7 @@ class DataCleaner:
                 transformed = self._state.knn_imputer.transform(df[cols])
                 df[cols] = transformed
                 for c, cnt in before_nulls.items():
-                    if cnt > 0:
-                        imputed[c] = cnt
+                    record_numeric(c, self.config.numeric_imputation, cnt - int(df[c].isna().sum()))
         elif (
             self.config.numeric_imputation == "iterative"
             and self._state.iterative_imputer is not None
@@ -1035,8 +1069,7 @@ class DataCleaner:
                 transformed = self._state.iterative_imputer.transform(df[cols])
                 df[cols] = transformed
                 for c, cnt in before_nulls.items():
-                    if cnt > 0:
-                        imputed[c] = cnt
+                    record_numeric(c, self.config.numeric_imputation, cnt - int(df[c].isna().sum()))
         elif self.config.numeric_imputation == "missforest" and self._state.missforest_models:
             num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c not in excluded]
             mf_in = df[num_cols].copy()
@@ -1047,7 +1080,7 @@ class DataCleaner:
                     na_mask = df[c].isna().to_numpy()
                     if na_mask.any():
                         df.loc[na_mask, c] = rf.predict(mf_in.loc[na_mask, pred_cols])
-                        imputed[c] = int(na_mask.sum())
+                        record_numeric(c, "missforest", int(na_mask.sum()) - int(df[c].isna().sum()))
         elif self.config.numeric_imputation in ("ffill", "bfill", "interpolate"):
             time = self._time_values(df)
             if self.config.time_column and time is None:
@@ -1082,15 +1115,19 @@ class DataCleaner:
                     filled = values.bfill()
                 else:
                     filled = values.interpolate(method="linear").ffill()
+                remaining = int(filled.isna().sum())
                 df[col] = filled.fillna(fallback).iloc[np.argsort(order)].to_numpy()
-                imputed[str(col)] = nulls
+                policy = "causal_ffill" if self.config.causal_time_series else self.config.numeric_imputation
+                record_numeric(str(col), policy, nulls - remaining)
+                fallback_method = "constant" if self.config.causal_time_series else fitted_methods.get(str(col), "legacy_fitted_fill")
+                record_numeric(str(col), fallback_method, remaining - int(df[col].isna().sum()))
         elif self.config.numeric_imputation != "none":
             for col, val in self._state.numeric_fill_values.items():
                 if col in df.columns and col not in excluded:
                     nulls = int(df[col].isna().sum())
                     if nulls > 0:
                         df[col] = df[col].fillna(val)
-                        imputed[col] = nulls
+                        record_numeric(col, fitted_methods.get(col, "legacy_fitted_fill"), nulls - int(df[col].isna().sum()))
 
         if self.config.categorical_imputation != "none":
             for col, val in self._state.categorical_fill_values.items():
@@ -1116,9 +1153,10 @@ class DataCleaner:
                         str(col), self.config.constant_fill_numeric
                     )
                     df[col] = df[col].fillna(fill_val)
-                    imputed[str(col)] = imputed.get(str(col), 0) + nulls
+                    default_method = "legacy_fitted_fill" if str(col) in self._state.numeric_fill_values else "constant"
+                    record_numeric(str(col), fitted_methods.get(str(col), default_method), nulls - int(df[col].isna().sum()))
 
-        return df, imputed
+        return df, imputed, numeric_methods
 
     @staticmethod
     def multiple_imputation_rubin(

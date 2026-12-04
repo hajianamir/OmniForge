@@ -32,7 +32,8 @@ def _make_multi_sheet_excel() -> bytes:
     # Inject real defects for automatic intake audit verification
     df_train.loc[[2, 15, 29], "sensor_a"] = np.nan
     df_train.loc[[5, 18], "sensor_b"] = 350.0  # extreme outliers
-    df_train = pd.concat([df_train, df_train.iloc[[0, 1]]], ignore_index=True)
+    # These source and appended positions all belong to the seeded random training partition.
+    df_train = pd.concat([df_train, df_train.iloc[[1, 3]]], ignore_index=True)
 
     # Second worksheet: incoming live operational batch with explicit fault excursions
     x1_live = rng.normal(100, 14, 30)
@@ -93,14 +94,25 @@ def test_task33_full_omniforge_workflow_and_all_8_requirements() -> None:
     assert len(ia["defects"]) >= 3
     assert len(ia["statistical_pretests"]) >= 2
 
+    # Reserve the evaluation cohort before learned cleaning; the duplicated
+    # records above are in training, never across the boundary.
+    split = client.post(
+        "/api/workbench/split-lock", json={"strategy": "random", "target_col": "output_val"}, headers=hdr,
+    )
+    assert split.status_code == 200, split.text
+
     # --- Req #1: Restored & Expanded Data Cleaning (Dry-Run Preview + Auto / Complete / Custom + Export) ---
     r_prev = client.post("/api/workbench/s01/clean", json={"mode": "auto", "preview_only": True}, headers=hdr)
     assert r_prev.status_code == 200 and r_prev.json()["preview_only"] is True
     r_cln = client.post("/api/workbench/s01/clean", json={"mode": "auto", "preview_only": False}, headers=hdr)
     assert r_cln.status_code == 200
+    assert r_cln.json()["cleaning_report"]["cleaning_fit_scope"] == "locked_training_rows"
     assert r_cln.json()["state"]["studio_completed"]["01"] is True
     assert client.get("/api/workbench/s01/export-clean/csv", headers=hdr).status_code == 200
     assert client.get("/api/workbench/s01/export-clean/xlsx", headers=hdr).status_code == 200
+
+    certified = client.post("/api/workbench/workspace/save", headers=hdr, data={"project_name": "certified cleaning"})
+    assert certified.status_code == 200, certified.text
 
     # --- Req #5: Studio 02 Clustering Bug Fix (Row deletion ACTUALLY removes rows & green LED NEVER turns off!) ---
     r_cl = client.post("/api/workbench/s02/clustering", json={"mode": "complete", "n_clusters": 4}, headers=hdr)
@@ -130,6 +142,15 @@ def test_task33_full_omniforge_workflow_and_all_8_requirements() -> None:
     assert r_del.json()["rows_removed"] == smallest["count"]
     assert r_del.json()["state"]["n_rows"] == rows_before - smallest["count"]
     assert r_del.json()["state"]["studio_completed"]["02"] is True
+
+    rejected = client.post("/api/workbench/s03/run", json={"mode": "all"}, headers=hdr)
+    assert rejected.status_code == 400 and "Split Lock audit failed" in rejected.text
+    # Return to the signed state whose fitted inputs are still present,
+    # rather than training on the cluster-screened materialization.
+    restored = client.post("/api/workbench/workspace/load", headers=hdr, files={
+        "file": ("certified.omniforge", certified.content, "application/octet-stream"),
+    })
+    assert restored.status_code == 200 and restored.json()["state"]["split_lock"]["active"], restored.text
 
     # --- Req #1: Restored Data Mining Lab (Association Rules, Subgroup Discovery, Manifold) ---
     r_mine = client.post(
@@ -173,7 +194,8 @@ def test_task33_full_omniforge_workflow_and_all_8_requirements() -> None:
     # --- Req #8: Studio 14 Live Prediction, Reality-vs-Baseline Tolerance Alerts & Multi-Source Connectors ---
     # Quick-train a neural network too so Baseline + Neural Net are both selectable
     r_qt = client.post("/api/workbench/s14/quick-train", json={"method": "mlp", "epochs": 8}, headers=hdr)
-    assert r_qt.status_code == 200
+    assert r_qt.status_code == 200, r_qt.text
+    assert r_qt.json()["evaluation"]["source"] == "split_lock"
     r_mods = client.get("/api/workbench/s14/models", headers=hdr)
     assert r_mods.status_code == 200
     models = r_mods.json()["models"]

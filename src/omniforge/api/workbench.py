@@ -32,7 +32,14 @@ from omniforge.core.performance import (
 from omniforge.core.task_inference import infer_supervised_task
 from omniforge.core.types import ModelStage, Principal, TaskType
 from omniforge.core.utils import compute_dataframe_checksum, sanitize_spreadsheet_frame, to_json_object, to_json_safe
-from omniforge.data.cleaning import FRACTION_COLUMNS_ATTR, CleaningConfig, DataCleaner, normalize_percentage_column
+from omniforge.data.cleaning import (
+    FRACTION_COLUMNS_ATTR,
+    CleaningConfig,
+    DataCleaner,
+    effective_outlier_action,
+    normalize_percentage_column,
+    summarize_numeric_imputation,
+)
 from omniforge.data.connectors import (
     access_inspect_database,
     access_load_table,
@@ -60,9 +67,15 @@ from omniforge.mlops.registry import ModelRegistry
 from omniforge.mlops.supervisory_monitor import SupervisoryPredictionMonitor
 from omniforge.mlops.tracking import ExperimentTracker
 from omniforge.models.anomaly.detector import AnomalyDetector
-from omniforge.models.clustering.clusterer import ClusteringEngine, ClusteringResult, rank_clustering_rows
+from omniforge.models.clustering.clusterer import (
+    ClusteringEngine,
+    ClusteringResult,
+    clustering_failure_row,
+    rank_clustering_rows,
+)
 from omniforge.models.mining import AssociationRuleMiner, ManifoldProjector, SubgroupDiscoveryMiner
 from omniforge.ui.state import (
+    StudySnapshot,
     clear_split_lock,
     clear_workspace_dataset,
     export_workspace_project_bytes,
@@ -80,6 +93,7 @@ from omniforge.ui.state import (
     historically_completed_studios,
     load_new_dataset,
     lock_leakage_safe_split,
+    locked_feature_fit_exclusions,
     recombine_split_frames,
     record_deleted_data,
     record_exclusion,
@@ -92,6 +106,7 @@ from omniforge.ui.state import (
     set_excluded_columns,
     set_selected_targets,
     studio_completion_map,
+    study_lock,
     undo_last_dataset_change,
     update_active_dataset,
     workflow_completion_status,
@@ -382,6 +397,7 @@ def _state_summary(state: dict[str, Any], session_id: str) -> dict[str, Any]:
     status = get_dataset_processing_status(state) if has_df else {}
     lock = state.get("uap_split_lock")
     split_summary = None
+    fit_excluded = locked_feature_fit_exclusions(state, df_ok) if df_ok is not None else []
     if isinstance(lock, dict) and lock.get("active"):
         split_summary = {
             "active": True,
@@ -395,6 +411,7 @@ def _state_summary(state: dict[str, Any], session_id: str) -> dict[str, Any]:
             "time_col": lock.get("time_col"),
             "test_size": lock.get("test_size"),
             "exact_duplicate_leak_count": (lock.get("audit_report") or {}).get("exact_duplicate_leak_count"),
+            "feature_fit_exclusions": fit_excluded,
             "passed": bool((lock.get("audit_report") or {}).get("passed", False))
             and not (lock.get("audit_report") or {}).get("exact_duplicate_leak_count"),
         }
@@ -422,7 +439,7 @@ def _state_summary(state: dict[str, Any], session_id: str) -> dict[str, Any]:
             "excluded_columns": excluded,
             "audit_only_columns": audit_only,
             "protected_engineered_columns": protected_features,
-            "analysis_cols_count": len(cols) - len(set(excluded) | set(audit_only) | set(protected_features)),
+            "analysis_cols_count": len(cols) - len(set(excluded) | set(audit_only) | set(protected_features) | set(fit_excluded)),
             "can_undo": state.get("uap_prev_df") is not None,
             "processing_status": status,
             "split_lock": split_summary,
@@ -619,41 +636,44 @@ def set_theme(payload: dict[str, str], x_session_id: str | None = Header(default
 def update_targets(req: TargetsReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
-    df = _require_df(state)
-    if set(req.targets) & set(get_audit_only_columns(state, df)):
-        raise HTTPException(status_code=400, detail="Cleaning audit flags cannot be selected as study targets.")
-    valid = set_selected_targets(state, req.targets, df)
-    return {"targets": valid, "state": _state_summary(state, sid)}
+    with study_lock(state):
+        df = _require_df(state)
+        if set(req.targets) & set(get_audit_only_columns(state, df)):
+            raise HTTPException(status_code=400, detail="Cleaning audit flags cannot be selected as study targets.")
+        valid = set_selected_targets(state, req.targets, df)
+        return {"targets": valid, "state": _state_summary(state, sid)}
 
 
 @router.post("/exclusions", dependencies=[Depends(require_permission("data:write"))])
 def update_exclusions(req: ExclusionsReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
-    df = _require_df(state)
-    updated = set_excluded_columns(state, req.excluded_columns, df=df)
-    if req.reason:
-        record_lineage(state, "Column Scope", "Exclusion reason noted", req.reason)
-    return {"excluded_columns": updated, "state": _state_summary(state, sid)}
+    with study_lock(state):
+        df = _require_df(state)
+        updated = set_excluded_columns(state, req.excluded_columns, df=df)
+        if req.reason:
+            record_lineage(state, "Column Scope", "Exclusion reason noted", req.reason)
+        return {"excluded_columns": updated, "state": _state_summary(state, sid)}
 
 
 @router.post("/split-lock", dependencies=[Depends(require_permission("data:write"))])
 def apply_split_lock(req: SplitLockReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
-    df = _require_df(state)
-    lock = lock_leakage_safe_split(
-        state,
-        df,
-        strategy=req.strategy,
-        test_size=req.test_size,
-        cv_folds=req.cv_folds,
-        time_col=req.time_col,
-        group_col=req.group_col,
-        target_col=req.target_col,
-        gap=req.gap,
-    )
-    return to_json_object({"split_lock": lock, "state": _state_summary(state, sid)})
+    with study_lock(state):
+        df = _require_df(state)
+        lock = lock_leakage_safe_split(
+            state,
+            df,
+            strategy=req.strategy,
+            test_size=req.test_size,
+            cv_folds=req.cv_folds,
+            time_col=req.time_col,
+            group_col=req.group_col,
+            target_col=req.target_col,
+            gap=req.gap,
+        )
+        return to_json_object({"split_lock": lock, "state": _state_summary(state, sid)})
 
 
 @router.delete("/split-lock", dependencies=[Depends(require_permission("data:write"))])
@@ -1056,8 +1076,9 @@ def _raw_screening_columns(
 def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
-    df = _require_df(state)
-    original_split = state.get("uap_split_lock")
+    with study_lock(state):
+        study = StudySnapshot.capture(state, _require_df(state))
+    df = study.active
     before_cols = list(df.columns)
     work_in = df.copy()
     train_df, test_df, lock = get_active_split_frames(state, work_in)
@@ -1068,6 +1089,8 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     protected_columns = list(dict.fromkeys([
         *get_excluded_columns(state, df), *get_selected_targets(state, df), *get_audit_only_columns(state, df),
         *unresolved_number_columns(df),
+        *get_protected_engineered_columns(state, df),
+        *locked_feature_fit_exclusions(state, df),
         *sorted(lock_columns),
     ]))
 
@@ -1142,7 +1165,7 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
             raise HTTPException(status_code=422, detail="Percentage declarations require type inference and eligible predictor columns.")
     cfg.percentage_units = req.percentage_units
     cfg.rare_category_threshold = req.rare_category_threshold
-    cfg.causal_time_series = bool(locked_time)
+    cfg.causal_time_series = bool(lock and lock.get("strategy") == "time_series")
     cfg.time_column = locked_time
     cleaner = DataCleaner(cfg)
     split_safe_used = False
@@ -1171,6 +1194,14 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
         for k_i, v_i in rep_te.imputed_columns.items():
             merged_imputed[k_i] = int(merged_imputed.get(k_i, 0) + v_i)
         rep_dict["imputed_columns"] = merged_imputed
+        merged_methods = rep_dict["numeric_imputation_by_column"]
+        for column, methods in rep_te.numeric_imputation_by_column.items():
+            counts = merged_methods.setdefault(column, {})
+            for method, count in methods.items():
+                counts[method] = counts.get(method, 0) + count
+        rep_dict["effective_numeric_imputation"] = summarize_numeric_imputation(merged_methods)
+        if rep_tr.outlier_action_applied == "none":
+            rep_dict["outlier_action_applied"] = rep_te.outlier_action_applied
         for column, audit in rep_te.rare_category_grouping.items():
             aggregate = rep_dict["rare_category_grouping"][column]
             aggregate["grouped_rows"] += audit.grouped_rows
@@ -1209,10 +1240,11 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     if std_col_names:
         import re as _re
 
-        seen_names = set(lock_columns)
+        seen_names = set(lock_columns) | set(dropped_cols)
         new_names: list[str] = []
         for i, c in enumerate(cleaned.columns):
             if c in lock_columns:
+                rename_map[str(c)] = str(c)
                 new_names.append(c)
                 continue
             base = _re.sub(r"[^a-zA-Z0-9]+", "_", str(c).strip()).strip("_").lower() or f"col_{i}"
@@ -1240,8 +1272,8 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     elif cfg.outlier_method in {"isolation_forest", "lof", "elliptic", "elliptic_envelope"}:
         outlier_parameters["contamination"] = cfg.contamination
     rep_dict["outlier_policy"] = {
-        "method": cfg.outlier_method, "action": cfg.outlier_action,
-        "parameters": outlier_parameters, "source": mode,
+        "method": cfg.outlier_method, "action": effective_outlier_action(cfg.outlier_method, cfg.outlier_action),
+        "requested_action": cfg.outlier_action, "parameters": outlier_parameters, "source": mode,
     }
     rep_dict["dropped_constant_columns"] = dropped_const_cols
     rep_dict["renamed_columns"] = renamed_non_trivial
@@ -1284,14 +1316,17 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     learned_imputations = []
     for column in rep_dict["imputed_columns"]:
         output_column = rename_map.get(column, column)
-        if output_column in cleaned:
-            method = cfg.numeric_imputation if pd.api.types.is_numeric_dtype(cleaned[output_column]) else cfg.categorical_imputation
-            if method not in {"constant", "none"}:
+        if output_column not in cleaned:
+            continue
+        numeric_methods = rep_dict["numeric_imputation_by_column"].get(column)
+        if numeric_methods is not None:
+            if set(numeric_methods) - {"constant"}:
                 learned_imputations.append(column)
+        elif cfg.categorical_imputation not in {"constant", "none"}:
+            learned_imputations.append(column)
     fit_operations = {
         "inferred_types": bool(set(rep_dict.get("type_conversions") or {}) - set(cfg.percentage_units)),
         "imputation": bool(learned_imputations),
-        "indicator_columns": bool(rep_dict["columns_added"]),
         "outlier_treatment": bool(rep_dict["outliers_detected"]) and cfg.outlier_action not in {"none", "flag"},
         "column_selection": bool(rep_dict["columns_dropped"]),
         "row_selection": bool(removed_idx),
@@ -1301,7 +1336,9 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
     fit_scope = ("locked_training_rows" if split_safe_used else "full_active_frame") if fitted_steps else "row_local"
     rep_dict["cleaning_fit_scope"] = fit_scope
     rep_dict["fit_rows"] = len(train_df) if fitted_steps else 0
+    # Flags are kept for auditing but never enter the analysis/model schema.
     rep_dict["fitted_operations"] = fitted_steps
+    rep_dict["audit_only_columns_added"] = bool(rep_dict["columns_added"])
     # These operations can use one holdout row to transform another. Partial
     # reassignment of those rows to training would invalidate the new holdout.
     coupled_holdout = split_safe_used and (
@@ -1335,7 +1372,7 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
         if code.startswith("outliers:"):
             parts = code.split(":")
             m_name = parts[1].upper() if len(parts) > 1 else "OUTLIER"
-            a_name = parts[2] if len(parts) > 2 else "handled"
+            a_name = parts[2].replace("_", " ") if len(parts) > 2 else "handled"
             tot_out = sum(int(v) for v in (rep_dict.get("outliers_detected") or {}).values())
             return f"{idx_num}. Detect & handle statistical outliers ({m_name} -> {a_name}; {tot_out} detected)"
         if code == "group_rare_categories":
@@ -1366,99 +1403,93 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
             )
     rep_dict["deleted_records"] = deleted_records_list
 
-    active_at_commit = state.get("uap_df")
-    if not isinstance(active_at_commit, pd.DataFrame) or active_at_commit is not df or state.get("uap_split_lock") is not original_split:
-        raise HTTPException(status_code=409, detail="The active dataset or split changed during cleaning. Run cleaning again.")
+    with study_lock(state):
+        if not study.is_current(state):
+            raise HTTPException(status_code=409, detail="The active dataset, split or study scope changed during cleaning. Run cleaning again.")
 
-    if req.preview_only:
+        if req.preview_only:
+            return _cache_and_respond(
+                state,
+                sid,
+                "s01_clean",
+                {
+                    "preview_only": True,
+                    "cleaning_report": rep_dict,
+                    "rows_removed": len(removed_idx),
+                    "columns_dropped": dropped_cols,
+                },
+            )
+
+        if removed_idx:
+            removed_forensic = (
+                cleaner.last_removed_rows_.copy()
+                if isinstance(cleaner.last_removed_rows_, pd.DataFrame) and not cleaner.last_removed_rows_.empty
+                else df.loc[removed_idx].copy()
+            )
+            record_deleted_data(
+                state,
+                stage="Studio 01 Cleaning",
+                reason=f"Cleaning ({mode}): duplicates / outlier removal",
+                removed_df=removed_forensic,
+                removed_columns=dropped_cols,
+            )
+            record_exclusion(
+                state,
+                stage="Studio 01 Cleaning",
+                exclusion_type="Row Removal",
+                affected_scope=f"{len(removed_idx):,} rows",
+                count=len(removed_idx),
+                total_before=len(df),
+                criterion_rule=f"mode={mode}, drop_dups={cfg.drop_exact_duplicates}, outlier={cfg.outlier_method}/{cfg.outlier_action}",
+                reason="Removed duplicate and/or extreme outlier rows during Studio 01 Data Cleaning.",
+                sample_identifiers=removed_idx[:10],
+            )
+        elif dropped_cols:
+            record_deleted_data(
+                state,
+                stage="Studio 01 Cleaning",
+                reason=f"Cleaning ({mode}): high-missing / constant column removal",
+                removed_df=None,
+                removed_columns=dropped_cols,
+            )
+        if dropped_cols:
+            record_exclusion(
+                state,
+                stage="Studio 01 Cleaning",
+                exclusion_type="Column Removal",
+                affected_scope=", ".join(dropped_cols[:10]),
+                count=len(dropped_cols),
+                total_before=df.shape[1],
+                criterion_rule=f"missing>{cfg.missing_col_threshold:.0%} or constant",
+                reason="Dropped high-missing or zero-variance columns during Studio 01 Data Cleaning.",
+                sample_identifiers=dropped_cols[:10],
+            )
+
+        state["uap_s01_cleaned"] = True
+        update_active_dataset(
+            state,
+            cleaned,
+            stage="Cleaning",
+            action=f"Applied DataCleaner ({mode})",
+            details=f"Rows {len(df):,} -> {len(cleaned):,} | Cols {df.shape[1]} -> {cleaned.shape[1]}",
+            preserve_stage="s01",
+            row_index_preserved=True,  # DataCleaner and recombine_split_frames retain surviving row labels.
+            cleaning_fit_index=train_df.index if fitted_steps else None,
+            cleaning_holdout_index=test_df.index if coupled_holdout and test_df is not None else None,
+            renamed_columns=rename_map if std_col_names else None,
+        )
+        state["uap_clean_report"] = rep_dict
         return _cache_and_respond(
             state,
             sid,
             "s01_clean",
             {
-                "preview_only": True,
+                "preview_only": False,
                 "cleaning_report": rep_dict,
                 "rows_removed": len(removed_idx),
                 "columns_dropped": dropped_cols,
             },
         )
-
-    # Remap targets & excluded columns if column standardization renamed them
-    if rename_map:
-        state["uap_targets"] = [rename_map.get(c, c) for c in (state.get("uap_targets") or [])]
-        if state.get("uap_target"):
-            state["uap_target"] = rename_map.get(str(state["uap_target"]), state["uap_target"])
-        state["uap_excluded_columns"] = [rename_map.get(c, c) for c in (state.get("uap_excluded_columns") or [])]
-
-    if removed_idx:
-        removed_forensic = (
-            cleaner.last_removed_rows_.copy()
-            if isinstance(cleaner.last_removed_rows_, pd.DataFrame) and not cleaner.last_removed_rows_.empty
-            else df.loc[removed_idx].copy()
-        )
-        record_deleted_data(
-            state,
-            stage="Studio 01 Cleaning",
-            reason=f"Cleaning ({mode}): duplicates / outlier removal",
-            removed_df=removed_forensic,
-            removed_columns=dropped_cols,
-        )
-        record_exclusion(
-            state,
-            stage="Studio 01 Cleaning",
-            exclusion_type="Row Removal",
-            affected_scope=f"{len(removed_idx):,} rows",
-            count=len(removed_idx),
-            total_before=len(df),
-            criterion_rule=f"mode={mode}, drop_dups={cfg.drop_exact_duplicates}, outlier={cfg.outlier_method}/{cfg.outlier_action}",
-            reason="Removed duplicate and/or extreme outlier rows during Studio 01 Data Cleaning.",
-            sample_identifiers=removed_idx[:10],
-        )
-    elif dropped_cols:
-        record_deleted_data(
-            state,
-            stage="Studio 01 Cleaning",
-            reason=f"Cleaning ({mode}): high-missing / constant column removal",
-            removed_df=None,
-            removed_columns=dropped_cols,
-        )
-    if dropped_cols:
-        record_exclusion(
-            state,
-            stage="Studio 01 Cleaning",
-            exclusion_type="Column Removal",
-            affected_scope=", ".join(dropped_cols[:10]),
-            count=len(dropped_cols),
-            total_before=df.shape[1],
-            criterion_rule=f"missing>{cfg.missing_col_threshold:.0%} or constant",
-            reason="Dropped high-missing or zero-variance columns during Studio 01 Data Cleaning.",
-            sample_identifiers=dropped_cols[:10],
-        )
-
-    state["uap_s01_cleaned"] = True
-    update_active_dataset(
-        state,
-        cleaned,
-        stage="Cleaning",
-        action=f"Applied DataCleaner ({mode})",
-        details=f"Rows {len(df):,} -> {len(cleaned):,} | Cols {df.shape[1]} -> {cleaned.shape[1]}",
-        preserve_stage="s01",
-        row_index_preserved=True,  # DataCleaner and recombine_split_frames retain surviving row labels.
-        cleaning_fit_index=train_df.index if fitted_steps else None,
-        cleaning_holdout_index=test_df.index if coupled_holdout and test_df is not None else None,
-    )
-    state["uap_clean_report"] = rep_dict
-    return _cache_and_respond(
-        state,
-        sid,
-        "s01_clean",
-        {
-            "preview_only": False,
-            "cleaning_report": rep_dict,
-            "rows_removed": len(removed_idx),
-            "columns_dropped": dropped_cols,
-        },
-    )
 
 
 @router.get("/s01/export-clean/{fmt}")
@@ -1735,19 +1766,8 @@ def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(defaul
             rank_score = (sil is not None, sil or 0.0, float(row["assigned_coverage"]))
             if best_bundle is None or rank_score > best_bundle[0]:
                 best_bundle = (rank_score, cur_res, cur_preview)
-        except Exception as exc:
-            comparison_rows.append(
-                {
-                    "algorithm": algo_name,
-                    "clusters_found": None,
-                    "noise_points": None,
-                    "silhouette": None,
-                    "calinski_harabasz": None,
-                    "davies_bouldin": None,
-                    "rank_eligible": False,
-                    "error": f"Clustering could not evaluate these rows ({type(exc).__name__}).",
-                }
-            )
+        except Exception:
+            comparison_rows.append(clustering_failure_row(algo_name))
 
     if best_bundle is None:
         raise HTTPException(status_code=400, detail="Clustering failed on all selected algorithms for this dataset.")
@@ -2159,8 +2179,9 @@ def s02_data_mining(req: MiningReq, x_session_id: str | None = Header(default="d
     """Run Association Rule Mining (Apriori), Subgroup Discovery, and Manifold/PCA/t-SNE/Isomap Projection."""
     sid = _sid(x_session_id)
     state = get_session_state(sid)
-    df = get_analysis_dataframe(state, _require_df(state))
-    targets = get_selected_targets(state, df)
+    with study_lock(state):
+        study = StudySnapshot.capture(state, _require_df(state))
+    df, targets = study.frame, list(study.targets)
     mode = req.mode.lower()
     tasks = ["association_rules", "subgroups", "manifold"] if mode in ("complete", "auto") else (req.tasks or ["association_rules"])
     target = resolve_mining_target(targets, req.target) if req.target is not None or "subgroups" in tasks else None
@@ -2208,9 +2229,12 @@ def s02_data_mining(req: MiningReq, x_session_id: str | None = Header(default="d
             "manifold", project,
             "The manifold method could not evaluate the selected study columns. Check predictor and color selections.",
         )
-    state["uap_mining_result"] = out
-    record_lineage(state, "Data Mining", f"Executed Data Mining ({mode})", f"Tasks={', '.join(tasks)}")
-    return _cache_and_respond(state, sid, "s02_mining", dict(out))
+    with study_lock(state):
+        if not study.is_current(state):
+            raise HTTPException(status_code=409, detail="The study scope changed during data mining. Start a new run.")
+        state["uap_mining_result"] = out
+        record_lineage(state, "Data Mining", f"Executed Data Mining ({mode})", f"Tasks={', '.join(tasks)}")
+        return _cache_and_respond(state, sid, "s02_mining", dict(out))
 
 
 # ---------------------------------------------------------------------------
