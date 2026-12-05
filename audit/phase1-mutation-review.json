@@ -486,5 +486,101 @@
     "decision": "require_kill",
     "patch_sha256": "5c41909fc3ddbbca42388afb30f2a2b1d5c67b55ec3841bafc12651cce5b69bd",
     "rationale": "Practical equivalence may be less than one and is floored at zero, not one."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__matches_split__mutmut_15",
+    "decision": "require_kill",
+    "patch_sha256": "8a36d991d29e26028a9fb17ce9ff2be3027860b9c4219167eed239b60abf4a10",
+    "rationale": "An eligible split needs a passing audit, a supported strategy, and zero exact duplicates crossing the split."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__matches_split__mutmut_43",
+    "decision": "require_kill",
+    "patch_sha256": "4c0ae2b50113219b743594ec5ed29ae8436c6c487ebe0d5ba863d637bbe2f9b9",
+    "rationale": "A split with exact duplicate leakage cannot supply paired AUC evidence."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__source_cohort_fingerprint__mutmut_6",
+    "decision": "require_kill",
+    "patch_sha256": "846774da87e36d89fdfe9dfe846c3a7757f0d064cde3f4a60c5697e3862c5495",
+    "rationale": "Duplicate source row identities independently make the scored cohort ambiguous."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__source_cohort_fingerprint__mutmut_18",
+    "decision": "require_kill",
+    "patch_sha256": "b2111f025c4b01b302aa08f91d84f0e898ff000c3031b495662baa92e6a24c39",
+    "rationale": "An active-frame row at position zero is valid; only a negative lookup signals a missing row."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x_bind_native_auc__mutmut_20",
+    "decision": "require_kill",
+    "patch_sha256": "5021bc48f2a4ba4fdcf0440388cd72923ca13b53d913f7847cf7b1d773e7fcbc",
+    "rationale": "Matching indices cannot replace matching the trained predictor and outcome contents."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__current_holdout__mutmut_9",
+    "decision": "require_kill",
+    "patch_sha256": "66d186e296dfa00480d59b67a782f4f7a13461c0f5ad5c1db01dfab04073d43e",
+    "rationale": "Changing the active model alone invalidates the captured scores."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__current_holdout__mutmut_58",
+    "decision": "require_kill",
+    "patch_sha256": "276000a73ee010fdc06a97d0ee9ce04dad765e476dfba2bf9aefe3e533e8676e",
+    "rationale": "Prepared inputs and labels must continue to match their published fingerprint."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__current_holdout__mutmut_70",
+    "decision": "require_kill",
+    "patch_sha256": "bf2174f18f7db2becba9a1638b446eb1fcc0663488011fb491edf5b6b3e3805b",
+    "rationale": "Raw scored source cells must still match even if prepared copies have not changed."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁcapture__mutmut_6",
+    "decision": "require_kill",
+    "patch_sha256": "ee178da88f261d2c389a8a3e34c2b5c581bde7968cea0e5c359ea7a3a5523eb5",
+    "rationale": "Baseline provenance must include validated group or cluster memberships."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁcapture__mutmut_7",
+    "decision": "require_kill",
+    "patch_sha256": "6ecb9c4f09c53c6ce26083bd93f983616fd2eb506ba999992bdb4fced85b8a57",
+    "rationale": "Baseline measurement provenance must respect the participating-row mask."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁ_fingerprint__mutmut_3",
+    "decision": "require_kill",
+    "patch_sha256": "f09ee168fa4335c54c35873762726fc34e9d50fbaab1a282b2b28e3bd12a7a4c",
+    "rationale": "Apply the row mask only for independent groups; paired and clustered analyses use every row."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁis_current__mutmut_3",
+    "decision": "require_kill",
+    "patch_sha256": "149f68a8be104b4538a328cebd923dc47b6c4ecfb2d60b51d6f6577710e2f56f",
+    "rationale": "A replacement or scope change must reject publication rather than accepting unchanged selected values."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁis_current__mutmut_6",
+    "decision": "require_kill",
+    "patch_sha256": "689e40031ba350c2dbd2a50725d0e71e5cde4de0cd97f877ae64255e9787d454",
+    "rationale": "An in-place row-count change must invalidate the comparison sample and disclosure."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁis_current__mutmut_9",
+    "decision": "require_kill",
+    "patch_sha256": "f7a861f7af42fa1140117be8c64750ca211243b2169dcc3d276e53ff8149ce82",
+    "rationale": "Different ordered row identities must block the result even if the mixed object index hashes match."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁis_current__mutmut_18",
+    "decision": "require_kill",
+    "patch_sha256": "793da78516730b18376ec6ba9e69f0d1bfe7ef5c171ea6d9e8c59c56eb400c2f",
+    "rationale": "Publication requires matching selected inputs, not a different measurement or cohort fingerprint."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁis_current__mutmut_19",
+    "decision": "require_kill",
+    "patch_sha256": "4680e608e625dc1c00587e32129dc3a0a8894039cd171798976cfd1f9d045fb9",
+    "rationale": "Invalid current membership must withhold the previously calculated result."
   }
 ]

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from itertools import product
+from threading import Event
 from typing import Any
 from uuid import uuid4
 
@@ -19,7 +21,7 @@ from omniforge.api.auth import WORKBENCH_CSRF_COOKIE, issue_local_workbench_cook
 from omniforge.api.main import create_app
 from omniforge.api.studios import cluster_regression
 from omniforge.core.types import Principal
-from omniforge.ui.state import set_audit_only_columns
+from omniforge.ui.state import set_audit_only_columns, study_lock
 
 WB = "/api/workbench"
 URL = WB + "/s04/cluster-regression"
@@ -252,3 +254,63 @@ def test_discards_an_in_flight_fit_after_study_replacement(monkeypatch: pytest.M
     with TestClient(create_app(), headers=_headers(sid)) as client:
         response = client.post(URL, json=_body())
         assert response.status_code == 409 and "changed" in response.text and "estimate" not in response.text
+
+
+@pytest.mark.parametrize(("analysis", "calculator"), [(CR1, "cluster_robust_ols"), (WCR, "wild_cluster_bootstrap_test")])
+@pytest.mark.parametrize("field", ["outcome", "control", "exposure", "site", "unrelated"])
+def test_cluster_fit_withholds_results_if_selected_input_changes_in_place(
+    analysis: dict[str, Any], calculator: str, field: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid, state, frame = _setup()
+    frame["unrelated"] = 0
+    original = getattr(cluster_regression, calculator)
+    with TestClient(create_app(), headers=_headers(sid)) as client:
+        body = _body(analysis=analysis)
+        before = client.post(URL, json=body)
+        assert before.status_code == 200, before.text
+
+        def edited(*args: Any, **kwargs: Any) -> Any:
+            result = original(*args, **kwargs)
+            with study_lock(state):
+                frame.loc[frame.index[0], field] = "new-site" if field == "site" else 91
+            assert state["uap_df"] is frame
+            return result
+
+        monkeypatch.setattr(cluster_regression, calculator, edited)
+        actual = client.post(URL, json=body)
+        assert actual.headers["cache-control"] == "no-store"
+        if field == "unrelated":
+            assert actual.status_code == 200 and actual.json() == before.json()
+        else:
+            assert actual.status_code == 409 and set(actual.json()) == {"detail"}, actual.text
+            monkeypatch.setattr(cluster_regression, calculator, original)
+            fresh = client.post(URL, json=body)
+            assert fresh.status_code == 200 and fresh.json() != before.json(), fresh.text
+
+
+def test_cluster_regression_allows_concurrent_writer_but_withholds_old_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    sid, state, frame = _setup()
+    entered, resume = Event(), Event()
+    original = cluster_regression.wild_cluster_bootstrap_test
+
+    def paused(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert resume.wait(timeout=10), "calculation was not released"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cluster_regression, "wild_cluster_bootstrap_test", paused)
+    with TestClient(create_app(), headers=_headers(sid)) as client, ThreadPoolExecutor(max_workers=2) as workers:
+        request = workers.submit(client.post, URL, json=_body(analysis=WCR))
+        try:
+            assert entered.wait(timeout=10), "calculation was not reached"
+
+            def edit() -> None:
+                with study_lock(state):
+                    frame.loc[frame.index[0], "outcome"] = 91
+
+            workers.submit(edit).result(timeout=5)
+        finally:
+            resume.set()
+        rejected = request.result(timeout=10)
+        assert rejected.status_code == 409 and rejected.headers["cache-control"] == "no-store", rejected.text
+        assert set(rejected.json()) == {"detail"}

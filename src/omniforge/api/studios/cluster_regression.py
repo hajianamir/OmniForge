@@ -11,7 +11,7 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from omniforge.api.auth import require_permission
-from omniforge.api.studios.study_inputs import category_labels
+from omniforge.api.studios.study_inputs import InferenceCohort, category_labels
 from omniforge.core.exceptions import DataValidationError
 from omniforge.core.types import Principal
 from omniforge.evaluation._inference_inputs import cluster_codes, numeric_array
@@ -162,7 +162,8 @@ def run_cluster_regression(body: ClusterRegressionRequest, principal: Reader,
                 raise DataValidationError("Select available analysis columns for the regression design.")
             outcome = _numeric_column(frame[body.outcome_column])
             variables = [_numeric_column(frame[column]) for column in body.predictors]
-            labels = category_labels(frame[body.cluster_column], "Cluster membership")
+            labels = category_labels(frame[body.cluster_column], "Cluster membership").to_numpy(copy=True)
+            cohort = InferenceCohort.capture(snapshot, [body.outcome_column, *body.predictors], membership=body.cluster_column)
         procedure = body.analysis
         codes, units = cluster_codes(labels, outcome.size, minimum=6 if isinstance(procedure, WCRPlan) else 2)
         coefficient = body.predictors.index(body.coefficient_column) + int(body.include_intercept)
@@ -186,6 +187,6 @@ def run_cluster_regression(body: ClusterRegressionRequest, principal: Reader,
     except DataValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.message) from exc
     with study_lock(state):
-        if not snapshot.is_current(state):
+        if not cohort.is_current(state):
             raise HTTPException(status_code=409, detail="The study changed during the regression. Review the design and run it again.")
     return response

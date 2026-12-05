@@ -26,6 +26,7 @@ from omniforge.ui.state import (
     export_workspace_project_bytes,
     record_active_holdout,
     set_audit_only_columns,
+    study_lock,
 )
 
 WB = "/api/workbench"
@@ -204,6 +205,37 @@ def test_holdout_stales_if_provenance_changes(change: str, monkeypatch: pytest.M
         response = client.post(PATH, json=body)
         assert response.status_code == 409, response.text
 
+
+
+@pytest.mark.parametrize("phase", ["before", "during"])
+def test_raw_source_only_edit_never_releases_old_auc_result(phase: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    sid = uuid4().hex
+    state, evidence = _pair(sid)
+    row_id = evidence.row_ids[0]
+    frozen_y = state["uap_active_y_test"].copy(deep=True)
+    state["uap_active_y_test"] = frozen_y
+    original = heldout_auc.delong_auc_test
+
+    def change_source() -> None:
+        with study_lock(state):
+            state["uap_df"].loc[row_id, "outcome"] = "positive"
+        assert frozen_y.loc[row_id] == "negative"
+
+    def edit_after_result(*args: Any, **kwargs: Any) -> Any:
+        result = original(*args, **kwargs)
+        change_source()
+        return result
+
+    with TestClient(create_app(), headers=_headers(sid)) as client:
+        body = _plan(client, DELONG)
+        if phase == "before":
+            change_source()
+        else:
+            monkeypatch.setattr(heldout_auc, "delong_auc_test", edit_after_result)
+        response = client.post(PATH, json=body)
+        assert response.status_code == 409 and response.headers["cache-control"] == "no-store", response.text
+        assert set(response.json()) == {"detail"}
+        assert client.get(PATH).json()["status"] == "unavailable"
 
 def test_binding_rejects_same_ids_with_changed_payload_and_bad_design() -> None:
     sid = uuid4().hex

@@ -242,6 +242,8 @@ markers = [
 timeout_constant = 2.0
 source_paths = ["src"]
 only_mutate = [
+    "src/omniforge/api/studios/heldout_auc.py",
+    "src/omniforge/api/studios/study_inputs.py",
     "src/omniforge/evaluation/bayesian_experiment.py",
     "src/omniforge/evaluation/bootstrap.py",
     "src/omniforge/evaluation/cluster_inference.py",
@@ -261,6 +263,8 @@ pytest_add_cli_args_test_selection = [
     "tests/unit/test_phase1_statistical_properties.py",
     "tests/unit/test_phase1_sequential_contract.py",
     "tests/unit/test_phase1_bayesian_contract.py",
+    "tests/unit/test_phase1_heldout_provenance.py",
+    "tests/unit/test_phase1_study_cohort.py",
 ]
 
 [tool.mypy]

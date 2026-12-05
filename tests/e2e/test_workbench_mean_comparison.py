@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from math import gamma, sqrt
+from threading import Event
 from typing import Any
 from uuid import uuid4
 
@@ -18,7 +20,7 @@ from omniforge.api.auth import WORKBENCH_CSRF_COOKIE, issue_local_workbench_cook
 from omniforge.api.main import create_app
 from omniforge.api.studios import mean_comparison
 from omniforge.core.types import Principal
-from omniforge.ui.state import set_audit_only_columns
+from omniforge.ui.state import set_audit_only_columns, study_lock
 
 WB = "/api/workbench"
 URL = WB + "/s04/mean-comparison"
@@ -332,3 +334,116 @@ def test_bootstrap_rejects_unrepresentable_paired_differences(first: list, secon
     with TestClient(create_app(), headers=_credentials(sid)) as client:
         response = client.post(URL, json=_request(PAIRED, method="bca", **BOOTSTRAP))
         assert response.status_code == 422 and "represented safely" in response.text
+
+
+@pytest.mark.parametrize(("calculator", "sample", "analysis", "column"), [
+    ("cliffs_delta", GROUPED, {"method": "cliffs_delta"}, "cohort"),
+    ("hedges_g", GROUPED, {"method": "hedges_g"}, "value"),
+    ("tost_equivalence", PAIRED, {"method": "equivalence", "alpha": 0.05, "lower_margin": -4, "upper_margin": 4}, "before"),
+    ("non_inferiority_test", PAIRED, {"method": "non_inferiority", "alpha": 0.05, "direction": "higher", "tolerated_loss": 1}, "after"),
+    ("bca_interval", PAIRED, {"method": "bca", **BOOTSTRAP}, "before"),
+    ("cluster_bootstrap_interval", PAIRED, CLUSTER, "site"),
+])
+def test_no_comparison_result_if_named_input_changes_in_place_during_calculation(
+    calculator: str, sample: dict[str, Any], analysis: dict[str, Any], column: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid = uuid4().hex
+    original = getattr(mean_comparison, calculator)
+    with TestClient(create_app(), headers=_credentials(sid)) as client:
+        _upload(client, _paired_csv() if column == "site" else BASE_ROWS)
+        state = workbench.get_session_state(workbench._sid(sid, _principal()))
+        active = state["uap_df"]
+        req = _request(sample, **analysis)
+        before = client.post(URL, json=req)
+        assert before.status_code == 200, before.text
+
+        def edited(*args: Any, **kwargs: Any) -> Any:
+            result = original(*args, **kwargs)
+            with study_lock(state):
+                active.loc[active.index[0], column] = {"cohort": "B", "site": "Q"}.get(column, 75)
+            assert state["uap_df"] is active
+            return result
+
+        monkeypatch.setattr(mean_comparison, calculator, edited)
+        rejected = client.post(URL, json=req)
+        assert rejected.status_code == 409 and rejected.headers["cache-control"] == "no-store", rejected.text
+        assert set(rejected.json()) == {"detail"} and "changed during the comparison" in rejected.json()["detail"]
+        monkeypatch.setattr(mean_comparison, calculator, original)
+        current = client.post(URL, json=req)
+        assert current.status_code == 200 and current.json() != before.json(), current.text
+
+
+@pytest.mark.parametrize("change", ["identical-replacement", "row-identities", "object-row-identities", "unused-cell", "unselected-outcome", "other-membership"])
+def test_mean_publication_checks_study_identity_and_scored_rows_but_allows_unused_edit(
+    change: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid = uuid4().hex
+    plan = _request(GROUPED, method="cliffs_delta")
+    original = mean_comparison.cliffs_delta
+    with TestClient(create_app(), headers=_credentials(sid)) as client:
+        _upload(client)
+        state = workbench.get_session_state(workbench._sid(sid, _principal()))
+        if change == "object-row-identities":
+            active = state["uap_df"]
+            active.index = pd.Index([0, *(f"unit-{i}" for i in range(1, len(active)))], dtype=object)
+        before = client.post(URL, json=plan)
+        assert before.status_code == 200, before.text
+
+        def edited(*args: Any, **kwargs: Any) -> Any:
+            result = original(*args, **kwargs)
+            with study_lock(state):
+                active = state["uap_df"]
+                if change == "identical-replacement":
+                    state["uap_df"] = active.copy(deep=True)
+                elif change == "row-identities":
+                    active.index = active.index + 100
+                elif change == "object-row-identities":
+                    active.index = pd.Index(["0", *active.index[1:]], dtype=object)
+                elif change == "unused-cell":
+                    active.loc[active.index[0], "before"] = 75
+                else:
+                    unselected = active.index[active["cohort"] == "Other"]
+                    assert len(unselected) == 1
+                    if change == "unselected-outcome":
+                        active.loc[unselected, "value"] = 75
+                    else:
+                        active.loc[unselected, "cohort"] = "Alternate"
+            return result
+
+        monkeypatch.setattr(mean_comparison, "cliffs_delta", edited)
+        actual = client.post(URL, json=plan)
+        if change in {"unused-cell", "unselected-outcome"}:
+            assert actual.status_code == 200 and actual.json() == before.json()
+        else:
+            assert actual.status_code == 409 and set(actual.json()) == {"detail"}
+
+
+def test_paired_bootstrap_allows_concurrent_writer_but_withholds_old_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    sid = uuid4().hex
+    entered, resume = Event(), Event()
+    original = mean_comparison.bca_interval
+
+    def paused(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert resume.wait(timeout=10), "calculation was not released"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mean_comparison, "bca_interval", paused)
+    with TestClient(create_app(), headers=_credentials(sid)) as client, ThreadPoolExecutor(max_workers=2) as workers:
+        _upload(client, _paired_csv())
+        state = workbench.get_session_state(workbench._sid(sid, _principal()))
+        request = workers.submit(client.post, URL, json=_request(PAIRED, method="bca", **BOOTSTRAP))
+        try:
+            assert entered.wait(timeout=10), "calculation was not reached"
+
+            def edit() -> None:
+                with study_lock(state):
+                    frame = state["uap_df"]
+                    frame.loc[frame.index[0], "after"] = 75
+
+            workers.submit(edit).result(timeout=5)
+        finally:
+            resume.set()
+        rejected = request.result(timeout=10)
+        assert rejected.status_code == 409 and rejected.headers["cache-control"] == "no-store", rejected.text
+        assert set(rejected.json()) == {"detail"}

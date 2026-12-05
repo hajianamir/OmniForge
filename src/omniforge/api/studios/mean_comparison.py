@@ -14,7 +14,7 @@ from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from omniforge.api.auth import require_permission
-from omniforge.api.studios.study_inputs import category_labels
+from omniforge.api.studios.study_inputs import InferenceCohort, category_labels
 from omniforge.core.exceptions import DataValidationError
 from omniforge.core.types import Principal
 from omniforge.evaluation.bootstrap import BootstrapInterval, bca_interval, cluster_bootstrap_interval
@@ -27,6 +27,7 @@ from omniforge.evaluation.mean_inference import (
     non_inferiority_test,
     tost_equivalence,
 )
+from omniforge.ui.state import StudySnapshot, study_lock
 
 router = APIRouter(tags=["workbench-s04"])
 MAX_STUDY_ROWS = 250_000
@@ -153,6 +154,7 @@ class _StudySamples:
     first: NDArray[np.generic]
     second: NDArray[np.generic]
     disclosure: SampleDisclosure
+    row_mask: NDArray[np.bool_] | None
 
 
 def _wb() -> Any:
@@ -189,6 +191,7 @@ def _samples(frame: pd.DataFrame, request: SampleRequest) -> _StudySamples:
     if not frame.index.is_unique:
         raise DataValidationError("Comparison requires unique row identities and one row per unit or matched pair.")
     other_rows = 0
+    row_mask = None
     if isinstance(request, PairedColumns):
         first, second = _columns(frame, request.first_column, request.second_column)
         x, y = _measurements(first), _measurements(second)
@@ -199,9 +202,10 @@ def _samples(frame: pd.DataFrame, request: SampleRequest) -> _StudySamples:
         labels = category_labels(groups, "Group membership")
         is_first, is_second = labels.eq(request.first_group), labels.eq(request.second_group)
         x, y = _measurements(outcome[is_first]), _measurements(outcome[is_second])
+        row_mask = (is_first | is_second).to_numpy(dtype=bool, copy=True)
         other_rows = n_rows - len(x) - len(y)
     return _StudySamples(x, y, SampleDisclosure(design=request.design, study_rows=n_rows, first_size=len(x),
-                                                 second_size=len(y), rows_in_other_groups=other_rows))
+                                                 second_size=len(y), rows_in_other_groups=other_rows), row_mask)
 
 
 def _paired_differences(first: NDArray[np.generic], second: NDArray[np.generic]) -> NDArray[np.float64]:
@@ -277,6 +281,26 @@ def _bootstrap_comparison(
                              sample=samples.disclosure, result=result)
 
 
+def _run_comparison(
+    samples: _StudySamples,
+    analysis: EffectRequest | EquivalenceRequest | NonInferiorityRequest | BCaRequest | ClusterBootstrapRequest,
+    clusters: NDArray[np.object_] | None,
+) -> ComparisonResponse:
+    if isinstance(analysis, (BCaRequest, ClusterBootstrapRequest)):
+        return _bootstrap_comparison(samples, analysis, clusters)
+    first, second, scope = samples.first, samples.second, samples.disclosure
+    if isinstance(analysis, EffectRequest):
+        estimate = cliffs_delta(first, second) if analysis.method == "cliffs_delta" else hedges_g(first, second)
+        return EffectResponse(method=analysis.method, sample=scope, result=EffectResult(estimate=estimate))
+    if isinstance(analysis, EquivalenceRequest):
+        result = tost_equivalence(first, second, lower_margin=analysis.lower_margin, upper_margin=analysis.upper_margin,
+                                  design=scope.design, alpha=analysis.alpha)
+        return EquivalenceResponse(sample=scope, result=result)
+    ni = non_inferiority_test(first, second, tolerated_loss=analysis.tolerated_loss, direction=analysis.direction,
+                              design=scope.design, alpha=analysis.alpha)
+    return NonInferiorityResponse(sample=scope, result=ni)
+
+
 @router.post("/s04/mean-comparison", response_model=ComparisonResponse)
 def run_fixed_horizon_comparison(
     body: ComparisonRequest, principal: Reader, x_session_id: Annotated[str | None, Header()] = "default",
@@ -293,31 +317,32 @@ def run_fixed_horizon_comparison(
     state = wb.get_session_state(wb._sid(x_session_id, principal))
     clusters: NDArray[np.object_] | None = None
     try:
-        with wb.study_lock(state):
+        with study_lock(state):
             active = wb._require_df(state)
             if len(active) > MAX_STUDY_ROWS:
                 raise DataValidationError(f"The active study exceeds the {MAX_STUDY_ROWS:,}-row comparison limit; no subsampling was done.")
             if bootstrap and len(active) > MAX_BOOTSTRAP_ROWS:
                 raise DataValidationError(f"Workbench bootstrap accepts at most {MAX_BOOTSTRAP_ROWS:,} active rows; no subsampling was done.")
-            frame = wb.get_analysis_dataframe(state, active)
+            snapshot = StudySnapshot.capture(state, active)
+            frame = snapshot.frame
             samples = _samples(frame, body.sample)
+            if isinstance(body.sample, PairedColumns):
+                columns = [body.sample.first_column, body.sample.second_column]
+                membership = None
+            else:
+                columns = [body.sample.outcome_column]
+                membership = body.sample.group_column
             if isinstance(analysis, ClusterBootstrapRequest) and isinstance(body.sample, PairedColumns):
                 if analysis.cluster_column in (body.sample.first_column, body.sample.second_column):
                     raise DataValidationError("The cluster column must be distinct from both measurements.")
                 labels, _ = _columns(frame, analysis.cluster_column, body.sample.first_column)
                 clusters = np.asarray(category_labels(labels, "Cluster membership").to_numpy(copy=True), dtype=object)
-        if isinstance(analysis, (BCaRequest, ClusterBootstrapRequest)):
-            return _bootstrap_comparison(samples, analysis, clusters)
-        first, second, scope = samples.first, samples.second, samples.disclosure
-        if isinstance(analysis, EffectRequest):
-            estimate = cliffs_delta(first, second) if analysis.method == "cliffs_delta" else hedges_g(first, second)
-            return EffectResponse(method=analysis.method, sample=scope, result=EffectResult(estimate=estimate))
-        if isinstance(analysis, EquivalenceRequest):
-            result = tost_equivalence(first, second, lower_margin=analysis.lower_margin, upper_margin=analysis.upper_margin,
-                                      design=scope.design, alpha=analysis.alpha)
-            return EquivalenceResponse(sample=scope, result=result)
-        ni = non_inferiority_test(first, second, tolerated_loss=analysis.tolerated_loss, direction=analysis.direction,
-                                  design=scope.design, alpha=analysis.alpha)
-        return NonInferiorityResponse(sample=scope, result=ni)
+                membership = analysis.cluster_column
+            cohort = InferenceCohort.capture(snapshot, columns, membership=membership, row_mask=samples.row_mask)
+        response = _run_comparison(samples, analysis, clusters)
     except DataValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.message) from exc
+    with study_lock(state):
+        if not cohort.is_current(state):
+            raise HTTPException(status_code=409, detail="The study changed during the comparison. Review the design and run it again.")
+    return response

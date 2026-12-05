@@ -16,6 +16,7 @@ from scipy.stats import rankdata
 
 from omniforge.api.auth import require_permission
 from omniforge.core.exceptions import DataValidationError, MLOpsError
+from omniforge.core.performance import compute_df_fingerprint
 from omniforge.core.types import Principal
 from omniforge.evaluation._inference_inputs import Alternative
 from omniforge.evaluation.auc_evidence import NativeAUCEvidence
@@ -101,6 +102,7 @@ class _BoundHoldout:
     champion_name: str
     target: str
     fingerprint: str
+    source_fingerprint: str
     study: StudySnapshot
 
     def scope(self) -> AUCScope:
@@ -121,6 +123,21 @@ def _matches_split(capture: NativeAUCEvidence, study: StudySnapshot, target: str
             and isinstance(audit, dict) and audit.get("passed") is True and audit.get("exact_duplicate_leak_count") == 0)
 
 
+
+def _source_cohort_fingerprint(study: StudySnapshot, row_ids: pd.Index, features: pd.Index, target: str) -> str | None:
+    """Bind raw source cells separately from the prepared model inputs."""
+    source = study.active
+    columns = [*features, target]
+    if (not source.index.is_unique or not source.columns.is_unique or target in features
+            or not set(columns).issubset(study.columns) or not set(columns).issubset(source.columns)):
+        return None
+    positions = source.index.get_indexer(row_ids)
+    if (positions < 0).any():
+        return None
+    # Select in the scored order, not active-frame display order. The raw
+    # values need not equal the prepared input values (e.g. boolean conversion).
+    return compute_df_fingerprint(source.iloc[positions, source.columns.get_indexer(columns)])
+
 def bind_native_auc(
     state: dict[str, Any], capture: NativeAUCEvidence | None, *, model: BaseOmniForgeModel, model_name: str,
     target: str, study: StudySnapshot,
@@ -134,10 +151,11 @@ def bind_native_auc(
                 and isinstance(fingerprint, str) and state.get("uap_active_holdout_model") is model
                 and state.get("uap_active_model") is model and state.get("uap_active_model_target") == target
                 and _matches_split(capture, study, target) and study.is_current(state)):
-            # Scope checks use the column index and study identity; do not
-            # keep a second whole-data projection alive after training.
-            state["_uap_native_auc_holdout"] = _BoundHoldout(uuid4(), capture, model, model_name, target, fingerprint,
-                                                            replace(study, frame=study.active))
+            source_fingerprint = _source_cohort_fingerprint(study, capture.row_ids, X.columns, target)
+            if source_fingerprint is not None:
+                # Retain the digest, not a second view of the full study frame.
+                state["_uap_native_auc_holdout"] = _BoundHoldout(uuid4(), capture, model, model_name, target, fingerprint,
+                                                                source_fingerprint, replace(study, frame=study.active))
 
 
 def _current_holdout(state: dict[str, Any]) -> _BoundHoldout | None:
@@ -152,7 +170,10 @@ def _current_holdout(state: dict[str, Any]) -> _BoundHoldout | None:
             or not {bound.target, *X.columns}.issubset(bound.study.columns)):
         return None
     try:
-        return bound if holdout_fingerprint(X, y) == bound.fingerprint else None
+        if holdout_fingerprint(X, y) != bound.fingerprint:
+            return None
+        source_fingerprint = _source_cohort_fingerprint(bound.study, bound.capture.row_ids, X.columns, bound.target)
+        return bound if source_fingerprint == bound.source_fingerprint else None
     except MLOpsError:
         return None
 

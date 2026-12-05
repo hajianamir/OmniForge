@@ -24,13 +24,13 @@ from typing import Literal, TypedDict
 
 _MUTMUT_VERSION = "3.10.0"
 _MANIFEST = Path("audit/phase1-mutation-review.json")
-_ID = re.compile(r"omniforge\.(evaluation|experiments)\.[a-z_]+\.x[\wǁ]+__mutmut_[1-9][0-9]*")
+_ID = re.compile(r"omniforge\.(?:(?:evaluation|experiments)\.[a-z_]+|api\.studios\.(?:heldout_auc|study_inputs))\.x[\wǁ]+__mutmut_[1-9][0-9]*")
 _TEST_PATH = re.compile(r"tests/unit/test_[a-z_0-9]+\.py")
 _EXPECTED_RESULTS = frozenset({"killed", "survived", "timeout", "no tests", "not checked", "suspicious", "skipped",
                                "caught by type check", "check was interrupted by user"})
 # Separate from the evidence manifest so dropping a reviewed row or changing
 # its verdict cannot silently shrink or weaken the campaign.
-_PANEL_SHA256 = "514c3af01c8de5ebd3eae332d37a54f51fa99ef7293d3b4e51b64c7f7b56c6af"
+_PANEL_SHA256 = "1712b2eb1ac2d3e7d4e96c782222079e4359a85ec5cff11416f26a3c6a1261e9"
 _PATCH_FORMAT = "mutmut-function-context-v1"
 _HUNK = re.compile(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@")
 
@@ -104,12 +104,16 @@ def _load_reviews(root: Path) -> tuple[Review, ...]:
     return tuple(entries)
 
 
+def _review_source(name: str) -> str:
+    module, _, _ = name.rpartition(".")
+    return f"src/{module.replace('.', '/')}.py"
+
+
 def _check_equivalence_context(root: Path, reviews: tuple[Review, ...]) -> None:
     for review in reviews:
         if review.decision != "equivalent":
             continue
-        package, area, module, _ = review.name.split(".")
-        source = root / "src" / package / area / f"{module}.py"
+        source = root / _review_source(review.name)
         # Normalize newlines for checkouts with different Git EOL settings.
         digest = sha256(source.read_text(encoding="utf-8").encode()).hexdigest()
         if digest != review.source_sha256:
@@ -129,8 +133,7 @@ def _patch_digest(output: str, name: str, status: str) -> str:
     lines = output.replace("\r\n", "\n").rstrip("\n").split("\n")
     if lines[0] != f"# {name}: {status}":
         raise ValueError(f"Patch evidence does not match the tool result for {name}.")
-    package, area, module, _ = name.split(".")
-    source = f"src/{package}/{area}/{module}.py"
+    source = _review_source(name)
     if lines[1:3] != [f"--- {source}", f"+++ {source}"]:
         raise ValueError(f"Unexpected patch source for {name}.")
     # mutmut 3.10 renders a diff relative to the function, not the file.
