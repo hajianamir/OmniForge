@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import json
 import math
 import os
 import re
@@ -15,6 +16,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from io import BufferedReader
 from pathlib import Path
 from typing import Literal
@@ -80,6 +82,110 @@ def _check_snapshot(db: sqlite3.Connection) -> None:
     """).fetchone():
         raise RecoveryError("The ledger contains a catalog entry without a design.")
 
+
+_TOKEN = re.compile(r"[0-9a-f]{64}")
+
+
+def _identifier(value: object) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 256 and value == value.strip()
+
+
+def _receipt_arms(experiment: object, raw: object, fingerprint: object) -> set[str]:
+    """Independently check the unkeyed ordered allocation fingerprint."""
+    invalid = "The ledger contains an inconsistent experiment allocation."
+    if not isinstance(experiment, str) or not _identifier(experiment) or not isinstance(raw, str):
+        raise RecoveryError(invalid)
+    try:
+        allocations = json.loads(raw)
+        if not isinstance(allocations, list) or not 2 <= len(allocations) <= 100:
+            raise RecoveryError(invalid)
+        arms: set[str] = set()
+        payload = ["omniforge-hmac-sha256-v1", experiment]
+        for pair in allocations:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise RecoveryError(invalid)
+            arm, weight = pair
+            if not _identifier(arm) or arm in arms or type(weight) is not int or not 1 <= weight <= 10**9:
+                raise RecoveryError(invalid)
+            arms.add(arm)
+            payload.extend((arm, str(weight)))
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if hashlib.sha256(encoded).hexdigest() != fingerprint:
+            raise RecoveryError(invalid)
+        return arms
+    except (ValueError, RecursionError) as exc:
+        raise RecoveryError(invalid) from exc
+
+
+def _canonical_receipt_time(raw: object) -> bool:
+    if not isinstance(raw, str) or len(raw) != 32:
+        return False
+    try:
+        parsed = datetime.fromisoformat(raw)
+        return parsed.tzinfo is not None and parsed.astimezone(UTC).isoformat(timespec="microseconds") == raw
+    except (ValueError, OverflowError):
+        return False
+
+
+def _check_receipts(db: sqlite3.Connection) -> None:
+    """Check every primary receipt; never inspect keys or fit any report."""
+    invalid = "The ledger contains inconsistent assignment or outcome receipts."
+    if db.execute("""
+        SELECT 1 FROM experiment_specs s LEFT JOIN experiment_catalog c ON c.experiment_id = s.experiment_id COLLATE BINARY
+        WHERE c.experiment_id IS NULL LIMIT 1
+    """).fetchone() or db.execute("""
+        SELECT 1 FROM experiment_catalog c LEFT JOIN experiment_specs s ON s.experiment_id = c.experiment_id COLLATE BINARY
+        WHERE s.experiment_id IS NULL LIMIT 1
+    """).fetchone():
+        raise RecoveryError("Receipt verification requires a catalog allocation for each experiment.")
+    if db.execute("""
+        SELECT 1 FROM experiment_events e LEFT JOIN experiment_catalog c ON c.experiment_id = e.experiment_id COLLATE BINARY
+        WHERE c.experiment_id IS NULL LIMIT 1
+    """).fetchone():
+        raise RecoveryError(invalid)
+    if db.execute("""
+        SELECT 1 FROM experiment_specs GROUP BY experiment_id COLLATE BINARY HAVING COUNT(*) > 1
+        UNION ALL
+        SELECT 1 FROM experiment_catalog GROUP BY experiment_id COLLATE BINARY HAVING COUNT(*) > 1
+        LIMIT 1
+    """).fetchone():
+        raise RecoveryError("The ledger contains an ambiguous experiment allocation.")
+    if db.execute("""
+        SELECT 1 FROM experiment_events
+        GROUP BY experiment_id COLLATE BINARY, unit_token COLLATE BINARY, kind COLLATE BINARY HAVING COUNT(*) > 1 LIMIT 1
+    """).fetchone() or db.execute("""
+        SELECT 1 FROM experiment_events GROUP BY sequence HAVING COUNT(*) > 1 LIMIT 1
+    """).fetchone():
+        raise RecoveryError(invalid)
+    for experiment, raw, spec_id, fingerprint in db.execute("""
+        SELECT c.experiment_id, c.allocations, s.experiment_id, s.fingerprint
+        FROM experiment_catalog c JOIN experiment_specs s ON s.experiment_id = c.experiment_id COLLATE BINARY
+    """):
+        if spec_id != experiment:
+            raise RecoveryError("The ledger contains an inconsistent experiment allocation.")
+        arms = _receipt_arms(experiment, raw, fingerprint)
+        # Stream one design at a time. The standard schema's unique receipt
+        # index serves the assignment lookup without loading all unit tokens.
+        for scope, sequence, token, arm, kind, stamp, value, prior, prior_arm, prior_stamp in db.execute("""
+            SELECT e.experiment_id, e.sequence, e.unit_token, e.arm, e.kind, e.event_time, e.value,
+                   a.sequence, a.arm, a.event_time
+            FROM experiment_events e LEFT JOIN experiment_events a
+              ON e.kind = 'outcome' COLLATE BINARY AND a.experiment_id = e.experiment_id COLLATE BINARY
+             AND a.unit_token = e.unit_token COLLATE BINARY AND a.kind = 'assignment' COLLATE BINARY
+            WHERE e.experiment_id = ? COLLATE BINARY
+        """, (experiment,)):
+            if (scope != experiment or type(sequence) is not int or sequence <= 0
+                    or not isinstance(token, str) or not _TOKEN.fullmatch(token)
+                    or not isinstance(arm, str) or arm not in arms or not _canonical_receipt_time(stamp)):
+                raise RecoveryError(invalid)
+            if kind == "assignment" and value is None:
+                continue
+            # Both timestamps are independently checked in this stream. Once
+            # canonical, lexical ordering preserves all six fractional digits.
+            if (kind != "outcome" or type(value) is not int or value not in (0, 1)
+                    or type(prior) is not int or prior >= sequence or prior_arm != arm
+                    or not isinstance(prior_stamp, str) or prior_stamp > stamp):
+                raise RecoveryError(invalid)
 
 
 def _expected_digest(expected_sha256: str | None) -> str | None:
@@ -155,7 +261,9 @@ def _snapshot_digest(snapshot: BufferedReader, expected: str | None) -> str:
     return observed
 
 
-def verify_ledger_snapshot(source: Path, *, expected_sha256: str | None = None) -> str:
+def verify_ledger_snapshot(
+    source: Path, *, expected_sha256: str | None = None, check_receipts: bool = False,
+) -> str:
     """Check a sealed offline snapshot without publishing a copy or inspecting keys."""
     if os.name != "posix":
         raise RecoveryError("This utility requires a local POSIX filesystem and account permissions.")
@@ -168,13 +276,16 @@ def verify_ledger_snapshot(source: Path, *, expected_sha256: str | None = None) 
         with _standalone_snapshot(source, uid, 1.0) as (origin, snapshot):
             digest = _snapshot_digest(snapshot, expected)
             _check_snapshot(origin)
+            if check_receipts:
+                _check_receipts(origin)
         return digest
     except (OSError, sqlite3.Error, RuntimeError) as exc:
         raise RecoveryError("Could not read or verify the offline SQLite snapshot.") from exc
 
+
 def transfer_ledger(
     operation: Operation, source: Path, destination: Path, *, timeout_seconds: float = 60,
-    expected_sha256: str | None = None,
+    expected_sha256: str | None = None, check_receipts: bool = False,
 ) -> None:
     """Publish a checked SQLite copy at a new path; never copy keys or overwrite.
 
@@ -191,6 +302,8 @@ def transfer_ledger(
     expected = _expected_digest(expected_sha256)
     if expected is not None and operation != "restore":
         raise RecoveryError("An expected SHA-256 can only be used when restoring or verifying a standalone snapshot.")
+    if check_receipts and operation != "restore":
+        raise RecoveryError("Receipt checks are available when verifying or restoring a standalone snapshot.")
     uid = os.getuid()
     temporary: Path | None = None
     published = False
@@ -226,7 +339,11 @@ def transfer_ledger(
             origin.backup(copy, pages=128, progress=progress, sleep=0.02)
             if copy.execute("PRAGMA journal_mode = DELETE").fetchone() != ("delete",):
                 raise RecoveryError("Could not make the snapshot independent of SQLite sidecars.")
+            if check_receipts:
+                copy.execute("BEGIN")
             _check_snapshot(copy)
+            if check_receipts:
+                _check_receipts(copy)
         if any(os.path.lexists(sidecar) for sidecar in _sidecars(temporary)):
             raise RecoveryError("The checked snapshot still has SQLite sidecars.")
         with temporary.open("rb") as snapshot:
@@ -267,20 +384,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("destination", type=Path, nargs="?")
     parser.add_argument("--timeout-seconds", type=float, help="SQLite transfer deadline, not a bound on integrity checking")
     parser.add_argument("--expected-sha256", help="Snapshot digest recorded separately, for verify or restore")
+    parser.add_argument("--check-receipts", action="store_true", help="Validate allocations and primary receipts for verify or restore")
     args = parser.parse_args(argv)
+    receipt_note = "\nExperiment allocation and receipt checks passed." if args.check_receipts else ""
     try:
         if args.operation == "verify":
             if args.destination is not None or args.timeout_seconds is not None:
                 parser.error("verify takes one source path and does not accept --timeout-seconds")
-            digest = verify_ledger_snapshot(args.source, expected_sha256=args.expected_sha256)
-            print(f"Ledger snapshot verified; SQLite integrity and foreign-key checks passed.\nSHA-256: {digest}")
+            digest = verify_ledger_snapshot(args.source, expected_sha256=args.expected_sha256, check_receipts=args.check_receipts)
+            print(f"Ledger snapshot verified; SQLite integrity and foreign-key checks passed.{receipt_note}\nSHA-256: {digest}")
         else:
             if args.destination is None:
                 parser.error("backup and restore require a destination path")
             transfer_ledger(args.operation, args.source, args.destination,
                             timeout_seconds=60 if args.timeout_seconds is None else args.timeout_seconds,
-                            expected_sha256=args.expected_sha256)
-            print(f"Ledger {args.operation} completed; SQLite integrity and foreign-key checks passed.")
+                            expected_sha256=args.expected_sha256, check_receipts=args.check_receipts)
+            print(f"Ledger {args.operation} completed; SQLite integrity and foreign-key checks passed.{receipt_note}")
     except RecoveryError as exc:
         print(f"Recovery check failed: {exc}", file=sys.stderr)
         return 1

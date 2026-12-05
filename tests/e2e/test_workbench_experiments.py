@@ -530,7 +530,7 @@ def test_cookie_csrf_on_cuped_covariate(workspace: Path) -> None:
 def test_isolated_recovery_preserves_keyed_experiments_and_does_not_reassign(
     workspace: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from scripts.experiment_ledger_recovery import transfer_ledger
+    from scripts.experiment_ledger_recovery import RecoveryError, transfer_ledger, verify_ledger_snapshot
 
     first = f"{URL}/study-alpha"
     second = f"{URL}/sequential-recovery"
@@ -565,7 +565,8 @@ def test_isolated_recovery_preserves_keyed_experiments_and_does_not_reassign(
         directory.mkdir(mode=0o700)
     snapshot = archive / "snapshot.sqlite3"
     transfer_ledger("backup", original, snapshot)
-    transfer_ledger("restore", snapshot, final)
+    digest = verify_ledger_snapshot(snapshot, check_receipts=True)
+    transfer_ledger("restore", snapshot, final, expected_sha256=digest, check_receipts=True)
     offline_hash = hashlib.sha256(final.read_bytes()).hexdigest()
     with monkeypatch.context() as env:
         env.setenv("OMNIFORGE_PATHS__WORKSPACE_DIR", str(offline))
@@ -590,6 +591,10 @@ def test_isolated_recovery_preserves_keyed_experiments_and_does_not_reassign(
                 with closing(connect(final)) as db, db:
                     db.execute("DROP TRIGGER experiment_events_no_update")
                     db.execute("UPDATE experiment_events SET event_time='not-a-canonical-receipt' WHERE kind='outcome'")
+                damaged = archive / "damaged.sqlite3"
+                transfer_ledger("backup", final, damaged)
+                with pytest.raises(RecoveryError, match="receipts"):
+                    verify_ledger_snapshot(damaged, check_receipts=True)
                 for endpoint in (f"{first}/cuped", f"{second}/monitoring"):
                     rejected = client.get(endpoint)
                     assert rejected.status_code == 503 and rejected.headers["cache-control"] == "no-store"

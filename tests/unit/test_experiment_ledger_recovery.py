@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 from contextlib import closing
+from datetime import UTC, datetime
 from io import BufferedReader
 from pathlib import Path
 
@@ -329,3 +330,151 @@ def test_verify_cli_receipt_has_one_digest_and_no_storage_path(
     assert not output.err and str(backup) not in output.out
     assert recovery.main(["restore", str(backup), str(restored), "--expected-sha256", expected]) == 0
     assert restored.is_file()
+
+
+@pytest.mark.parametrize("fault", ["cross-arm", "orphan", "predated", "reversed-sequence", "noncanonical-clock", "unknown-arm",
+                                  "foreign-experiment", "changed-allocation", "noncanonical-token", "invalid-date", "subsecond-order"])
+def test_opt_in_does_not_publish_structurally_valid_but_bad_receipts(locations: tuple[Path, Path, Path], fault: str) -> None:
+    source, backup, restored = locations
+    ledger = ExperimentLedger(source, DESIGN, key=KEY)
+    other = ExperimentLedger(source, ExperimentDesign("other-ledger", DESIGN.allocations), key=KEY)
+    assigned = ledger.assign("assigned")
+    elsewhere = other.assign("outside")
+    ledger.record_outcome("assigned", 1)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("DROP TRIGGER experiment_events_no_update")
+        db.execute("DROP TRIGGER experiment_catalog_no_update")
+        alternate = next(arm for arm, _ in DESIGN.allocations if arm != assigned.arm)
+        match fault:
+            case "cross-arm":
+                db.execute("UPDATE experiment_events SET arm=? WHERE experiment_id=? AND kind='outcome'", (alternate, DESIGN.experiment_id))
+            case "orphan":
+                db.execute("UPDATE experiment_events SET unit_token=? WHERE experiment_id=? AND kind='outcome'", ("f" * 64, DESIGN.experiment_id))
+            case "predated":
+                db.execute("UPDATE experiment_events SET event_time='0001-01-01T00:00:00.000000+00:00' WHERE kind='outcome'")
+            case "reversed-sequence":
+                db.execute("UPDATE experiment_events SET sequence=sequence+10 WHERE experiment_id=? AND kind='assignment'", (DESIGN.experiment_id,))
+            case "noncanonical-clock":
+                # Lowercase t still sorts after the assignment, so ordering
+                # cannot accidentally detect this canonical-format fault.
+                db.execute("UPDATE experiment_events SET event_time=replace(event_time,'T','t') WHERE kind='outcome'")
+            case "invalid-date":
+                db.execute("UPDATE experiment_events SET event_time='9999-02-30T00:00:00.000000+00:00' WHERE kind='outcome'")
+            case "subsecond-order":
+                db.execute("UPDATE experiment_events SET event_time=CASE kind WHEN 'assignment' THEN '2024-02-29T00:00:00.000001+00:00' "
+                           "ELSE '2024-02-29T00:00:00.000000+00:00' END WHERE experiment_id=?", (DESIGN.experiment_id,))
+            case "unknown-arm":
+                db.execute("UPDATE experiment_events SET arm='private-fixture-arm' WHERE experiment_id=?", (DESIGN.experiment_id,))
+            case "foreign-experiment":
+                db.execute("UPDATE experiment_events SET unit_token=?,arm=? WHERE experiment_id=? AND kind='outcome'",
+                           (elsewhere.unit_token, elsewhere.arm, DESIGN.experiment_id))
+            case "changed-allocation":
+                db.execute("UPDATE experiment_catalog SET allocations='[[\"first\",3],[\"second\",1]]' WHERE experiment_id=?", (DESIGN.experiment_id,))
+            case "noncanonical-token":
+                db.execute("UPDATE experiment_events SET unit_token=upper(unit_token) WHERE experiment_id=?", (DESIGN.experiment_id,))
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    recovery.transfer_ledger("backup", source, backup)
+    digest = recovery.verify_ledger_snapshot(backup)
+    for check in (
+        lambda: recovery.verify_ledger_snapshot(backup, expected_sha256=digest, check_receipts=True),
+        lambda: recovery.transfer_ledger("restore", backup, restored, expected_sha256=digest, check_receipts=True),
+    ):
+        with pytest.raises(recovery.RecoveryError, match="receipt|allocation") as failure:
+            check()
+        assert "private-fixture-arm" not in str(failure.value) and str(backup) not in str(failure.value)
+    assert list(backup.parent.iterdir()) == [backup] and not list(restored.parent.iterdir())
+    assert hashlib.sha256(backup.read_bytes()).hexdigest() == digest
+
+
+@pytest.mark.parametrize("fault", ["duplicate-receipt", "duplicate-sequence", "missing-catalog", "uncataloged-events",
+                                  "duplicate-spec", "duplicate-catalog", "nonbinary", "case-mismatch"])
+def test_optional_receipt_check_refuses_ambiguous_legacy_tables(locations: tuple[Path, Path, Path], fault: str) -> None:
+    source, backup, restored = locations
+    with closing(sqlite3.connect(source)) as db, db:
+        db.executescript("""
+            CREATE TABLE experiment_specs(experiment_id TEXT COLLATE NOCASE, fingerprint TEXT, key_check TEXT);
+            CREATE TABLE experiment_catalog(experiment_id TEXT COLLATE NOCASE, allocations TEXT);
+            CREATE TABLE experiment_events(sequence INTEGER, experiment_id TEXT, unit_token TEXT, arm TEXT,
+                                           kind TEXT, event_time TEXT, value INTEGER);
+        """)
+        experiment = DESIGN.experiment_id
+        db.execute("INSERT INTO experiment_specs VALUES (?,?,'not-read-by-verification')", (experiment, DESIGN.fingerprint))
+        if fault != "missing-catalog":
+            db.execute("INSERT INTO experiment_catalog VALUES (?,'[[\"first\",1],[\"second\",1]]')", (experiment,))
+        stamp = "2024-02-29T23:59:59.999999+00:00"
+        if fault != "missing-catalog":
+            db.execute("INSERT INTO experiment_events VALUES (1,?,?,'first','assignment',?,NULL)", (experiment, "a"*64, stamp))
+        if fault == "duplicate-receipt":
+            db.execute("INSERT INTO experiment_events VALUES (2,?,?,'first','assignment',?,NULL)", (experiment, "a"*64, stamp))
+        elif fault == "duplicate-sequence":
+            db.execute("INSERT INTO experiment_events VALUES (1,?,?,'first','assignment',?,NULL)", (experiment, "b"*64, stamp))
+        elif fault == "uncataloged-events":
+            db.execute("INSERT INTO experiment_events VALUES (2,'outside',?,'first','assignment',?,NULL)", ("b"*64, stamp))
+        elif fault == "duplicate-spec":
+            db.execute("INSERT INTO experiment_specs SELECT * FROM experiment_specs")
+        elif fault == "duplicate-catalog":
+            db.execute("INSERT INTO experiment_catalog SELECT * FROM experiment_catalog")
+        elif fault == "nonbinary":
+            db.execute("INSERT INTO experiment_events VALUES (2,?,?,'first','outcome',?,2)", (experiment, "a"*64, stamp))
+        elif fault == "case-mismatch":
+            db.execute("UPDATE experiment_catalog SET experiment_id=upper(experiment_id)")
+    recovery.transfer_ledger("backup", source, backup)
+    assert recovery.verify_ledger_snapshot(backup) == hashlib.sha256(backup.read_bytes()).hexdigest()
+    with pytest.raises(recovery.RecoveryError, match="[Rr]eceipt|allocation"):
+        recovery.transfer_ledger("restore", backup, restored, check_receipts=True)
+    assert not list(restored.parent.iterdir())
+
+
+def test_receipt_check_uses_verified_read_and_staged_copy(locations: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    source, backup, restored = locations
+    design = ExperimentDesign("étude", (("témoins", 1), ("実験", 2)))
+    reader = ExperimentLedger(source, design, key=KEY)
+    ExperimentLedger(source, DESIGN, key=KEY).assign("unobserved")
+    at = datetime(2024, 2, 29, 23, 59, 59, 999999, tzinfo=UTC)
+    expected = (reader.assign("same-time", assigned_at=at), reader.record_outcome("same-time", 0, observed_at=at))
+    recovery.transfer_ledger("backup", source, backup)
+    original = recovery._check_receipts
+    checked: list[tuple[Path, bool]] = []
+
+    def deny_key_reads(action: int, table: str | None, column: str | None, _database: str | None, _origin: str | None) -> int:
+        if action == sqlite3.SQLITE_READ and (table, column) == ("experiment_specs", "key_check"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def capture(db: sqlite3.Connection) -> None:
+        file = Path(db.execute("PRAGMA database_list").fetchone()[2])
+        checked.append((file, db.in_transaction))
+        db.set_authorizer(deny_key_reads)
+        try:
+            original(db)
+        finally:
+            db.set_authorizer(None)
+
+    monkeypatch.setattr(recovery, "_check_receipts", capture)
+    with pytest.raises(recovery.RecoveryError, match="expected SHA-256"):
+        recovery.transfer_ledger("restore", backup, restored, expected_sha256="0"*64, check_receipts=True)
+    assert not checked and not list(restored.parent.iterdir())
+    digest = recovery.verify_ledger_snapshot(backup, check_receipts=True)
+    recovery.transfer_ledger("restore", backup, restored, expected_sha256=digest, check_receipts=True)
+    assert checked[0] == (backup, True)
+    assert len(checked) == 2 and checked[1][1] and checked[1][0].parent == restored.parent
+    assert checked[1][0].name.startswith(".ledger-transfer-")
+    assert ExperimentLedger(restored, design, key=KEY, create=False).events() == expected
+    assert list(backup.parent.iterdir()) == [backup] and list(restored.parent.iterdir()) == [restored]
+
+
+def test_receipt_cli_is_standalone_and_does_not_inspect_keys(locations: tuple[Path, Path, Path]) -> None:
+    backup, restored, expected = _sealed_snapshot(locations)
+    command = [sys.executable, "-I", "-S", str(Path(recovery.__file__).resolve())]
+    verified = subprocess.run([*command, "verify", str(backup), "--check-receipts", "--expected-sha256", expected],
+                              check=True, capture_output=True, text=True, cwd=restored.parent)
+    assert "receipt checks passed" in verified.stdout and verified.stdout.splitlines()[-1] == f"SHA-256: {expected}"
+    assert not verified.stderr and str(backup) not in verified.stdout
+    unsupported = subprocess.run([*command, "backup", str(backup), str(restored), "--check-receipts"],
+                                 capture_output=True, text=True, cwd=restored.parent)
+    assert unsupported.returncode == 1 and not restored.exists() and "standalone snapshot" in unsupported.stderr
+    result = subprocess.run([*command, "restore", str(backup), str(restored), "--check-receipts", "--expected-sha256", expected],
+                            check=True, capture_output=True, text=True, cwd=restored.parent)
+    assert "receipt checks passed" in result.stdout and not result.stderr
+    assert ExperimentLedger(restored, DESIGN, key=KEY, create=False).summary() == ExperimentLedger(backup, DESIGN, key=KEY, create=False).summary()

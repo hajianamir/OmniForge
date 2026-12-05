@@ -106,23 +106,27 @@ python scripts/experiment_ledger_recovery.py backup \
 # Inspect the archive on the trusted backup host. Record the printed SHA-256
 # separately in protected backup inventory; keep the archive offline.
 python scripts/experiment_ledger_recovery.py verify \
-  "$PRIVATE_ARCHIVE/ledger-2026-11-27.sqlite3"
+  "$PRIVATE_ARCHIVE/ledger-2026-11-27.sqlite3" --check-receipts
 
 # After transfer or a storage interval, compare against the separately recorded
 # digest, not a digest recomputed from the received copy.
 python scripts/experiment_ledger_recovery.py verify \
-  "$PRIVATE_ARCHIVE/ledger-2026-11-27.sqlite3" --expected-sha256 "$RECORDED_SHA256"
+  "$PRIVATE_ARCHIVE/ledger-2026-11-27.sqlite3" --expected-sha256 "$RECORDED_SHA256" --check-receipts
 
 # Restore into a prepared, isolated workspace. Keep its service stopped.
 python scripts/experiment_ledger_recovery.py restore \
   "$PRIVATE_ARCHIVE/ledger-2026-11-27.sqlite3" \
   "$OFFLINE_WORKSPACE/workbench_experiments/$OWNER_DIR/ledger.sqlite3" \
-  --expected-sha256 "$RECORDED_SHA256"
+  --expected-sha256 "$RECORDED_SHA256" --check-receipts
 ```
 
 Generate `$OWNER_DIR` by identifying the original owner's existing directory under `workbench_experiments`; preserve that exact relative path. Do not substitute a different owner or reuse the production destination for a rehearsal. The snapshot uses SQLite's [online backup API](https://www.sqlite.org/c3ref/backup_finish.html) with a read-only source. It includes committed state even when a live ledger has WAL content that has not yet been checkpointed; copying just the active `.sqlite3` file is not an equivalent backup. If locks or sustained writes prevent a timely copy, pause writes and retry. Do not enable WAL for this utility; use a supported, patched SQLite build for the deployment. `--timeout-seconds` bounds SQLite backup retries, not the cost of the subsequent integrity checks.
 
 The tool checks the ledger schema, SQLite `integrity_check`, and foreign keys before publishing a standalone mode-`0600` file. Publication uses an exclusive filesystem name and never replaces an existing ledger. If it reports that a file was published but final durability could not be confirmed, inspect that destination rather than assuming no output exists. `verify` checks the same structure without copying and reports a SHA-256 of the exact archive bytes. Verification and restore reject WAL-mode archives, SQLite sidecars, and a changed or replaced input detected during inspection. With `--expected-sha256`, restore checks the bytes while holding a read transaction and publishes nothing on a mismatch. The digest identifies the **input archive**, not the byte encoding of the restored copy. The argument is optional for existing workflows, but use a separately recorded digest for cutover. Keep the snapshot offline: the read lock coordinates with SQLite writers, not arbitrary writers on the filesystem. SQLite checks and an unkeyed digest do **not** authenticate the file, validate the assignment key, or prove that it is the intended owner’s latest snapshot. Manage retention, authenticated inventory, encryption and transport separately.
+
+`--check-receipts` is opt-in for `verify` and `restore`; use it in the cutover rehearsal for current Workbench archives. It checks each experiment's catalog allocation against its ordered design fingerprint and scans all assignment and outcome receipts, including receipts outside any reporting prefix or horizon. It checks canonical UTC timestamps and unit-token format, uniqueness, registered arms, and a matching earlier assignment sequence and nondecreasing timestamp for every binary outcome. Assignments without outcomes are valid. `verify` checks the pinned archive; `restore` checks the private staged copy before publication. If a check fails, leave the service stopped and investigate a trusted source; do not bypass the check to publish a known-inconsistent archive. Structural-only behavior remains the default for legacy workflows, including archives missing a registered allocation catalog entry.
+
+The receipt check does not read an assignment key or validate keyed routing, CUPED covariate/history data, monitoring settings, or report computations. The ordered fingerprint and archive digest are both unkeyed; even when both match, this does not establish authenticity. Retain separate protected evidence and perform the keyed isolated replay below. Receipt checks scan the archive and are not covered by the SQLite transfer timeout.
 
 Keep the **original assignment key** in a separate secret store; it is neither needed by nor copied into the archive. Record the key version and owner identity alongside the recovery procedure, not in the snapshot. Before any cutover, start an isolated Workbench with the restored workspace and original key. Compare saved designs and aggregate reports, replay known unit assignments and outcomes without changes, and test that another owner cannot read them. A wrong key must fail closed; generating a new key is not recovery. Keep both the original ledger and archive until the isolated rehearsal passes. This tool snapshots one ledger at a time; it does not provide a multi-owner point-in-time backup, automatic failover, distributed storage, service cutover, or production RPO/RTO guarantees.
 
