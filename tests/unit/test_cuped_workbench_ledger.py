@@ -13,7 +13,7 @@ from uuid import UUID
 
 import numpy as np
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from scipy.stats import ttest_ind
 
@@ -40,6 +40,7 @@ def registration(target: int = 4) -> CupedRegistration:
 
 @given(seed=st.integers(min_value=0, max_value=2**32 - 1), sign=st.sampled_from([-1, 1]),
        scale=st.sampled_from([0.00001, 0.1, 1, 1000]), confidence=st.sampled_from([0.61, 0.9, 0.95, 0.999]))
+@example(seed=61, sign=1, scale=1.0, confidence=0.9)
 @settings(max_examples=60, deadline=None, derandomize=True)
 def test_frozen_fit_and_interval_against_independent_ols_and_scipy(seed: int, sign: int, scale: float, confidence: float) -> None:
     rng = np.random.default_rng(seed)
@@ -97,6 +98,31 @@ def test_computation_itself_refuses_invalid_population(fault: str) -> None:
             rows = (replace(rows[0], value=2), *rows[1:])
     with pytest.raises(DataValidationError):
         compute_cuped(plan, frozenset(tokens), rows, ("first", "second"))
+
+
+@pytest.mark.parametrize("fault", ["incomplete-horizon", "wrong-reference-count", "third-arm", "boolean-outcome"])
+def test_cuped_requires_each_population_condition_independently(fault: str) -> None:
+    plan, tokens = registration(6).freeze(DESIGN, KEY)
+    # Both arm means remain estimable after any one invalid row is omitted.
+    # Otherwise a downstream sample-size error can mask a missing guard.
+    rows = tuple(CupedObservation(ref(100+i), "first" if i < 3 else "second", i % 2, i / 5, CAPTURED, ASSIGNED) for i in range(6))
+    match fault:
+        case "incomplete-horizon":
+            rows = rows[:-1]
+        case "wrong-reference-count":
+            tokens = tokens[:-1]
+        case "third-arm":
+            rows = (*rows[:-1], replace(rows[-1], arm="unregistered"))
+        case "boolean-outcome":
+            rows = (*rows[:-1], replace(rows[-1], value=True))
+    with pytest.raises(DataValidationError, match="the complete registered cohort"):
+        compute_cuped(plan, frozenset(tokens), rows, ("first", "second"))
+
+
+def test_cuped_registration_rejects_boolean_outcome_instead_of_coercing_it() -> None:
+    setup = registration()
+    with pytest.raises(DataValidationError, match="binary integers"):
+        replace(setup, rows=(replace(setup.rows[0], outcome=True), *setup.rows[1:])).freeze(DESIGN, KEY)
 
 
 def test_parallel_last_slot_and_completion_snapshot(tmp_path: Path) -> None:

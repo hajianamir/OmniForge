@@ -16,6 +16,8 @@ on:
       - 'tests/unit/test_*inference.py'
       - 'tests/unit/test_phase1_mutation_gate.py'
       - 'tests/unit/test_phase1_statistical_properties.py'
+      - 'tests/unit/test_phase1_sequential_contract.py'
+      - 'tests/unit/test_phase1_bayesian_contract.py'
       - 'tests/unit/test_cuped_workbench_ledger.py'
       - 'scripts/build_locks.py'
       - 'pyproject.toml'

@@ -28,23 +28,11 @@ _ID = re.compile(r"omniforge\.(evaluation|experiments)\.[a-z_]+\.x[\wǁ]+__mutmu
 _TEST_PATH = re.compile(r"tests/unit/test_[a-z_0-9]+\.py")
 _EXPECTED_RESULTS = frozenset({"killed", "survived", "timeout", "no tests", "not checked", "suspicious", "skipped",
                                "caught by type check", "check was interrupted by user"})
-# Pinned mutmut-generated names. Review mutmut show <name> and the rationale
-# whenever this list changes; do not refresh it by taking the first N mutants.
-_TARGETS: dict[str, dict[str, tuple[int, ...]]] = {
-    "mean_inference": {
-        "cliffs_delta": (18, 25),  # comparison orientation and ties
-        "hedges_g": (2, 9, 47, 70),  # precision contract, weighting and J correction
-        "_mean_contrast": (66, 92),  # paired and Welch degrees of freedom
-        "_studentized_gap": (2,),
-        "tost_equivalence": (65, 80),
-        "non_inferiority_test": (33, 40, 66, 80),
-    },
-    "bootstrap": {"bca_interval": (115, 132), "cluster_bootstrap_interval": (78,)},
-    "holdout_inference": {"_placements": (20,), "delong_auc_test": (96, 136), "paired_permutation_test": (165, 170)},
-    "cluster_inference": {"_fit": (117,), "wild_cluster_bootstrap_test": (60, 136)},
-    "sequential": {"bernoulli_confidence_sequence": (50,), "bernoulli_sprt": (48,)},
-    "bayesian_experiment": {"_posterior": (30,), "bayesian_ab_test": (55,)},
-}
+# Separate from the evidence manifest so dropping a reviewed row or changing
+# its verdict cannot silently shrink or weaken the campaign.
+_PANEL_SHA256 = "514c3af01c8de5ebd3eae332d37a54f51fa99ef7293d3b4e51b64c7f7b56c6af"
+_PATCH_FORMAT = "mutmut-function-context-v1"
+_HUNK = re.compile(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@")
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,23 +59,27 @@ class GateReport(TypedDict):
     tool: str
     tool_version: str
     scope: str
+    patch_format: str
     passed: bool
     error: str | None
     targets: dict[str, str]
     reviews: dict[str, ReviewResult]
 
 
-def _legacy_names() -> tuple[str, ...]:
-    return tuple(f"omniforge.evaluation.{module}.x_{function}__mutmut_{number}"
-                 for module, functions in _TARGETS.items()
-                 for function, numbers in functions.items() for number in numbers)
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("A mutation review contains duplicate JSON fields.")
+        result[key] = value
+    return result
 
 
 def _load_reviews(root: Path) -> tuple[Review, ...]:
-    document = json.loads((root / _MANIFEST).read_text(encoding="utf-8"))
+    document = json.loads((root / _MANIFEST).read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     if not isinstance(document, list) or not document:
         raise ValueError("The review manifest must contain reviewed candidates.")
-    names = set(_legacy_names())
+    names: set[str] = set()
     entries: list[Review] = []
     keys = {"name", "decision", "patch_sha256", "rationale"}
     for entry in document:
@@ -106,6 +98,9 @@ def _load_reviews(root: Path) -> tuple[Review, ...]:
             raise ValueError(f"Only reviewed equivalences require a pinned source scope: {review.name}.")
         names.add(review.name)
         entries.append(review)
+    inventory = "\n".join(sorted(f"{item.decision} {item.name}" for item in entries))
+    if sha256(inventory.encode()).hexdigest() != _PANEL_SHA256:
+        raise ValueError("Mutation review panel membership or decision changed; explicitly re-review the inventory.")
     return tuple(entries)
 
 
@@ -131,20 +126,40 @@ def _test_paths(root: Path) -> tuple[str, ...]:
 
 
 def _patch_digest(output: str, name: str, status: str) -> str:
-    lines = output.splitlines()
-    if not lines or lines[0] != f"# {name}: {status}":
+    lines = output.replace("\r\n", "\n").rstrip("\n").split("\n")
+    if lines[0] != f"# {name}: {status}":
         raise ValueError(f"Patch evidence does not match the tool result for {name}.")
-    # Hash just the actual changed lines, not filenames, hunk positions, or
-    # context: unrelated line movement should not invalidate reviewed evidence.
-    changed = [line for line in lines[1:] if line.startswith(("+", "-")) and not line.startswith(("+++ ", "--- "))]
-    if not changed:
-        raise ValueError(f"Missing patch evidence for {name}.")
-    return sha256("\n".join(changed).encode()).hexdigest()
+    package, area, module, _ = name.split(".")
+    source = f"src/{package}/{area}/{module}.py"
+    if lines[1:3] != [f"--- {source}", f"+++ {source}"]:
+        raise ValueError(f"Unexpected patch source for {name}.")
+    # mutmut 3.10 renders a diff relative to the function, not the file.
+    # Bind the hunk offsets and context so a textually identical local edit
+    # cannot claim the same evidence at a different location in that function.
+    counts: tuple[int, int] | None = None
+    has_edits = False
+    for line in lines[3:]:
+        hunk = _HUNK.fullmatch(line)
+        if hunk and counts in (None, (0, 0)):
+            left, right = hunk.groups()
+            counts = (int(left) if left is not None else 1, int(right) if right is not None else 1)
+            continue
+        if counts is None or not line or line[0] not in " +-":
+            raise ValueError(f"Malformed patch hunk for {name}.")
+        counts = (counts[0] - int(line[0] != "+"), counts[1] - int(line[0] != "-"))
+        if min(counts) < 0:
+            raise ValueError(f"Malformed patch hunk for {name}.")
+        has_edits |= line[0] != " "
+    if counts != (0, 0) or not has_edits:
+        raise ValueError(f"Missing or incomplete patch evidence for {name}.")
+    return sha256("\n".join(lines[1:]).encode()).hexdigest()
 
 
 def _adjudicate(review: Review, status: str, observed: str | None) -> ReviewResult:
     if status not in ("killed", "survived"):
         verdict = status  # timeout, missing, tooling uncertainty, etc. are not adjudications
+    elif observed is None:
+        verdict = "patch_missing"
     elif observed != review.patch_sha256:
         verdict = "patch_mismatch"
     elif review.decision == "equivalent":
@@ -182,7 +197,7 @@ def _isolated_env(workspace: Path) -> dict[str, str]:
                 OMNIFORGE_PATHS__AUDIT_LOG_PATH=str(workspace / "workspace" / "audit.jsonl"))
 
 
-def _campaign(root: Path, names: tuple[str, ...], reviewed: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
+def _campaign(root: Path, names: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
     if version("mutmut") != _MUTMUT_VERSION:
         raise ValueError(f"Expected mutmut=={_MUTMUT_VERSION}; regenerate nothing until the tool version matches.")
     runner = [sys.executable, "-m", "mutmut"]
@@ -200,7 +215,7 @@ def _campaign(root: Path, names: tuple[str, ...], reviewed: tuple[str, ...]) -> 
                                 check=True, text=True, stdout=subprocess.PIPE, timeout=60)
         statuses = _read_selected_results(result.stdout, names)
         digests: dict[str, str] = {}
-        for name in reviewed:
+        for name in names:
             if statuses[name] in ("killed", "survived"):
                 patch = subprocess.run([*runner, "show", name], cwd=isolated, env=env, check=True,
                                        text=True, stdout=subprocess.PIPE, timeout=60)
@@ -213,19 +228,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report", type=Path, help="Write a versioned JSON report, including failures.")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
-    required = _legacy_names()
+    required: tuple[str, ...] = ()
     error = None
     reviews: tuple[Review, ...] = ()
     statuses = dict.fromkeys(required, "not verified")
     digests: dict[str, str] = {}
     try:
         reviews = _load_reviews(root)
-        required += tuple(review.name for review in reviews if review.decision == "require_kill")
-        reviewed = tuple(review.name for review in reviews)
-        names = (*_legacy_names(), *reviewed)
+        required = tuple(review.name for review in reviews if review.decision == "require_kill")
+        names = tuple(review.name for review in reviews)
         statuses = dict.fromkeys(names, "not verified")
         _check_equivalence_context(root, reviews)
-        statuses, digests = _campaign(root, names, reviewed)
+        statuses, digests = _campaign(root, names)
     except PackageNotFoundError:
         error = f"Install the locked mutmut=={_MUTMUT_VERSION} developer tooling."
     except subprocess.CalledProcessError as exc:
@@ -237,18 +251,17 @@ def main(argv: list[str] | None = None) -> int:
     targets = {name: statuses.get(name, "missing") for name in required}
     review_results = {review.name: _adjudicate(review, statuses.get(review.name, "missing"), digests.get(review.name))
                       for review in reviews}
-    killed = sum(status == "killed" and (name not in review_results or review_results[name]["verdict"] == "killed")
-                 for name, status in targets.items())
+    killed = sum(review_results[name]["verdict"] == "killed" for name in targets)
     equivalent = sum(item["verdict"] == "equivalent" for item in review_results.values())
     expected_equivalent = sum(review.decision == "equivalent" for review in reviews)
-    passed = error is None and killed == len(targets) and equivalent == expected_equivalent
+    passed = error is None and bool(targets) and killed == len(targets) and equivalent == expected_equivalent
     if args.report is not None:
-        report: GateReport = {"schema_version": 2, "tool": "mutmut", "tool_version": _MUTMUT_VERSION,
-                              "scope": "phase1-selected", "passed": passed, "error": error, "targets": targets,
+        report: GateReport = {"schema_version": 3, "tool": "mutmut", "tool_version": _MUTMUT_VERSION,
+                              "scope": "phase1-selected", "patch_format": _PATCH_FORMAT, "passed": passed, "error": error, "targets": targets,
                               "reviews": review_results}
         args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     for name, status in targets.items():
-        verdict = review_results[name]["verdict"] if name in review_results else status
+        verdict = review_results[name]["verdict"]
         print(f"{name}: {status}" if status == verdict else f"{name}: {status} ({verdict})")
     for name, item in review_results.items():
         if item["decision"] == "equivalent":

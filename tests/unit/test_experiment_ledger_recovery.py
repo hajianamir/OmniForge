@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 from contextlib import closing
+from io import BufferedReader
 from pathlib import Path
 
 import pytest
@@ -186,3 +190,142 @@ def test_failure_to_sync_after_publication_is_not_reported_as_no_output(
     with pytest.raises(recovery.RecoveryError, match="published but final durability"):
         recovery.transfer_ledger("backup", source, backup)
     assert backup.is_file() and not list(backup.parent.glob(".ledger-transfer-*"))
+
+
+def _sealed_snapshot(locations: tuple[Path, Path, Path]) -> tuple[Path, Path, str]:
+    source, backup, restored = locations
+    ledger = ExperimentLedger(source, DESIGN, key=KEY)
+    ledger.assign("one")
+    recovery.transfer_ledger("backup", source, backup)
+    return backup, restored, hashlib.sha256(backup.read_bytes()).hexdigest()
+
+
+def test_verify_reports_exact_file_digest_without_touching_the_snapshot(locations: tuple[Path, Path, Path]) -> None:
+    backup, restored, expected = _sealed_snapshot(locations)
+    before = backup.stat()
+    assert recovery.verify_ledger_snapshot(backup) == expected
+    assert recovery.verify_ledger_snapshot(backup, expected_sha256=expected.upper()) == expected
+    after = backup.stat()
+    assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
+    assert list(backup.parent.iterdir()) == [backup] and not restored.exists()
+    recovery.transfer_ledger("restore", backup, restored, expected_sha256=expected)
+    assert ExperimentLedger(restored, DESIGN, key=KEY, create=False).events()[0].kind == "assignment"
+    assert hashlib.sha256(backup.read_bytes()).hexdigest() == expected
+
+
+@pytest.mark.parametrize("operation", ["verify", "restore"])
+def test_wrong_expected_digest_refuses_valid_snapshot_without_publication(
+    locations: tuple[Path, Path, Path], operation: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    backup, restored, expected = _sealed_snapshot(locations)
+    wrong = ("0" if expected[0] != "0" else "1") + expected[1:]
+    args = [operation, str(backup)] + ([str(restored)] if operation == "restore" else [])
+    assert recovery.main([*args, "--expected-sha256", wrong]) == 1
+    output = capsys.readouterr()
+    assert not output.out and "does not match the expected SHA-256" in output.err
+    assert not any(value in output.err for value in (str(backup), wrong, expected))
+    assert not list(restored.parent.iterdir())
+
+
+@pytest.mark.parametrize("digest", ["", "0" * 63, "0" * 65, "g" * 64, "0" * 64 + "\n"])
+def test_verify_rejects_incorrect_digest_syntax_before_touching_storage(digest: str, tmp_path: Path) -> None:
+    with pytest.raises(recovery.RecoveryError, match="64 hexadecimal digits"):
+        recovery.verify_ledger_snapshot(tmp_path / "missing", expected_sha256=digest)
+
+
+def test_checksum_agreement_is_not_structural_verification(locations: tuple[Path, Path, Path]) -> None:
+    _, invalid, _ = locations
+    with closing(sqlite3.connect(invalid)) as db, db:
+        db.execute("CREATE TABLE unrelated (value INTEGER)")
+    expected = hashlib.sha256(invalid.read_bytes()).hexdigest()
+    with pytest.raises(recovery.RecoveryError, match="not a recognized Workbench"):
+        recovery.verify_ledger_snapshot(invalid, expected_sha256=expected)
+
+
+@pytest.mark.parametrize("artifact", ["-wal", "-shm", "-journal", "wal-mode", "dangling-sidecar"])
+def test_verify_and_restore_refuse_ambiguous_sqlite_artifacts(locations: tuple[Path, Path, Path], artifact: str) -> None:
+    backup, restored, _ = _sealed_snapshot(locations)
+    if artifact == "wal-mode":
+        with closing(sqlite3.connect(backup)) as db:
+            assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    elif artifact == "dangling-sidecar":
+        backup.with_name(backup.name + "-journal").symlink_to(backup.with_name("nonexistent"))
+    else:
+        backup.with_name(backup.name + artifact).write_bytes(b"not part of the snapshot")
+    before = set(backup.parent.iterdir())
+    with pytest.raises(recovery.RecoveryError, match="standalone snapshot"):
+        recovery.verify_ledger_snapshot(backup)
+    assert set(backup.parent.iterdir()) == before
+    with pytest.raises(recovery.RecoveryError, match="standalone snapshot"):
+        recovery.transfer_ledger("restore", backup, restored)
+    assert set(backup.parent.iterdir()) == before and not list(restored.parent.iterdir())
+
+
+@pytest.mark.parametrize("operation", ["verify", "restore"])
+@pytest.mark.parametrize("change", ["replace", "sidecar"])
+def test_replaced_or_no_longer_standalone_snapshot_cannot_pass(
+    locations: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, operation: str, change: str,
+) -> None:
+    backup, restored, expected = _sealed_snapshot(locations)
+    digest = recovery._snapshot_digest
+
+    def race(file: BufferedReader, want: str | None) -> str:
+        result = digest(file, want)
+        if change == "replace":
+            substitute = backup.with_name("other.sqlite3")
+            file.seek(0)
+            substitute.write_bytes(file.read())
+            substitute.replace(backup)
+        else:
+            backup.with_name(backup.name + "-journal").write_bytes(b"created during inspection")
+        return result
+
+    monkeypatch.setattr(recovery, "_snapshot_digest", race)
+    with pytest.raises(recovery.RecoveryError, match="snapshot changed|standalone snapshot"):
+        if operation == "verify":
+            recovery.verify_ledger_snapshot(backup, expected_sha256=expected)
+        else:
+            recovery.transfer_ledger("restore", backup, restored, expected_sha256=expected)
+    assert not list(restored.parent.iterdir())
+
+
+@pytest.mark.parametrize("operation", ["verify", "restore"])
+def test_uses_a_read_lock_during_byte_inspection(
+    locations: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    backup, restored, expected = _sealed_snapshot(locations)
+    digest = recovery._snapshot_digest
+    writer_code = """
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1], timeout=0) as db:
+    try:
+        db.execute('BEGIN EXCLUSIVE')
+    except sqlite3.OperationalError as exc:
+        assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        raise SystemExit(7)
+"""
+
+    def inspect(file: BufferedReader, want: str | None) -> str:
+        result = subprocess.run([sys.executable, "-c", writer_code, str(backup)], timeout=10, check=False)
+        assert result.returncode == 7
+        return digest(file, want)
+
+    monkeypatch.setattr(recovery, "_snapshot_digest", inspect)
+    if operation == "verify":
+        assert recovery.verify_ledger_snapshot(backup, expected_sha256=expected) == expected
+    else:
+        recovery.transfer_ledger("restore", backup, restored, expected_sha256=expected)
+        assert restored.is_file()
+    subprocess.run([sys.executable, "-c", writer_code, str(backup)], timeout=10, check=True)
+
+
+def test_verify_cli_receipt_has_one_digest_and_no_storage_path(
+    locations: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str],
+) -> None:
+    backup, restored, expected = _sealed_snapshot(locations)
+    assert recovery.main(["verify", str(backup)]) == 0
+    output = capsys.readouterr()
+    assert output.out.splitlines()[-1] == f"SHA-256: {expected}"
+    assert not output.err and str(backup) not in output.out
+    assert recovery.main(["restore", str(backup), str(restored), "--expected-sha256", expected]) == 0
+    assert restored.is_file()

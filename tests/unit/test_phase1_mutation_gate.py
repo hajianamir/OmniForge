@@ -15,14 +15,18 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_selected_manifest_has_unique_pinned_ids_and_explicit_test_paths() -> None:
-    legacy = gate._legacy_names()
     reviews = gate._load_reviews(ROOT)
-    names = (*legacy, *(r.name for r in reviews))
-    assert len(legacy) == 30
-    assert len(names) == len(set(names)) == 47
+    names = tuple(r.name for r in reviews)
+    assert len(names) == len(set(names)) == 81
+    assert sum(name.startswith("omniforge.experiments.cuped.") for name in names) == 10
     assert sum(r.decision == "equivalent" for r in reviews) == 2
+    assert sum(name.startswith("omniforge.evaluation.bayesian_experiment.") for name in names) == 13
+    assert sum("ǁmonitoring_prefix__" in name for name in names) == 3
+    assert sum(name.startswith("omniforge.experiments.monitoring.") for name in names) == 5
     assert "omniforge.evaluation.sequential.x_bernoulli_sprt__mutmut_48" in names
     assert "tests/unit/test_phase1_statistical_properties.py" in gate._test_paths(ROOT)
+    assert "tests/unit/test_phase1_sequential_contract.py" in gate._test_paths(ROOT)
+    assert "tests/unit/test_phase1_bayesian_contract.py" in gate._test_paths(ROOT)
     assert all((ROOT / path).is_file() for path in gate._test_paths(ROOT))
     gate._check_equivalence_context(ROOT, reviews)
 
@@ -40,14 +44,21 @@ def test_parser_preserves_timeouts_and_rejects_unknown_or_missing_statuses() -> 
 
 
 def test_patch_fingerprint_covers_edits_and_requires_matching_tool_status() -> None:
-    name = gate._legacy_names()[0]
-    patch = f"# {name}: survived\n--- src/path\n+++ src/path\n@@ -2,3 +2,3 @@\n context\n-    old\n+    new\n"
+    name = "omniforge.evaluation.mean_inference.x_cliffs_delta__mutmut_18"
+    path = "src/omniforge/evaluation/mean_inference.py"
+    patch = f"# {name}: survived\n--- {path}\n+++ {path}\n@@ -2,2 +2,2 @@\n context\n-    old\n+    new\n"
     fingerprint = gate._patch_digest(patch, name, "survived")
-    assert gate._patch_digest(patch.replace("-2,3 +2,3", "-5,3 +5,3"), name, "survived") == fingerprint
+    assert gate._patch_digest(patch.replace("-2,2 +2,2", "-5,2 +5,2"), name, "survived") != fingerprint
+    assert gate._patch_digest(patch.replace("context", "different context"), name, "survived") != fingerprint
+    assert gate._patch_digest(patch.replace("survived", "killed"), name, "killed") == fingerprint
+    with pytest.raises(ValueError, match="Unexpected patch source"):
+        gate._patch_digest(patch.replace(path, "src/wrong.py"), name, "survived")
+    with pytest.raises(ValueError, match="incomplete patch"):
+        gate._patch_digest(patch.replace("+    new\n", ""), name, "survived")
     assert gate._patch_digest(patch.replace("new", "different"), name, "survived") != fingerprint
     with pytest.raises(ValueError, match="does not match"):
         gate._patch_digest(patch, name, "killed")
-    with pytest.raises(ValueError, match="Missing patch evidence"):
+    with pytest.raises(ValueError, match="Missing or incomplete patch evidence"):
         gate._patch_digest(patch.split("@@")[0], name, "survived")
 
 
@@ -60,7 +71,7 @@ def test_equivalence_is_anchored_to_reviewed_source(tmp_path: Path) -> None:
         gate._check_equivalence_context(tmp_path, reviews)
 
 
-@pytest.mark.parametrize("case", ["duplicate", "bad-digest", "unanchored", "wrong-policy", "unsafe-id"])
+@pytest.mark.parametrize("case", ["duplicate", "duplicate-key", "bad-digest", "unanchored", "wrong-policy", "unsafe-id"])
 def test_malformed_review_manifest_fails_closed(tmp_path: Path, case: str) -> None:
     file = tmp_path / gate._MANIFEST
     file.parent.mkdir()
@@ -77,6 +88,9 @@ def test_malformed_review_manifest_fails_closed(tmp_path: Path, case: str) -> No
         case "unsafe-id":
             records[0]["name"] = "../../another-module"
     file.write_text(json.dumps(records), encoding="utf-8")
+    if case == "duplicate-key":
+        contents = file.read_text(encoding="utf-8").replace('"decision":', '"decision": "equivalent", "decision":', 1)
+        file.write_text(contents, encoding="utf-8")
     with pytest.raises(ValueError, match="mutation review|reviewed equivalences"):
         gate._load_reviews(tmp_path)
 
@@ -88,8 +102,8 @@ def test_required_mutant_status_controls_report_and_exit_code(tmp_path: Path, mo
     selected = next(review for review in reviews if review.decision == "require_kill")
     equivalent = {review.name for review in reviews if review.decision == "equivalent"}
 
-    def fake(_root: Path, names: tuple[str, ...], reviewed: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
-        assert set(reviewed) == {review.name for review in reviews}
+    def fake(_root: Path, names: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
+        assert set(names) == {review.name for review in reviews}
         statuses = {name: "survived" if name in equivalent else "killed" for name in names}
         statuses[selected.name] = special_status
         return statuses, {r.name: r.patch_sha256 for r in reviews}
@@ -98,9 +112,10 @@ def test_required_mutant_status_controls_report_and_exit_code(tmp_path: Path, mo
     success = special_status == "killed"
     assert gate.main(["--report", str(report)]) == (0 if success else 1)
     data = json.loads(report.read_text(encoding="utf-8"))
-    assert data["schema_version"] == 2 and data["tool_version"] == "3.10.0" and data["scope"] == "phase1-selected"
+    assert data["schema_version"] == 3 and data["tool_version"] == "3.10.0" and data["scope"] == "phase1-selected"
+    assert data["patch_format"] == "mutmut-function-context-v1"
     assert data["passed"] is success and data["error"] is None
-    assert len(data["targets"]) == 45 and not equivalent.intersection(data["targets"])
+    assert len(data["targets"]) == 79 and not equivalent.intersection(data["targets"])
     assert data["targets"][selected.name] == special_status and data["reviews"][selected.name]["verdict"] == special_status
     assert all(data["reviews"][name]["verdict"] == "equivalent" for name in equivalent)
 
@@ -114,7 +129,7 @@ def test_equivalence_cannot_mask_uncertain_results_or_patch_drift(
     reviews = gate._load_reviews(ROOT)
     equivalent = [r for r in reviews if r.decision == "equivalent"]
 
-    def fake(_root: Path, names: tuple[str, ...], _reviewed: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
+    def fake(_root: Path, names: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
         statuses = dict.fromkeys(names, "killed")
         statuses.update(dict.fromkeys([r.name for r in equivalent], "survived"))
         statuses[equivalent[0].name] = status
@@ -156,3 +171,55 @@ def test_child_does_not_inherit_source_overrides_or_shared_workbench_storage(tmp
     assert "PYTHONPATH" not in env and "PYTEST_ADDOPTS" not in env
     assert env["OMNIFORGE_PATHS__WORKSPACE_DIR"] == str(tmp_path / "workspace")
     assert env["OMNIFORGE_KEY_DIR"] == str(tmp_path / "keys")
+
+
+@pytest.mark.parametrize("change", ["legacy-deletion", "cuped-deletion", "sequential-deletion", "bayesian-deletion", "same-size-substitution"])
+def test_cannot_drop_reviewed_panel_members_and_report_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    file = tmp_path / gate._MANIFEST
+    file.parent.mkdir()
+    records = json.loads((ROOT / gate._MANIFEST).read_text(encoding="utf-8"))
+    if change == "same-size-substitution":
+        records[0]["name"] = "omniforge.evaluation.mean_inference.x_cliffs_delta__mutmut_9999"
+    else:
+        index = 0 if change == "legacy-deletion" else -1
+        if change == "sequential-deletion":
+            index = next(i for i, record in enumerate(records) if ".monitoring." in record["name"])
+        elif change == "cuped-deletion":
+            index = next(i for i, record in enumerate(records) if ".cuped." in record["name"])
+        records.pop(index)
+    file.write_text(json.dumps(records), encoding="utf-8")
+    monkeypatch.setattr(gate, "__file__", str(tmp_path / "audit/check_phase1_mutations.py"))
+
+    def unexpected(*_args: object) -> None:
+        pytest.fail("A changed panel must not reach the campaign")
+
+    monkeypatch.setattr(gate, "_campaign", unexpected)
+    report = tmp_path / "report.json"
+    assert gate.main(["--report", str(report)]) == 1
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert not data["passed"] and "panel membership or decision changed" in data["error"]
+
+
+@pytest.mark.parametrize(("digest", "verdict"), [(None, "patch_missing"), ("0" * 64, "patch_mismatch")])
+def test_kill_without_matching_patch_fails_even_for_a_former_legacy_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, digest: str | None, verdict: str,
+) -> None:
+    reviews = gate._load_reviews(ROOT)
+    name = "omniforge.evaluation.mean_inference.x_cliffs_delta__mutmut_18"
+
+    def fake(_root: Path, names: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
+        statuses = dict.fromkeys(names, "killed")
+        for review in reviews:
+            if review.decision == "equivalent":
+                statuses[review.name] = "survived"
+        return statuses, {r.name: (digest if r.name == name else r.patch_sha256)
+                          for r in reviews if r.name != name or digest is not None}
+
+    monkeypatch.setattr(gate, "_campaign", fake)
+    report = tmp_path / "report.json"
+    assert gate.main(["--report", str(report)]) == 1
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["targets"][name] == "killed" and data["reviews"][name]["verdict"] == verdict
+    assert not data["passed"]

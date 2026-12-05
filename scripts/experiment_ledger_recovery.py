@@ -1,16 +1,21 @@
-"""Snapshot or restore one OmniForge Workbench SQLite ledger on a private POSIX volume."""
+"""Back up, verify, or restore one OmniForge Workbench SQLite ledger on a private POSIX volume."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import math
 import os
+import re
 import sqlite3
 import stat
 import sys
 import tempfile
 import time
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from io import BufferedReader
 from pathlib import Path
 from typing import Literal
 
@@ -65,18 +70,112 @@ def _check_snapshot(db: sqlite3.Connection) -> None:
         if kind != ("table",) or not required <= columns:
             raise RecoveryError("Source is not a recognized Workbench experiment ledger.")
     if db.execute("PRAGMA integrity_check(1)").fetchall() != [("ok",)]:
-        raise RecoveryError("The copied ledger failed SQLite integrity verification.")
+        raise RecoveryError("The ledger failed SQLite integrity verification.")
     if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
-        raise RecoveryError("The copied ledger has inconsistent foreign keys.")
+        raise RecoveryError("The ledger has inconsistent foreign keys.")
     # A historical schema may not have declared foreign keys for its catalog.
     if db.execute("""
         SELECT 1 FROM experiment_catalog c LEFT JOIN experiment_specs s USING(experiment_id)
         WHERE s.experiment_id IS NULL LIMIT 1
     """).fetchone():
-        raise RecoveryError("The copied ledger contains a catalog entry without a design.")
+        raise RecoveryError("The ledger contains a catalog entry without a design.")
 
 
-def transfer_ledger(operation: Operation, source: Path, destination: Path, *, timeout_seconds: float = 60) -> None:
+
+def _expected_digest(expected_sha256: str | None) -> str | None:
+    if expected_sha256 is None:
+        return None
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+        raise RecoveryError("An expected SHA-256 must contain exactly 64 hexadecimal digits.")
+    return expected_sha256.lower()
+
+
+def _require_no_sidecars(path: Path) -> None:
+    if any(os.path.lexists(sidecar) for sidecar in _sidecars(path)):
+        raise RecoveryError("Verification and restore require a standalone snapshot without SQLite sidecars.")
+
+
+def _file_version(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    # Reading may update atime. Replacement, writes and inode metadata changes
+    # must not be mistaken for reading the same offline artifact.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def _standalone_snapshot(path: Path, uid: int, lock_wait: float) -> Iterator[tuple[sqlite3.Connection, BufferedReader]]:
+    _require_no_sidecars(path)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with open(os.open(path, flags), "rb") as snapshot:
+        info = os.fstat(snapshot.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+            raise RecoveryError("The snapshot must be a regular file owned by the operating account.")
+        os.set_blocking(snapshot.fileno(), True)
+        version = _file_version(info)
+        # A read-only SQLite connection can create -wal/-shm while opening a
+        # WAL database in a writable directory. Reject WAL headers before that
+        # happens. Read/write version bytes at offsets 18 and 19 are both 1
+        # for rollback, 2 for WAL. pread does not move or buffer the digest input.
+        header = os.pread(snapshot.fileno(), 100, 0)
+        if len(header) != 100 or header[:16] != b"SQLite format 3\x00":
+            raise RecoveryError("The source snapshot is not a SQLite database.")
+        if header[18:20] != b"\x01\x01":
+            raise RecoveryError("Verification and restore require a standalone snapshot with DELETE journal mode.")
+
+        def check_unchanged() -> None:
+            _require_no_sidecars(path)
+            if (_file_version(path.lstat()) != version or _file_version(os.fstat(snapshot.fileno())) != version):
+                raise RecoveryError("The offline snapshot changed during verification or restore.")
+
+        # Keep the raw descriptor open until SQLite closes its connection:
+        # POSIX record locks are released when any descriptor for its inode closes.
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=lock_wait)) as origin:
+            origin.execute("PRAGMA trusted_schema = OFF")
+            origin.execute("BEGIN")
+            # A deferred BEGIN alone takes no read lock. Pin a read snapshot
+            # before inspecting the raw bytes or reusing the connection for backup.
+            origin.execute("SELECT rootpage FROM sqlite_schema LIMIT 1").fetchone()
+            if origin.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise RecoveryError("Verification and restore require a standalone snapshot with DELETE journal mode.")
+            check_unchanged()
+            yield origin, snapshot
+            check_unchanged()
+
+
+@contextmanager
+def _live_source(path: Path, lock_wait: float) -> Iterator[tuple[sqlite3.Connection, None]]:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=lock_wait)) as origin:
+        origin.execute("PRAGMA trusted_schema = OFF")
+        yield origin, None
+
+
+def _snapshot_digest(snapshot: BufferedReader, expected: str | None) -> str:
+    observed = hashlib.file_digest(snapshot, "sha256").hexdigest()
+    if expected is not None and not hmac.compare_digest(observed, expected):
+        raise RecoveryError("The standalone snapshot does not match the expected SHA-256.")
+    return observed
+
+
+def verify_ledger_snapshot(source: Path, *, expected_sha256: str | None = None) -> str:
+    """Check a sealed offline snapshot without publishing a copy or inspecting keys."""
+    if os.name != "posix":
+        raise RecoveryError("This utility requires a local POSIX filesystem and account permissions.")
+    expected = _expected_digest(expected_sha256)
+    uid = os.getuid()
+    try:
+        source = _private_path(source, uid)
+        if not _file(source, uid):
+            raise RecoveryError("The source snapshot does not exist.")
+        with _standalone_snapshot(source, uid, 1.0) as (origin, snapshot):
+            digest = _snapshot_digest(snapshot, expected)
+            _check_snapshot(origin)
+        return digest
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        raise RecoveryError("Could not read or verify the offline SQLite snapshot.") from exc
+
+def transfer_ledger(
+    operation: Operation, source: Path, destination: Path, *, timeout_seconds: float = 60,
+    expected_sha256: str | None = None,
+) -> None:
     """Publish a checked SQLite copy at a new path; never copy keys or overwrite.
 
     Intended for a trusted operating account on a local POSIX filesystem. The
@@ -89,6 +188,9 @@ def transfer_ledger(operation: Operation, source: Path, destination: Path, *, ti
         raise RecoveryError("The SQLite transfer timeout must be greater than zero and at most 3,600 seconds.")
     if operation not in ("backup", "restore"):
         raise RecoveryError("Choose backup or restore.")
+    expected = _expected_digest(expected_sha256)
+    if expected is not None and operation != "restore":
+        raise RecoveryError("An expected SHA-256 can only be used when restoring or verifying a standalone snapshot.")
     uid = os.getuid()
     temporary: Path | None = None
     published = False
@@ -100,9 +202,11 @@ def transfer_ledger(operation: Operation, source: Path, destination: Path, *, ti
         _unoccupied(destination)
         if not _file(source, uid):
             raise RecoveryError("The source ledger or snapshot does not exist.")
-        for sidecar in _sidecars(source):
-            if _file(sidecar, uid) and operation == "restore":
-                raise RecoveryError("A restore input must be a standalone snapshot without SQLite sidecars.")
+        if operation == "backup":
+            for sidecar in _sidecars(source):
+                _file(sidecar, uid)
+        else:
+            _require_no_sidecars(source)
         with tempfile.NamedTemporaryFile(prefix=".ledger-transfer-", dir=destination.parent, delete=False) as file:
             temporary = Path(file.name)
         os.chmod(temporary, 0o600)
@@ -113,12 +217,12 @@ def transfer_ledger(operation: Operation, source: Path, destination: Path, *, ti
                 raise RecoveryError("SQLite transfer exceeded its deadline; retry with writes paused or review the timeout.")
 
         lock_wait = min(1.0, timeout_seconds)
-        with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True, timeout=lock_wait)) as origin, closing(
+        reader = _standalone_snapshot(source, uid, lock_wait) if operation == "restore" else _live_source(source, lock_wait)
+        with reader as (origin, snapshot), closing(
             sqlite3.connect(f"{temporary.as_uri()}?mode=rw", uri=True, timeout=lock_wait)
         ) as copy:
-            origin.execute("PRAGMA trusted_schema = OFF")
-            if operation == "restore" and origin.execute("PRAGMA journal_mode").fetchone() != ("delete",):
-                raise RecoveryError("Restore requires a standalone snapshot with DELETE journal mode.")
+            if expected is not None and snapshot is not None:
+                _snapshot_digest(snapshot, expected)
             origin.backup(copy, pages=128, progress=progress, sleep=0.02)
             if copy.execute("PRAGMA journal_mode = DELETE").fetchone() != ("delete",):
                 raise RecoveryError("Could not make the snapshot independent of SQLite sidecars.")
@@ -158,17 +262,28 @@ def transfer_ledger(operation: Operation, source: Path, destination: Path, *, ti
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("backup", "restore"))
+    parser.add_argument("operation", choices=("backup", "verify", "restore"))
     parser.add_argument("source", type=Path)
-    parser.add_argument("destination", type=Path)
-    parser.add_argument("--timeout-seconds", type=float, default=60, help="SQLite transfer deadline, not a bound on integrity checking")
+    parser.add_argument("destination", type=Path, nargs="?")
+    parser.add_argument("--timeout-seconds", type=float, help="SQLite transfer deadline, not a bound on integrity checking")
+    parser.add_argument("--expected-sha256", help="Snapshot digest recorded separately, for verify or restore")
     args = parser.parse_args(argv)
     try:
-        transfer_ledger(args.operation, args.source, args.destination, timeout_seconds=args.timeout_seconds)
+        if args.operation == "verify":
+            if args.destination is not None or args.timeout_seconds is not None:
+                parser.error("verify takes one source path and does not accept --timeout-seconds")
+            digest = verify_ledger_snapshot(args.source, expected_sha256=args.expected_sha256)
+            print(f"Ledger snapshot verified; SQLite integrity and foreign-key checks passed.\nSHA-256: {digest}")
+        else:
+            if args.destination is None:
+                parser.error("backup and restore require a destination path")
+            transfer_ledger(args.operation, args.source, args.destination,
+                            timeout_seconds=60 if args.timeout_seconds is None else args.timeout_seconds,
+                            expected_sha256=args.expected_sha256)
+            print(f"Ledger {args.operation} completed; SQLite integrity and foreign-key checks passed.")
     except RecoveryError as exc:
         print(f"Recovery check failed: {exc}", file=sys.stderr)
         return 1
-    print(f"Ledger {args.operation} completed; SQLite integrity and foreign-key checks passed.")
     return 0
 
 

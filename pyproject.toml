@@ -249,6 +249,9 @@ only_mutate = [
     "src/omniforge/evaluation/mean_inference.py",
     "src/omniforge/evaluation/sequential.py",
     "src/omniforge/experiments/design.py",
+    "src/omniforge/experiments/cuped.py",
+    "src/omniforge/experiments/ledger.py",
+    "src/omniforge/experiments/monitoring.py",
 ]
 pytest_add_cli_args_test_selection = [
     "tests/unit/test_cuped_workbench_ledger.py",
@@ -256,6 +259,8 @@ pytest_add_cli_args_test_selection = [
     "tests/unit/test_mean_inference.py",
     "tests/unit/test_resampling_inference.py",
     "tests/unit/test_phase1_statistical_properties.py",
+    "tests/unit/test_phase1_sequential_contract.py",
+    "tests/unit/test_phase1_bayesian_contract.py",
 ]
 
 [tool.mypy]
