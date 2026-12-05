@@ -17,13 +17,16 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_selected_manifest_has_unique_pinned_ids_and_explicit_test_paths() -> None:
     reviews = gate._load_reviews(ROOT)
     names = tuple(r.name for r in reviews)
-    assert len(names) == len(set(names)) == 97
+    assert len(names) == len(set(names)) == 110
     assert sum(name.startswith("omniforge.experiments.cuped.") for name in names) == 10
     assert sum(r.decision == "equivalent" for r in reviews) == 2
     assert sum(name.startswith("omniforge.api.studios.heldout_auc.") for name in names) == 8
     assert sum(name.startswith("omniforge.api.studios.study_inputs.") for name in names) == 8
     assert sum(name.startswith("omniforge.evaluation.bayesian_experiment.") for name in names) == 13
     assert sum("ǁmonitoring_prefix__" in name for name in names) == 3
+    assert sum("x__monitoring_outcome__" in name for name in names) == 5
+    assert sum("x__receipt_time__" in name or "ǁcuped_snapshot__" in name for name in names) == 2
+    assert sum("ǁ_summary_arms__" in name or "ǁsummary_snapshot__" in name for name in names) == 6
     assert sum(name.startswith("omniforge.experiments.monitoring.") for name in names) == 5
     assert "omniforge.evaluation.sequential.x_bernoulli_sprt__mutmut_48" in names
     assert "tests/unit/test_phase1_statistical_properties.py" in gate._test_paths(ROOT)
@@ -31,6 +34,7 @@ def test_selected_manifest_has_unique_pinned_ids_and_explicit_test_paths() -> No
     assert "tests/unit/test_phase1_bayesian_contract.py" in gate._test_paths(ROOT)
     assert "tests/unit/test_phase1_heldout_provenance.py" in gate._test_paths(ROOT)
     assert "tests/unit/test_phase1_study_cohort.py" in gate._test_paths(ROOT)
+    assert "tests/unit/test_phase1_experiment_receipts.py" in gate._test_paths(ROOT)
     assert all((ROOT / path).is_file() for path in gate._test_paths(ROOT))
     gate._check_equivalence_context(ROOT, reviews)
 
@@ -119,7 +123,7 @@ def test_required_mutant_status_controls_report_and_exit_code(tmp_path: Path, mo
     assert data["schema_version"] == 3 and data["tool_version"] == "3.10.0" and data["scope"] == "phase1-selected"
     assert data["patch_format"] == "mutmut-function-context-v1"
     assert data["passed"] is success and data["error"] is None
-    assert len(data["targets"]) == 95 and not equivalent.intersection(data["targets"])
+    assert len(data["targets"]) == 108 and not equivalent.intersection(data["targets"])
     assert data["targets"][selected.name] == special_status and data["reviews"][selected.name]["verdict"] == special_status
     assert all(data["reviews"][name]["verdict"] == "equivalent" for name in equivalent)
 
@@ -177,7 +181,7 @@ def test_child_does_not_inherit_source_overrides_or_shared_workbench_storage(tmp
     assert env["OMNIFORGE_KEY_DIR"] == str(tmp_path / "keys")
 
 
-@pytest.mark.parametrize("change", ["legacy-deletion", "cuped-deletion", "sequential-deletion", "bayesian-deletion", "holdout-deletion", "cohort-deletion", "same-size-substitution"])
+@pytest.mark.parametrize("change", ["legacy-deletion", "cuped-deletion", "sequential-deletion", "bayesian-deletion", "holdout-deletion", "cohort-deletion", "receipt-deletion", "same-size-substitution"])
 def test_cannot_drop_reviewed_panel_members_and_report_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
@@ -198,6 +202,8 @@ def test_cannot_drop_reviewed_panel_members_and_report_success(
             index = next(i for i, record in enumerate(records) if ".heldout_auc." in record["name"])
         elif change == "cohort-deletion":
             index = next(i for i, record in enumerate(records) if ".study_inputs." in record["name"])
+        elif change == "receipt-deletion":
+            index = next(i for i, record in enumerate(records) if "ǁsummary_snapshot__" in record["name"])
         records.pop(index)
     file.write_text(json.dumps(records), encoding="utf-8")
     monkeypatch.setattr(gate, "__file__", str(tmp_path / "audit/check_phase1_mutations.py"))

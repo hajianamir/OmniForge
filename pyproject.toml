@@ -265,6 +265,7 @@ pytest_add_cli_args_test_selection = [
     "tests/unit/test_phase1_bayesian_contract.py",
     "tests/unit/test_phase1_heldout_provenance.py",
     "tests/unit/test_phase1_study_cohort.py",
+    "tests/unit/test_phase1_experiment_receipts.py",
 ]
 
 [tool.mypy]

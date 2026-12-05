@@ -8,7 +8,7 @@ from omniforge.experiments.design import (
     fit_cuped,
     sample_ratio_mismatch,
 )
-from omniforge.experiments.ledger import ArmSummary, ExperimentEvent, ExperimentLedger
+from omniforge.experiments.ledger import ArmSummary, ExperimentEvent, ExperimentLedger, ExperimentSummarySnapshot
 from omniforge.experiments.monitoring import SequentialMonitoringPlan, SequentialMonitoringPrefix
 
 __all__ = [
@@ -17,6 +17,7 @@ __all__ = [
     "ExperimentDesign",
     "ExperimentEvent",
     "ExperimentLedger",
+    "ExperimentSummarySnapshot",
     "SampleRatioMismatch",
     "SequentialMonitoringPlan",
     "SequentialMonitoringPrefix",

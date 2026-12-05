@@ -30,7 +30,7 @@ _EXPECTED_RESULTS = frozenset({"killed", "survived", "timeout", "no tests", "not
                                "caught by type check", "check was interrupted by user"})
 # Separate from the evidence manifest so dropping a reviewed row or changing
 # its verdict cannot silently shrink or weaken the campaign.
-_PANEL_SHA256 = "1712b2eb1ac2d3e7d4e96c782222079e4359a85ec5cff11416f26a3c6a1261e9"
+_PANEL_SHA256 = "db1416132538daa79b9990971051029a296a2c786126a45be2831f5011dd03cb"
 _PATCH_FORMAT = "mutmut-function-context-v1"
 _HUNK = re.compile(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@")
 

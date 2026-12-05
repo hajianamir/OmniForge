@@ -331,11 +331,12 @@ def register_experiment(body: ExperimentRequest, principal: WritePrincipal) -> D
 @router.get("/{experiment_id}", response_model=SummaryResponse)
 def experiment_summary(experiment_id: ExperimentID, principal: ReadPrincipal) -> SummaryResponse:
     design, ledger = _load(principal, experiment_id)
-    arms = ledger.summary()
+    snapshot = ledger.summary_snapshot()
+    arms = snapshot.arms
     total = sum(a.assigned for a in arms)
     weights = sum(weight for _, weight in design.allocations)
     expected = tuple(total * w / weights for _, w in design.allocations)
-    target = ledger.cuped_target()
+    target = snapshot.cuped_target
     waiting = target is not None and sum(a.observed for a in arms) < target
     if waiting:
         ratio = SRMResponse(status="awaiting_cuped_horizon", assigned=total, expected_counts=expected, p_value=None)
@@ -408,8 +409,9 @@ def cuped_report(experiment_id: ExperimentID, principal: ReadPrincipal) -> Cuped
 @router.post("/{experiment_id}/bayesian", response_model=BayesianResponse)
 def compare_arms(experiment_id: ExperimentID, body: BayesianRequest, principal: ReadPrincipal) -> BayesianResponse:
     _, ledger = _load(principal, experiment_id)
-    arms = ledger.summary()
-    target = ledger.cuped_target()
+    snapshot = ledger.summary_snapshot()
+    arms = snapshot.arms
+    target = snapshot.cuped_target
     if target is not None and sum(a.observed for a in arms) < target:
         raise HTTPException(status_code=409, detail="The registered CUPED horizon must be complete before comparison.")
     if len(arms) != 2 or any(a.observed == 0 or a.observed != a.assigned for a in arms):

@@ -10,6 +10,7 @@ from contextlib import closing
 from math import log
 from pathlib import Path
 from sqlite3 import connect
+from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
@@ -18,9 +19,10 @@ from fastapi.testclient import TestClient
 
 from omniforge.api.auth import WORKBENCH_CSRF_COOKIE, issue_local_workbench_cookies, jwt_manager
 from omniforge.api.main import create_app
+from omniforge.api.studios import experiments as experiments_api
 from omniforge.config.settings import get_settings
 from omniforge.core.types import Principal
-from omniforge.evaluation.bayesian_experiment import bayesian_ab_test
+from omniforge.evaluation.bayesian_experiment import BayesianABResult, bayesian_ab_test
 from omniforge.experiments import ExperimentDesign, ExperimentLedger
 
 URL = "/api/workbench/s04/experiments"
@@ -583,7 +585,103 @@ def test_isolated_recovery_preserves_keyed_experiments_and_does_not_reassign(
                 assert client.post(f"{first}/cuped/covariate", json={"unit_ref": refs[-1], "value": 20}).status_code == 409
                 assert client.post(f"{first}/outcome", json={"unit_ref": refs[-1], "value": 1}).status_code == 200
                 assert client.get(f"{first}/cuped").json()["status"] == "evaluated"
+                # A logical receipt fault is not made valid by restoring its container.
+                # Damage only the isolated copy, after the valid replay and completion.
+                with closing(connect(final)) as db, db:
+                    db.execute("DROP TRIGGER experiment_events_no_update")
+                    db.execute("UPDATE experiment_events SET event_time='not-a-canonical-receipt' WHERE kind='outcome'")
+                for endpoint in (f"{first}/cuped", f"{second}/monitoring"):
+                    rejected = client.get(endpoint)
+                    assert rejected.status_code == 503 and rejected.headers["cache-control"] == "no-store"
+                    assert "result" not in rejected.json() and "not-a-canonical-receipt" not in rejected.text
         finally:
             get_settings.cache_clear()
     with TestClient(create_app(), headers=_auth()) as client:
         assert client.get(f"{first}/cuped").json() == cuped_before
+
+
+@pytest.mark.parametrize("problem", ["swapped-arms", "orphan-outcome", "predated-outcome", "unknown-arm"])
+def test_summary_and_posterior_fail_closed_on_inconsistent_receipts(workspace: Path, problem: str) -> None:
+    path = f"{URL}/study-alpha"
+    design = ExperimentDesign("study-alpha", (("control", 1), ("variant", 1)))
+    with TestClient(create_app(), headers=_auth()) as client:
+        assert client.post(URL, json=DESIGN).status_code == 200
+        for i, unit in enumerate(_routed_units(design, (1, 1))):
+            assert client.post(f"{path}/assignment", json={"unit_ref": unit}).status_code == 200
+            assert client.post(f"{path}/outcome", json={"unit_ref": unit, "value": i}).status_code == 200
+        assert client.get(path).status_code == 200
+        assert client.post(f"{path}/bayesian", json={}).status_code == 200
+        damaged = "private-fixture-value-that-must-not-be-returned"
+        with closing(connect(next(workspace.rglob("ledger.sqlite3")))) as db, db:
+            db.execute("DROP TRIGGER experiment_events_no_update")
+            match problem:
+                case "swapped-arms":
+                    # Both marginal denominators are unchanged.
+                    db.execute("""UPDATE experiment_events SET arm=CASE arm WHEN 'control' THEN 'variant' ELSE 'control' END
+                                  WHERE kind='outcome'""")
+                case "orphan-outcome":
+                    db.execute("UPDATE experiment_events SET unit_token=? WHERE kind='outcome' AND arm='control'", (damaged,))
+                case "predated-outcome":
+                    db.execute("UPDATE experiment_events SET event_time='2000-01-01T00:00:00.000000+00:00' WHERE kind='outcome'")
+                case "unknown-arm":
+                    db.execute("UPDATE experiment_events SET arm=? WHERE arm='control'", (damaged,))
+        for response in (client.get(path), client.post(f"{path}/bayesian", json={})):
+            assert response.status_code == 503 and response.headers["cache-control"] == "no-store", response.text
+            assert damaged not in response.text and "SELECT" not in response.text
+            assert not {"result", "arms", "sample_ratio", "observed"}.intersection(response.json())
+
+
+
+def test_bayesian_in_flight_report_retains_its_committed_denominators(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = f"{URL}/study-alpha"
+    design = ExperimentDesign("study-alpha", (("control", 1), ("variant", 1)))
+    ready, release = Event(), Event()
+    first, another_first, second = _routed_units(design, (2, 1))
+
+    def paused(s1: int, n1: int, s2: int, n2: int, *, practical_margin: float, credibility: float) -> BayesianABResult:
+        assert (s1, n1, s2, n2) == (0, 1, 1, 1)
+        ready.set()
+        assert release.wait(timeout=10)
+        return bayesian_ab_test(s1, n1, s2, n2, practical_margin=practical_margin, credibility=credibility)
+
+    with TestClient(create_app(), headers=_auth()) as client, ThreadPoolExecutor(max_workers=1) as worker:
+        assert client.post(URL, json=DESIGN).status_code == 200
+        for unit, value in [(first, 0), (second, 1)]:
+            assert client.post(f"{path}/assignment", json={"unit_ref": unit}).status_code == 200
+            assert client.post(f"{path}/outcome", json={"unit_ref": unit, "value": value}).status_code == 200
+        monkeypatch.setattr(experiments_api, "bayesian_ab_test", paused)
+        future = worker.submit(client.post, f"{path}/bayesian", json={})
+        try:
+            assert ready.wait(timeout=10)
+            assert client.post(f"{path}/assignment", json={"unit_ref": another_first}).status_code == 200
+            current = client.get(path).json()
+            assert [(row["assigned"], row["observed"]) for row in current["arms"]] == [(2, 1), (1, 1)]
+        finally:
+            release.set()
+        previous = future.result(timeout=10)
+        assert previous.status_code == 200 and previous.headers["cache-control"] == "no-store"
+        assert previous.json()["observed"] == [1, 1]
+        assert client.post(f"{path}/bayesian", json={}).status_code == 409
+
+
+@pytest.mark.parametrize("method", ["confidence_sequence", "sprt"])
+def test_monitoring_http_does_not_treat_invalid_receipt_as_gap_or_evidence(workspace: Path, method: str) -> None:
+    path = f"{URL}/study-alpha"
+    plan = {"method": method, "arm": "control", "max_trials": 5, "alpha": 0.05}
+    if method == "sprt":
+        plan.update(beta=0.2, null_probability=0.4, alternative_probability=0.6)
+    design = ExperimentDesign("study-alpha", (("control", 1), ("variant", 1)))
+    with TestClient(create_app(), headers=_auth()) as client:
+        assert client.post(URL, json={**DESIGN, "monitoring": plan}).status_code == 200
+        unit = _routed_units(design, (1, 0))[0]
+        assert client.post(f"{path}/assignment", json={"unit_ref": unit}).status_code == 200
+        assert client.post(f"{path}/outcome", json={"unit_ref": unit, "value": 1}).status_code == 200
+        endpoint = f"{path}/monitoring"
+        assert client.get(endpoint).json()["prefix_trials"] == 1
+        with closing(connect(next(workspace.rglob("ledger.sqlite3")))) as db, db:
+            db.execute("DROP TRIGGER experiment_events_no_update")
+            db.execute("PRAGMA ignore_check_constraints=ON")
+            db.execute("UPDATE experiment_events SET value=NULL WHERE kind='outcome'")
+        rejected = client.get(endpoint, headers=_auth(role="viewer"))
+        assert rejected.status_code == 503 and rejected.headers["cache-control"] == "no-store", rejected.text
+        assert not {"prefix_trials", "prefix_state", "result"}.intersection(rejected.json())

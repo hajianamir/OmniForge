@@ -161,6 +161,14 @@ class ArmSummary:
     successes: int
 
 
+@dataclass(frozen=True, slots=True)
+class ExperimentSummarySnapshot:
+    """Validated arm counts and optional CUPED horizon from one committed view."""
+
+    arms: tuple[ArmSummary, ...]
+    cuped_target: int | None
+
+
 def _event(row: sqlite3.Row) -> ExperimentEvent:
     return ExperimentEvent(row["sequence"], row["unit_token"], row["arm"],
                            cast(Literal["assignment", "outcome"], row["kind"]),
@@ -201,6 +209,31 @@ def _cuped_capture_time(raw: str) -> datetime:
         return _utc(datetime.fromisoformat(raw))
     except (TypeError, ValueError, OverflowError, DataValidationError) as exc:
         raise ExperimentStorageError("CUPED capture time is unavailable or inconsistent.") from exc
+
+
+def _receipt_time(raw: str) -> datetime:
+    """Read the exact UTC representation emitted by the event and covariate writers."""
+    parsed = _utc(datetime.fromisoformat(raw))
+    if parsed.isoformat(timespec="microseconds") != raw:
+        raise DataValidationError("Experiment receipt timestamp is not canonical UTC.")
+    return parsed
+
+
+def _monitoring_outcome(row: sqlite3.Row) -> int | None:
+    """Distinguish an absent outcome from an invalid receipt on a consumed row."""
+    try:
+        assigned = _receipt_time(row["assigned_at"])
+        if row["assignment_value"] is not None:
+            raise DataValidationError("Experiment assignment cannot carry an outcome value.")
+        if row["outcome_sequence"] is None:
+            return None
+        value = row["value"]
+        if (type(value) is not int or value not in (0, 1) or row["outcome_arm"] != row["assignment_arm"]
+                or row["outcome_sequence"] <= row["assignment_sequence"] or _receipt_time(row["observed_at"]) < assigned):
+            raise DataValidationError("Experiment outcome does not match its assignment.")
+        return value
+    except (TypeError, ValueError, OverflowError, DataValidationError) as exc:
+        raise ExperimentStorageError("Sequential event provenance is unavailable or inconsistent.") from exc
 
 
 def _monitoring_plan(db: sqlite3.Connection, design: ExperimentDesign) -> SequentialMonitoringPlan | None:
@@ -400,9 +433,11 @@ class ExperimentLedger:
                 return None
             plan, registered = configured
             assigned = self._assignment_count(db)
-            observed = db.execute("SELECT COUNT(*) FROM experiment_events WHERE experiment_id=? AND kind='outcome'", (experiment,)).fetchone()[0]
-            if not 0 <= observed <= assigned <= plan.target_assignments:
-                raise ExperimentStorageError("CUPED enrollment and outcome counts are inconsistent.")
+            if assigned > plan.target_assignments:
+                raise ExperimentStorageError("CUPED enrollment exceeds the registered horizon.")
+            # Validate counts even before the report can release any covariates
+            # or fitted result, within this same committed read transaction.
+            observed = sum(arm.observed for arm in self._summary_arms(db))
             if observed < plan.target_assignments:
                 return CupedSnapshot(plan, assigned, observed, frozenset(), ())
             tokens = frozenset(row[0] for row in db.execute("SELECT unit_token FROM experiment_cuped_history WHERE experiment_id=? LIMIT ?",
@@ -418,8 +453,8 @@ class ExperimentLedger:
                 WHERE a.experiment_id=? AND a.kind='assignment' ORDER BY a.sequence LIMIT ?
             """, (experiment, plan.target_assignments + 1)):
                 try:
-                    captured = _utc(datetime.fromisoformat(row["captured_at"]))
-                    assigned_at = _utc(datetime.fromisoformat(row["event_time"]))
+                    captured = _receipt_time(row["captured_at"])
+                    assigned_at = _receipt_time(row["event_time"])
                     if (row["outcome"] not in (0, 1) or row["arm"] != row["outcome_arm"] or row["arm"] not in dict(self._design.allocations)
                             or not registered <= captured < assigned_at or row["unit_token"] in tokens):
                         raise ValueError
@@ -502,17 +537,49 @@ class ExperimentLedger:
                               (self._design.experiment_id, after, limit)).fetchall()
             return tuple(_event(row) for row in rows)
 
-    def summary(self) -> tuple[ArmSummary, ...]:
-        """Report assigned and observed counts separately; missing is never a failure."""
-        with self._connect("ro") as db:
-            rows = db.execute("""
-                SELECT arm, SUM(kind = 'assignment') AS assigned, SUM(kind = 'outcome') AS observed,
-                       SUM(COALESCE(value, 0)) AS successes FROM experiment_events
-                WHERE experiment_id = ? GROUP BY arm
-            """, (self._design.experiment_id,)).fetchall()
+    def _summary_arms(self, db: sqlite3.Connection) -> tuple[ArmSummary, ...]:
+        # Marginals alone cannot establish a complete outcome cohort: two
+        # receipts can swap arms without changing either arm's denominator.
+        # Validate the same fixed-width UTC format written by the SDK before
+        # comparing timestamps lexically, preserving all six fractional digits.
+        rows = db.execute("""
+            SELECT e.arm, SUM(e.kind = 'assignment') AS assigned, SUM(e.kind = 'outcome') AS observed,
+                   SUM(e.kind = 'outcome' AND e.value = 1) AS successes,
+                   SUM(CASE
+                       WHEN typeof(e.event_time) <> 'text' OR instr(e.event_time, char(0)) > 0
+                            OR e.event_time NOT GLOB
+                               '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]+00:00'
+                            OR substr(e.event_time, 1, 4) = '0000' OR substr(e.event_time, 12, 2) > '23'
+                            OR date(substr(e.event_time, 1, 10), '+0 days') IS NOT substr(e.event_time, 1, 10) THEN 1
+                       WHEN e.kind = 'assignment' AND e.value IS NULL THEN 0
+                       WHEN e.kind = 'outcome' AND typeof(e.value) = 'integer' AND e.value IN (0, 1)
+                            AND a.arm = e.arm AND a.sequence < e.sequence AND a.event_time <= e.event_time THEN 0
+                       ELSE 1 END) AS invalid
+            FROM experiment_events AS e
+            LEFT JOIN experiment_events AS a
+              ON e.kind = 'outcome' AND a.experiment_id = e.experiment_id AND a.unit_token = e.unit_token AND a.kind = 'assignment'
+            WHERE e.experiment_id = ? GROUP BY e.arm
+        """, (self._design.experiment_id,)).fetchall()
         data = {row["arm"]: row for row in rows}
+        if data.keys() - dict(self._design.allocations).keys() or any(row["invalid"] for row in rows):
+            raise ExperimentStorageError("Experiment assignment and outcome receipts are inconsistent.")
         return tuple(ArmSummary(arm, data[arm]["assigned"], data[arm]["observed"], data[arm]["successes"])
                      if arm in data else ArmSummary(arm, 0, 0, 0) for arm, _ in self._design.allocations)
+
+    def summary_snapshot(self) -> ExperimentSummarySnapshot:
+        """Check receipt provenance and the registered horizon in one read transaction."""
+        with self._connect("ro") as db:
+            db.execute("BEGIN")
+            configured = _cuped_plan(db, self._design)
+            arms = self._summary_arms(db)
+            target = configured[0].target_assignments if configured else None
+            if target is not None and sum(arm.assigned for arm in arms) > target:
+                raise ExperimentStorageError("Experiment enrollment exceeds the registered CUPED horizon.")
+            return ExperimentSummarySnapshot(arms, target)
+
+    def summary(self) -> tuple[ArmSummary, ...]:
+        """Report assigned and observed counts separately; missing is never a failure."""
+        return self.summary_snapshot().arms
 
     def monitoring_prefix(self) -> SequentialMonitoringPrefix | None:
         """Read the registered arm's contiguous outcome prefix, never skipping gaps.
@@ -527,7 +594,9 @@ class ExperimentLedger:
             if plan is None:
                 return None
             rows = db.execute("""
-                SELECT o.value
+                SELECT a.sequence AS assignment_sequence, a.arm AS assignment_arm, a.event_time AS assigned_at,
+                       a.value AS assignment_value, o.sequence AS outcome_sequence, o.arm AS outcome_arm,
+                       o.event_time AS observed_at, o.value
                 FROM experiment_events AS a
                 LEFT JOIN experiment_events AS o
                   ON o.experiment_id = a.experiment_id AND o.unit_token = a.unit_token AND o.kind = 'outcome'
@@ -536,7 +605,7 @@ class ExperimentLedger:
             """, (self._design.experiment_id, plan.arm, plan.max_trials))
             values: list[int] = []
             for row in rows:
-                value = row["value"]
+                value = _monitoring_outcome(row)
                 if value is None:
                     return SequentialMonitoringPrefix(plan, tuple(values), "blocked_by_missing_outcome")
                 values.append(value)

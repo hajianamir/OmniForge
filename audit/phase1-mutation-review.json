@@ -374,21 +374,21 @@
     "rationale": "The lower crossing stops iteration but still returns the structured decision."
   },
   {
-    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁmonitoring_prefix__mutmut_22",
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁmonitoring_prefix__mutmut_21",
     "decision": "require_kill",
-    "patch_sha256": "2bc353433acb8d42af2b8b526e389a626de618998f3564430ab7ef78d0cf0ca3",
+    "patch_sha256": "50d41a8d7e654761a4ee9408c118a2e6347ca45a54cf73c12a73212c403fc36d",
     "rationale": "A missing outcome stops prefix collection; a committed zero or one does not."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁmonitoring_prefix__mutmut_33",
+    "decision": "require_kill",
+    "patch_sha256": "78fbff0d5623d70e9877cc85bdbde8a05b821e7400a47a84ca8c5d71c954197c",
+    "rationale": "A fully observed prefix at the registered cap must report the cap reached."
   },
   {
     "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁmonitoring_prefix__mutmut_34",
     "decision": "require_kill",
-    "patch_sha256": "db6ca0a0526e959aa4b3c52537dab49e2695db8a2736be95474222e434d630ae",
-    "rationale": "A fully observed prefix at the registered cap must report the cap reached."
-  },
-  {
-    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁmonitoring_prefix__mutmut_35",
-    "decision": "require_kill",
-    "patch_sha256": "088d3d081b24793e71cafa3c9c81398b5b3c1e70af4bd47e0dba710150cd0cc2",
+    "patch_sha256": "a7b1e2fdc74c7f2ac816ecbb7b18831f547f7bce5c4bb43219640db3ff0804fb",
     "rationale": "A complete but below-cap prefix must stay accepting."
   },
   {
@@ -582,5 +582,83 @@
     "decision": "require_kill",
     "patch_sha256": "4680e608e625dc1c00587e32129dc3a0a8894039cd171798976cfd1f9d045fb9",
     "rationale": "Invalid current membership must withhold the previously calculated result."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁ_summary_arms__mutmut_9",
+    "decision": "require_kill",
+    "patch_sha256": "99594c3006201b5cd6be9d79f6d514a5e735b5c31f2ff04f85ef544d72866215",
+    "rationale": "Reject either an undeclared arm or an invalid receipt even when the other constraint still holds."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁ_summary_arms__mutmut_24",
+    "decision": "require_kill",
+    "patch_sha256": "b49919c32aca8b82e0386750f9681619c38ca75e9146797804dbf7a0d71668ab",
+    "rationale": "A nonempty arm must disclose the observed count, distinct from enrollment and successes."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁ_summary_arms__mutmut_25",
+    "decision": "require_kill",
+    "patch_sha256": "e4cadb0dbdc0d2150177d943231e6c44cfdd26f1d7a0059fc4d7b7939f4f4aae",
+    "rationale": "A nonempty arm must disclose the validated success numerator used by the Bayesian posterior."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁ_summary_arms__mutmut_47",
+    "decision": "require_kill",
+    "patch_sha256": "355f98cd4f320742c11e6a9fb1ce2af92a470e66944bcf47731357ef2eb7969c",
+    "rationale": "An arm with no receipts must not claim a success."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁsummary_snapshot__mutmut_15",
+    "decision": "require_kill",
+    "patch_sha256": "efe3aa906b75ab9b205573110088505344fa64c9d75dff3d17747ac069bf656a",
+    "rationale": "A configured CUPED horizon must remain attached to the transactionally consistent arm aggregates."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁsummary_snapshot__mutmut_21",
+    "decision": "require_kill",
+    "patch_sha256": "e0fe8285043dbb68e453a72a65a58b09e778406b1ae44e5e553b5c750a9544e3",
+    "rationale": "Enrollment equal to the registered target is valid; only a count above target is inconsistent."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__monitoring_outcome__mutmut_14",
+    "decision": "require_kill",
+    "patch_sha256": "1e98bd5d6aaf14293e43680ff94bfdc8a693330e6345fae02db40ba0af57e6e0",
+    "rationale": "Only an actually absent outcome receipt can end the sequential prefix as a missing outcome."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__monitoring_outcome__mutmut_18",
+    "decision": "require_kill",
+    "patch_sha256": "2c7929ded045d184f6cc187e41e6ff42d77d0fadc831822d27d155f5b86241bb",
+    "rationale": "Either a backwards outcome timestamp or a backwards receipt sequence invalidates the monitored row."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__monitoring_outcome__mutmut_19",
+    "decision": "require_kill",
+    "patch_sha256": "a4cbf79d9d7be00653c7ef6bf596b620f8d26baa7e5d6d23985f36b6e225efff",
+    "rationale": "An arm mismatch invalidates the outcome even when the append order is correct."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__monitoring_outcome__mutmut_25",
+    "decision": "require_kill",
+    "patch_sha256": "e7264747748f3dc773ce89f11496f82b170b8d561302f74081fed38ea9b01e95",
+    "rationale": "A recorded zero is a valid Bernoulli failure and must not be mistaken for a gap or invalid receipt."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__monitoring_outcome__mutmut_40",
+    "decision": "require_kill",
+    "patch_sha256": "0b81ca5414c3020c98fb7860a55f53d8a1c41c49b9f8642821a445b35406f987",
+    "rationale": "Identical canonical clocks are allowed when the assignment sequence still precedes the outcome."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__receipt_time__mutmut_7",
+    "decision": "require_kill",
+    "patch_sha256": "7282b639d4524f633d262c772cdde1b3929d675cb0f0c7b31eb2489efe9492dd",
+    "rationale": "Canonical UTC timestamps must parse and round-trip exactly for monitored rows and complete CUPED covariates."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁcuped_snapshot__mutmut_25",
+    "decision": "require_kill",
+    "patch_sha256": "18d2c96b158c4797923b3b10c07f5044233bb419aaf2e06e8c2ee15694259346",
+    "rationale": "An exactly complete fixed CUPED horizon must release the validated rows instead of remaining unavailable."
   }
 ]
