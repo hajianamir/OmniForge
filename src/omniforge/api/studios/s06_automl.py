@@ -14,6 +14,7 @@ from sklearn.model_selection import train_test_split
 
 from omniforge.api.auth import require_permission
 from omniforge.api.jobs import JobCancellationToken, JobQueueFullError
+from omniforge.api.studios.heldout_auc import bind_native_auc
 from omniforge.api.studios.schemas import (
     AutoMLRunReq,
     DeepBenchReq,
@@ -46,9 +47,11 @@ from omniforge.models.deep import (
 )
 from omniforge.models.nonparametric import NonParametricAnalyticalSuite
 from omniforge.ui.state import (
+    StudySnapshot,
     clear_supervisory_evaluation,
     get_studio_results,
     record_active_holdout,
+    study_lock,
     verify_model_fit_scope,
 )
 
@@ -116,9 +119,10 @@ def s06_list_backends() -> dict[str, Any]:
 def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
-    active_df = _wb()._require_df(state)
-    df = _wb().get_analysis_dataframe(state, active_df)
-    targets = _wb().get_selected_targets(state, active_df)
+    with study_lock(state):
+        active_df = _wb()._require_df(state)
+        study = StudySnapshot.capture(state, active_df)
+    df, targets = study.frame, list(study.targets)
     target, columns = _modeling_scope(df, targets, req.target, req.ignored_columns)
     prepared = _prepared_selection_scope(state, target)
     _reject_precomputed_selection(prepared, req.ignored_columns)
@@ -205,6 +209,7 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
             holdout=holdout,
             holdout_strategy=holdout_strategy,
             strict_native_duplicates=holdout is None,
+            capture_auc_evidence=native_backend,
             **fold_options,
         )
         if cancellation_token is not None:
@@ -291,6 +296,13 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
             state["uap_active_X_test"] = None
             state["uap_active_y_test"] = None
         record_active_holdout(state)
+        capture = getattr(res, "auc_holdout", None)
+        if capture is not None:
+            # The saved tournament result must never serialize row-level AUC
+            # evidence into a workspace archive. Keep it only in the runtime binding.
+            res.auc_holdout = None
+            if native_backend and res.executed_backend == "omniforge_native":
+                bind_native_auc(state, capture, model=res.best_model, model_name=res.best_model_name, target=target, study=study)
         state["uap_automl"] = res
         state["uap_active_model_equation"] = eq_dict
         state["uap_model_equations"] = {target: {res.best_model_name: eq_dict}} if eq_dict else {}

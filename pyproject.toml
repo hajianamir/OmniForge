@@ -176,6 +176,7 @@ build = [
 dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
+    "hypothesis>=6.0,<7",
     "mypy>=2.4.1",
     "ruff>=0.17.5",
     "types-PyYAML>=6.0.12.20261113",
@@ -233,6 +234,28 @@ markers = [
     "integration: cross-module integration tests",
     "e2e: full end-to-end platform workflow tests",
     "slow: computationally intensive tests",
+]
+
+# Targeted mutation CI; mutmut is not installed into normal runtime or installer tiers.
+[tool.mutmut]
+# Bound each mutant, leaving headroom for fork and pytest startup on shared CI runners.
+timeout_constant = 2.0
+source_paths = ["src"]
+only_mutate = [
+    "src/omniforge/evaluation/bayesian_experiment.py",
+    "src/omniforge/evaluation/bootstrap.py",
+    "src/omniforge/evaluation/cluster_inference.py",
+    "src/omniforge/evaluation/holdout_inference.py",
+    "src/omniforge/evaluation/mean_inference.py",
+    "src/omniforge/evaluation/sequential.py",
+    "src/omniforge/experiments/design.py",
+]
+pytest_add_cli_args_test_selection = [
+    "tests/unit/test_cuped_workbench_ledger.py",
+    "tests/unit/test_experiment_inference.py",
+    "tests/unit/test_mean_inference.py",
+    "tests/unit/test_resampling_inference.py",
+    "tests/unit/test_phase1_statistical_properties.py",
 ]
 
 [tool.mypy]

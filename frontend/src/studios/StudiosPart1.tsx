@@ -38,6 +38,10 @@ import type {
 } from '../studioTypes';
 import type { StudioCache, StudioPayload, StudioResultKey } from '../studioTypes';
 import type { ScatterPayload, WorkspaceState } from '../types';
+import { ExperimentPanel } from './ExperimentPanel';
+import { MeanComparisonPanel } from './MeanComparisonPanel';
+import { HeldoutAUCPanel } from './HeldoutAUCPanel';
+import { ClusterRegressionPanel } from './ClusterRegressionPanel';
 
 export interface StudioProps {
   ws: WorkspaceState;
@@ -1785,6 +1789,7 @@ export const Studio04EDA: React.FC<StudioProps> = ({ ws, onSync, studioCache, se
       </div>
       {historicalEda && <p role="status">Previous-study EDA · Saved before Studio 05 changed the features. Re-run EDA to refresh.</p>}
       {historicalHypothesis && <p role="status">Previous-study hypothesis results · Saved before Studio 05 changed the features. Re-run the test to refresh.</p>}
+      <ExperimentPanel />
       <LiveChartGenerator studioId="04" ws={ws} studioCache={studioCache} />
       {err && <div className="alert alert-error" role="alert">{err}</div>}
       {busy && <div role="status">Analyzing the current study data…</div>}
@@ -1986,6 +1991,9 @@ export const Studio04EDA: React.FC<StudioProps> = ({ ws, onSync, studioCache, se
           </div>
         )}
       </div>
+      <MeanComparisonPanel workspace={ws} />
+      <HeldoutAUCPanel workspace={ws} />
+      <ClusterRegressionPanel workspace={ws} />
     </div>
   );
 };

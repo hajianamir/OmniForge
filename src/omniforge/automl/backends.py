@@ -50,6 +50,7 @@ from omniforge.core.task_inference import infer_supervised_task
 from omniforge.core.types import TaskType
 from omniforge.core.utils import is_package_available
 from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig, SplitStrategyType
+from omniforge.evaluation.auc_evidence import NativeAUCEvidence
 from omniforge.evaluation.paired_comparison import paired_score_interval
 from omniforge.features.inference import MAX_CATEGORY_INDICATORS, nonconstant_predictors
 from omniforge.models.base import BaseOmniForgeModel
@@ -994,6 +995,7 @@ class MultiBackendAutoMLResult:
     elapsed_seconds: float
     extra: dict[str, Any] = field(default_factory=dict)
     evaluation_indices: np.ndarray | None = None
+    auc_holdout: NativeAUCEvidence | None = field(default=None, repr=False, compare=False)
 
 
 class AutoMLBackendHub:
@@ -1025,6 +1027,7 @@ class AutoMLBackendHub:
         holdout: tuple[pd.DataFrame, pd.Series] | None = None,
         holdout_strategy: str | None = None,
         fold_transform_factory: Callable[[], _FoldTransform] | None = None,
+        capture_auc_evidence: bool = False,
     ) -> MultiBackendAutoMLResult:
         """Run any selected AutoML engine with baseline comparison and optional native fallback."""
         if target_col not in df.columns:
@@ -1058,7 +1061,10 @@ class AutoMLBackendHub:
                 random_seed=random_seed,
                 max_carbon_grams_co2e=max_carbon_grams_co2e,
                 max_inference_latency_ms=max_inference_latency_ms,
-            ).fit(X_all, y_all, groups=aligned_groups, time_values=aligned_times, holdout=holdout, holdout_strategy=holdout_strategy)
+            ).fit(
+                X_all, y_all, groups=aligned_groups, time_values=aligned_times, holdout=holdout,
+                holdout_strategy=holdout_strategy, capture_auc_evidence=capture_auc_evidence and not used_fallback,
+            )
             return MultiBackendAutoMLResult(
                 requested_backend=req_backend,
                 executed_backend="omniforge_native",
@@ -1075,6 +1081,7 @@ class AutoMLBackendHub:
                 elapsed_seconds=native_res.elapsed_seconds,
                 extra={"cv_summary": native_res.cv_summary, "evaluation": native_res.metadata["evaluation"]},
                 evaluation_indices=native_res.test_indices,
+                auc_holdout=native_res.auc_holdout,
             )
 
         if req_backend == "omniforge_native":

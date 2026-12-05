@@ -1,0 +1,102 @@
+# Advanced features: four-phase implementation and verification plan
+
+Baseline: OmniForge `922c1f8` (after PR #40). Scope is the user's A/B/C list, not every proposal in the [historical research audit](RESEARCH_ADVANCED_FEATURES_AUDIT.md). Each phase ships in independently reviewable slices. A source match, demo, or dependency installation does not count as feature verification.
+
+## Review of the starting point
+
+- `eda.statistics` has Cohen's d and rank-based tests, but not the requested Cliff's delta, bias-corrected Hedges' g, or margin-based TOST/non-inferiority decision. `evaluation.paired_comparison` and `eda.diagnostics` have scoped resampling, not a general BCa/cluster interval or an exchangeability-aware comparison of arbitrary held-out ML metrics. DeLong is an asymptotic correlated-AUC method, not a permutation test; expose them separately.
+- `causal.inference` already has S/T/X learners, DML, matching and DiD. The clustered DiD path is **partial A20**, not a general cluster-robust regression interface and not a wild-cluster bootstrap. Abadie–Imbens matching variance does not implement synthetic control. Estimation on a supplied design is not causal discovery.
+- `automl.optimizer` has Bayesian search and adapters, not explicit, auditable resource schedules with rung promotion. `mlops.drift` has streaming alarms; these are not PELT segmentation or Bayesian run-length posterior inference. Existing PCA/SVD embeddings are not UMAP/PaCMAP or supervised SIR/SAVE. Verify each named forecasting/tail method separately from the existing tournament.
+- `copilot.agent`, `copilot.memory`, `copilot.tools`, and `features.embeddings` provide a starting point for orchestration, state, and embeddings; they do not jointly constitute a bounded agent loop or a tenant-scoped, evaluated retrieval system. Schema checks in `data.validation`, the pipeline DAG/cache, signed artifacts, fairness evidence, and predictive-error monitoring likewise do not complete data contracts, cross-studio lineage, C2PA, bit-exact replay, or fairness drift. Review these existing building blocks before extending them.
+- Baseline developer dependencies had neither the Hypothesis package nor a `mutmut` gate. Ordinary parameterized tests and statistical hypothesis tests do not satisfy C1/C2.
+
+## Phase 1 — Statistical evidence and experiment foundations
+
+| IDs | Delivery | Independent verification gate |
+| --- | --- | --- |
+| A6, A19 | **SDK and Studio 04:** Cliff's delta, exact-correction independent Hedges' g, paired/Welch fixed-horizon TOST and non-inferiority. The Workbench uses explicit independent groups or same-row pairs in the active study, with a cohort disclosure and no silent trimming. | Cross-pair count and direct gamma-ratio oracles, SciPy shifted-null tests and confidence intervals, ties/sign/scale properties, fail-closed inputs, decision and null-boundary calibration. |
+| A10 | **SDK and Studio 04:** generic SDK bootstrap intervals; Workbench exposes BCa on independent same-row pairs and whole-cluster percentile resampling for the row-weighted mean of matched differences. | SciPy BCa with the same seed, independent sums/counts oracle for interleaved unequal clusters, no silent trimming, explicit resampling units and bounded work. |
+| A7 | **SDK and Workbench:** Studio 04 compares binary ROC AUC for the native AutoML champion and the fixed L1 logistic baseline on one recorded test partition. Paired score swaps and DeLong are distinct analyses. The generic SDK supports other fixed score vectors and exchangeability units. | Match holdout row IDs and contents; choose the same positive class for both models; verify exact and seeded swaps and DeLong against independent tie and covariance references. Reject stale or unsupported evidence; never substitute in-sample scores. |
+| A20 | **SDK and Studio 04:** one-way CR1 and null-restricted wild-cluster bootstrap-t for a prespecified OLS coefficient. The Workbench adds explicit model and cluster roles, limited resampling work, and cluster size and leverage diagnostics. | Independent CR1 covariance/interval references, explicit restricted and unrestricted refits, unequal clusters and few-cluster null simulations, and unavailable results for degenerate designs. |
+| A8, A9, B6 | **SDK and Studio 04:** the SDK includes confidence sequences, SPRT with a declared likelihood, Beta–Binomial experiments, sticky A/B/n assignment, SRM, and pre-treatment-only CUPED. The Workbench adds owner-scoped registration and event recording, counts, SRM and complete-outcome Bayesian A/B snapshots. Studio 04 also exposes one pre-registered arm’s anytime-valid confidence sequence or simple-vs-simple SPRT, using a contiguous assignment-order prefix. The Experiment Lab also freezes a separate historical CUPED fit, requires a server-recorded covariate before assignment, and releases the adjusted analysis only after the registered enrollment and every outcome are complete. | Time-uniform simulation under predeclared monitoring/stopping rules, analytic posterior fixtures, SRM calibration, independent OLS/Welch and A/A CUPED references, and deliberate leakage and premature-release regressions; immutable unit assignment and experiment logs. |
+| C1, C2 | **Implemented scoped C1/C2 tooling:** reproducible Hypothesis tests for effect sizes, AUC, sequential inference, resampling, keyed assignment, SRM and CUPED; an isolated, hash-locked `mutmut` gate for relevant pull requests, manual dispatch and a weekly run. A pinned review manifest distinguishes required kills from explicitly reviewed equivalents. Exhaustive mutation adjudication remains open. | Regenerate the developer lock and verify imports/package isolation; demonstrate specified non-equivalent sign, tie, df, resampling-order, assignment and provenance mutants are killed. Record survival, timeout and reviewed equivalence separately; verify pinned mutation patches before applying review decisions. |
+
+See [Phase 1 contracts, Workbench deployment notes, and reproduction commands](PHASE1_EXPERIMENT_INFERENCE.md).
+
+### Remaining Phase 1 work
+
+- **C1/C2 — Broaden mutation adjudication beyond the selected statistical and experiment panel.** The gate is not a whole-program mutation score. Additional candidates need scope-specific review for behavioral changes, equivalent patches and timeouts. Validate the configured workflow on GitHub-hosted CI.
+- **Operational rollout — Local recovery tooling and rehearsal implemented.** One owner’s SQLite ledger can be snapshotted and restored to a fresh offline destination, then verified with the original key in an isolated Workbench. Validate hosted release checks, target storage and retention, secret management, deployment access policies, and cutover on the actual deployment. Multi-replica ledgers and distributed operations remain separate.
+
+## Phase 2 — Causal, temporal, and learning engines
+
+| IDs | Delivery | Independent verification gate |
+| --- | --- | --- |
+| A1–A5 | PC/GES/NOTEARS/DAGMA with algorithm-specific graph assumptions; honest causal forest/GRF; cross-fitted R/DR learners; Synthetic Control and Synthetic DiD; mediation NDE/NIE and E-values. | CPDAG equivalence and acyclicity rather than unjustified edge directions; disjoint split/estimation rows; known heterogeneous effects with overlap failures; donor/pre-trend placebos; known mediation effects and sensitivity assumptions. Benchmark every named backend independently. |
+| A11, A16, A17 | PELT and BOCPD; UMAP, PaCMAP, SIR/SAVE; GARCH, VECM, Johansen, and GPD-POT. | Exhaustive short-series segmentation and run-length recursion; train-only embeddings with held-out geometry; chronological forecasting, synthetic cointegration/volatility/tail references, residual and threshold diagnostics. |
+| A18, B7, B9 | ASHA/Hyperband/BOHB over comparable fidelity resources; incremental estimators and active labeling/selection. | Rung and promotion oracles, early-stop and timeout handling, unchanged held-out splits; test-then-train ordering; replayable query policies with duplicate-label and leakage checks. |
+
+## Phase 3 — Governed data and operational decisions
+
+| IDs | Delivery | Independent verification gate |
+| --- | --- | --- |
+| B5, B10, B21, B22 | Versioned semantic metrics and enforceable data contracts; DuckDB/Polars pushdown; cross-studio lineage and incremental memoization. | Cross-engine parity for nulls, joins and time zones; explicit breaking/nonbreaking schema matrix; mutation-driven invalidation, no cross-tenant cache hits, deterministic evidence for source/query/version. |
+| B12, B13, B14 | Contextual bandits and off-policy evaluation; replayable decision logs and what-if; predict-then-optimize and SDDP. | Require logged propensities and overlap; simulator regret/variance checks, deterministic decision reconstruction, small SDDP instances versus extensive-form solutions, feasibility and non-anticipativity. |
+| B15, B16, B18, B19, B20 | DP and k-anonymity as distinct release mechanisms; SR 11-7 workflow; C2PA manifests; reproducibility/replay; fairness drift monitoring. | Privacy unit, bounded sensitivity and composition ledger; equivalence-class checks; separation of duties and immutable decisions; external C2PA verifier; bit-exact replay only on a pinned supported execution envelope with mismatch detection; delayed-label and small-group fairness alarm tests. |
+
+## Phase 4 — Copilot, distributed work, and collaboration
+
+| IDs | Delivery | Independent verification gate |
+| --- | --- | --- |
+| B1–B4 | Bounded multi-step tools, governed retrieval, copilot evaluation/cost/router, and grounded NL-to-analysis with provenance. | Test budget/step termination, offline behavior, adversarial retrieved content, tenant isolation, refusal/no-evidence responses, assertion-to-tool-result citations, replay and cost reconciliation. No permissions inherited from prompt or retrieved content. |
+| B23–B25 | Ray/Dask scheduling, confined SQL notebook cells and CRDT collaboration, branching narratives and Tableau/LookML export. | Local/distributed parity, retry idempotency and cancellation; kernel isolation and read-only/query tests; concurrent convergence/revocation; report/export semantic parity and destination compatibility. |
+
+## Per-slice release loop
+
+1. Freeze the behavioral contract, assumptions, unsupported inputs, and production integration boundary. Record a baseline or show a regression fails on the pre-change implementation. Keep independent research, implementation, and oracle work separable.
+2. Verify algorithm outputs against independent fixtures or implementations, then run properties, adversarial cases, and seeded calibration with predeclared tolerances. Add integration, permissions, packaging, and browser tests when that slice changes those surfaces. Run repository lint, typing and Python regression gates.
+3. If a gate fails, reproduce it, diagnose code versus oracle versus environment, correct the cause, and rerun the previously failing case plus the relevant suite. Do not change a numerical threshold just to pass. Record tools, versions, seeds, and skips. Do not advance a slice whose acceptance gate is red.
+4. Record supported claims only, including environments or dependencies not verified. For stochastic methods, report the operating assumptions and uncertainty rather than promising completely deterministic results on every platform.
+
+## Phase 1 first slice: SDK contract
+
+```python
+from omniforge.evaluation import cliffs_delta, hedges_g, non_inferiority_test, tost_equivalence
+
+ordinal_effect = cliffs_delta([3, 4, 4], [2, 4, 5])
+standardized_effect = hedges_g([12, 14, 18, 24, 29], [11, 12, 17, 22, 28])
+equivalence = tost_equivalence(
+    [12, 14, 18, 24, 29], [11, 12, 17, 22, 28],
+    design="paired", lower_margin=0, upper_margin=3,
+)
+non_inferiority = non_inferiority_test(
+    [12, 14, 18, 24, 29], [11, 12, 17, 22, 28],
+    design="paired", direction="higher", tolerated_loss=1,
+)
+```
+
+All results orient the first sample minus the second. Cliff's delta counts tied cross-pairs as zero and works for numeric ordinal encodings. Hedges' g uses pooled sample standard deviation with the exact gamma-ratio correction (Hedges and Olkin, 1985); it is not a paired effect size. TOST uses the larger of the two one-sided p-values and the two-sided \(1-2\alpha\) interval (Schuirmann, 1987). Non-inferiority uses a one-sided bound and an explicitly chosen benefit/cost direction. Margins and direction should be specified before looking at results; neither testing naively across CV folds nor applying these tests after sequential peeking is supported. Pairing is by position: align identifiers before the call. Missing or degenerate input fails rather than silently returning a favorable decision. Statistical review still needs to justify independent units, t-model assumptions where applicable, and any multiplicity adjustment for the study.
+
+### Verification of this slice
+
+- On CPython 3.12.16, `python -m pytest -q tests/unit/test_mean_inference.py` passed 23 tests against the installed wheel. This includes 470 generated Hypothesis examples, 3,000 seeded paired-normal boundary trials, analytic gamma/Cauchy references and scaled data fixtures. The Cauchy reference caught a subtraction overflow that originally rounded a nonzero tail probability to zero; the regression passed after scaling before subtraction in that case.
+- `python audit/verify_mean_inference.py` reproduced 400 comparisons against independent statsmodels TOST routines (200 Welch, 200 paired). It compares both component p-values, their maximum, and the equivalence decision. This oracle needs the existing forecasting extra, not a new runtime dependency.
+- Installed-wheel regression comparison: baseline **1,237 passed**, candidate **1,260 passed**. Both skipped the same four checks (two require PyTorch, one live Redis, one a staged installer payload). The initial source-only baseline failed two package-sensitive tests because it lacked installed entry-point metadata and a subprocess could not resolve the relative import path. Both passed immediately when rerun on the baseline wheel, before the complete clean baseline rerun.
+- Ruff, mypy (209 source files), dependency compatibility, and `git diff --check` passed. The repository's lock builder regenerated `locks/dev.lock` byte-for-byte. The developer lock was installed with hash checking; wheel metadata exposes Hypothesis only under the `dev` extra.
+- The initial opt-in `mutmut` 3.10.0 pilot targeted `mean_inference.py`; the current configuration includes the additional Phase 1 statistical modules. An initial targeted run found two missing result-field assertions (alpha and tolerated loss). After adding those assertions and precision fixtures, a fresh run killed all 15 selected mutants. These covered tie counting, contrast direction, precision loss, pooling, the small-sample correction, both t designs, boundary arithmetic, result metadata and strict decision thresholds. This is not a module-wide score: the generator produced 495 candidates; the full campaign, equivalent-mutant adjudication and broader statistical scope remain open. The targeted gate now has its own CI workflow.
+
+To explore an unscored, broader mutation campaign from a disposable Linux/Python 3.12 development environment, install the additional lock using the [Phase 1 verification instructions](PHASE1_EXPERIMENT_INFERENCE.md), then run:
+
+```bash
+python -m mutmut run --max-children 1
+python -m mutmut results --all true
+```
+
+The full command can be slow. Use `python audit/check_phase1_mutations.py` to run the current targeted gate in isolation. These were the original mean-inference targets (IDs are specific to the tool version and source):
+
+```text
+cliffs_delta:18 cliffs_delta:25 hedges_g:2 hedges_g:9 hedges_g:47 hedges_g:70
+_mean_contrast:66 _mean_contrast:92 _studentized_gap:2
+tost_equivalence:65 tost_equivalence:80
+non_inferiority_test:33 non_inferiority_test:40 non_inferiority_test:66 non_inferiority_test:80
+```

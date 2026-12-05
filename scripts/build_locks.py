@@ -16,6 +16,7 @@ Layout:
     locks/everything.lock
     locks/pack-<id>.lock                 one optional pack, installable from inside the app
     locks/dev.lock                       pytest/mypy/ruff (CI + developer machines only)
+    audit/phase1-mutation.lock           optional Linux/Python 3.12 mutation tooling (--only mutation)
 """
 
 from __future__ import annotations
@@ -46,9 +47,14 @@ PYTHON_VERSION = "3.13"
 DEV_REQUIREMENTS: tuple[str, ...] = (
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
+    "hypothesis>=6.0,<7",
     "mypy>=2.4.1",
     "ruff>=0.17.5",
 )
+
+
+MUTATION_REQUIREMENTS = ("mutmut==3.10.0",)
+MUTATION_CONSTRAINTS = ("requirements.lock", "requirements-build.lock", "locks/dev.lock")
 
 
 def _uv() -> str:
@@ -62,7 +68,11 @@ def _uv() -> str:
     return exe
 
 
-def compile_lock(requirements: list[str], target: Path, *, check: bool = False) -> dict[str, object]:
+def compile_lock(
+    requirements: list[str], target: Path, *, check: bool = False,
+    platform: str = PYTHON_PLATFORM, python_version: str = PYTHON_VERSION,
+    constraints: tuple[str, ...] = (),
+) -> dict[str, object]:
     """Compile one requirement set into a hash-pinned lock file."""
     if not requirements:
         return {"target": target.name, "skipped": True}
@@ -81,12 +91,13 @@ def compile_lock(requirements: list[str], target: Path, *, check: bool = False) 
     cmd = [
         _uv(), "pip", "compile", str(req_path),
         "--generate-hashes",
-        "--python-platform", PYTHON_PLATFORM,
-        "--python-version", PYTHON_VERSION,
+        "--python-platform", platform,
+        "--python-version", python_version,
+        *(part for file in constraints for part in ("--constraint", file)),
         "--no-header", "--quiet",
         "-o", str(out_path),
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    result = subprocess.run(cmd, cwd=PROJECT_ROOT, capture_output=True, text=True, check=False)
     req_path.unlink(missing_ok=True)
     if result.returncode != 0:
         out_path.unlink(missing_ok=True)
@@ -112,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     """Generate (or verify) every lock the installer needs."""
     parser = argparse.ArgumentParser(prog="build_locks", description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true", help="Verify committed locks match the pins")
-    parser.add_argument("--only", default=None, help="Comma-separated subset: simple,advanced,everything,dev,pack-<id>")
+    parser.add_argument("--only", default=None, help="Comma-separated subset: simple,advanced,everything,dev,mutation,pack-<id>")
     args = parser.parse_args(argv)
 
     LOCKS_DIR.mkdir(exist_ok=True)
@@ -131,13 +142,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.only:
         wanted = {f"{name.strip()}.lock" for name in args.only.split(",")}
         targets = {k: v for k, v in targets.items() if k in wanted}
+        if "mutation.lock" in wanted:
+            targets["phase1-mutation.lock"] = list(MUTATION_REQUIREMENTS)
         if not targets:
             raise SystemExit(f"nothing matched --only {args.only!r}")
 
-    print(f"compiling {len(targets)} lock file(s) for {PYTHON_PLATFORM}/cp{PYTHON_VERSION.replace('.', '')}")
+    print(f"compiling {len(targets)} lock file(s); default target {PYTHON_PLATFORM}/cp{PYTHON_VERSION.replace('.', '')}")
     summary: list[dict[str, object]] = []
     for name, reqs in targets.items():
-        summary.append(compile_lock(reqs, LOCKS_DIR / name, check=args.check))
+        if name == "phase1-mutation.lock":
+            summary.append(compile_lock(reqs, PROJECT_ROOT / "audit" / name, check=args.check, platform="x86_64-manylinux_2_31",
+                                        python_version="3.12", constraints=MUTATION_CONSTRAINTS))
+        else:
+            summary.append(compile_lock(reqs, LOCKS_DIR / name, check=args.check))
 
     if args.check:
         # A lock is stale when recompiling produces a different digest.

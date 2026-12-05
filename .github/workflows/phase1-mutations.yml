@@ -1,0 +1,58 @@
+name: Phase 1 mutation gate
+
+on:
+  schedule:
+    - cron: '25 7 * * 1'
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/phase1-mutations.yml'
+      - 'audit/check_phase1_mutations.py'
+      - 'audit/phase1-mutation-review.json'
+      - 'src/omniforge/evaluation/**'
+      - 'src/omniforge/experiments/**'
+      - 'tests/conftest.py'
+      - 'tests/unit/test_*inference.py'
+      - 'tests/unit/test_phase1_mutation_gate.py'
+      - 'tests/unit/test_phase1_statistical_properties.py'
+      - 'tests/unit/test_cuped_workbench_ledger.py'
+      - 'scripts/build_locks.py'
+      - 'pyproject.toml'
+      - 'requirements.lock'
+      - 'requirements-build.lock'
+      - 'locks/dev.lock'
+      - 'audit/phase1-mutation.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  selected-mutations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install hash-locked dependencies
+        run: |
+          python -m pip install --require-hashes -r requirements.lock -r requirements-build.lock -r locks/dev.lock -r audit/phase1-mutation.lock
+          python -m pip check
+      - name: Verify gate error handling
+        env:
+          PYTHONPATH: src
+        run: python -m pytest -q tests/unit/test_phase1_mutation_gate.py
+      - name: Verify required kills and reviewed equivalences
+        run: python audit/check_phase1_mutations.py --report phase1-mutations.json
+      - name: Preserve the selected mutation report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: phase1-mutations
+          path: phase1-mutations.json
+          if-no-files-found: error
+          retention-days: 14

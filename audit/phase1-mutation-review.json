@@ -1,0 +1,106 @@
+[
+  {
+    "name": "omniforge.evaluation.bootstrap.x_bca_interval__mutmut_53",
+    "decision": "require_kill",
+    "patch_sha256": "ed763c77aa5b3b47585b1827d4139bde7917dce3a41b3acdfb34dd08e8ed0539",
+    "rationale": "BCa bias correction splits observed-estimate ties equally; subtracting half the ties changes interval endpoints."
+  },
+  {
+    "name": "omniforge.evaluation.bootstrap.x_cluster_bootstrap_interval__mutmut_39",
+    "decision": "require_kill",
+    "patch_sha256": "77acf2d8093b40cd9586897a329e58371978c4c69536438b9c2aac2a44be0ba1",
+    "rationale": "Default sort need not preserve observation order inside a resampled cluster; the statistic can observe that order."
+  },
+  {
+    "name": "omniforge.evaluation.bootstrap.x_cluster_bootstrap_interval__mutmut_70",
+    "decision": "require_kill",
+    "patch_sha256": "5a5a2c3ea69040aa9ac50f9eda2e749a6e53a95654ead3205cbedb360c3e943e",
+    "rationale": "Each replicate must draw as many complete clusters as observed, not a single cluster."
+  },
+  {
+    "name": "omniforge.experiments.design.x_assign_arm__mutmut_12",
+    "decision": "require_kill",
+    "patch_sha256": "42db7166040bbeb0397f7457fe3e1426bcd4308dcd1961fa4f92c8ec6588b663",
+    "rationale": "Adding the residue to the rejection ceiling admits nonuniform HMAC buckets."
+  },
+  {
+    "name": "omniforge.experiments.design.x_assign_arm__mutmut_40",
+    "decision": "equivalent",
+    "patch_sha256": "d3401cf91b9e1e6953437efaa78420f9ee21c70e1c041d31965632a0e8e534f1",
+    "rationale": "Python 3.12+ defaults int.from_bytes byteorder to big; omitting the explicit big argument preserves conversion of the HMAC bytes.",
+    "source_sha256": "56da9686596a94fade83b8c2b9c197ae9eb71d5e2703fb01f5ee160a3d8ae8ea"
+  },
+  {
+    "name": "omniforge.experiments.design.x_assign_arm__mutmut_43",
+    "decision": "require_kill",
+    "patch_sha256": "0fab33230e55e559ecfcb53665e1ea4d58d94984906e6424f9cc3d711ca9449f",
+    "rationale": "The first inadmissible HMAC integer is the ceiling itself; it must not enter the bucket mapping."
+  },
+  {
+    "name": "omniforge.experiments.design.x_assign_arm__mutmut_48",
+    "decision": "require_kill",
+    "patch_sha256": "5c3cbe5f546a0012b7fa51d5d24cc8598481ba92d626d69ee04a0685a90e5b85",
+    "rationale": "Rejection sampling must increment the domain-separation counter for a retry."
+  },
+  {
+    "name": "omniforge.experiments.design.x_assign_arm__mutmut_58",
+    "decision": "require_kill",
+    "patch_sha256": "408f07f0541c24b56c2ce7f22cd8582995b03ae8f6d7a16d077652b231fdb1cf",
+    "rationale": "An integer bucket equal to an arm boundary belongs to the next arm."
+  },
+  {
+    "name": "omniforge.experiments.design.x_sample_ratio_mismatch__mutmut_39",
+    "decision": "require_kill",
+    "patch_sha256": "348d07a570f3cf40616d0705bec370091039aec17ebe25bef95dd68ad17f8158",
+    "rationale": "Exactly five expected assignments is sufficient for the registered Pearson SRM diagnostic."
+  },
+  {
+    "name": "omniforge.experiments.design.x_sample_ratio_mismatch__mutmut_47",
+    "decision": "require_kill",
+    "patch_sha256": "930b6fc1091d89f38916280144373b085404e73085ac72997c4bc0849ddf4e93",
+    "rationale": "Pearson contributions divide squared deviations by the expected count."
+  },
+  {
+    "name": "omniforge.experiments.design.x_sample_ratio_mismatch__mutmut_56",
+    "decision": "equivalent",
+    "patch_sha256": "f41565538a636d677097225d636040db98ff17388d6f945fd8d005e2ab3e0a3d",
+    "rationale": "The two vectors are built from the same validated immutable allocation: one count and one expectation per arm. The strict zip flag cannot affect iteration on this supported input.",
+    "source_sha256": "56da9686596a94fade83b8c2b9c197ae9eb71d5e2703fb01f5ee160a3d8ae8ea"
+  },
+  {
+    "name": "omniforge.experiments.design.x_sample_ratio_mismatch__mutmut_59",
+    "decision": "require_kill",
+    "patch_sha256": "e469ccf40558db3bf6684daffdeafad8a8c8fc1a168492194fac57ccf285fa93",
+    "rationale": "The SRM chi-square reference has number of arms minus one degrees of freedom."
+  },
+  {
+    "name": "omniforge.experiments.design.xǁCupedAdjustmentǁadjust__mutmut_11",
+    "decision": "require_kill",
+    "patch_sha256": "59c05b1760757f3f692e7e3b50f1cff132c3d7bf885ed943a381b9445ea8c1f7",
+    "rationale": "The fitted historical references and experimental IDs must be disjoint."
+  },
+  {
+    "name": "omniforge.experiments.design.xǁCupedAdjustmentǁadjust__mutmut_26",
+    "decision": "require_kill",
+    "patch_sha256": "976925d15549bbfdedfbb7dd2c8747ef3f0bcb3fcb84e63e9063b12515ea47c0",
+    "rationale": "An invalid covariate receipt time or an invalid historical cutoff must independently prevent adjustment."
+  },
+  {
+    "name": "omniforge.experiments.design.xǁCupedAdjustmentǁadjust__mutmut_28",
+    "decision": "require_kill",
+    "patch_sha256": "35fee6b3e76982fa6003cacdb10b0ffd16fb84c7c35a0e7a6d1aa306c182ed39",
+    "rationale": "A covariate measured at assignment does not strictly precede assignment."
+  },
+  {
+    "name": "omniforge.experiments.design.xǁCupedAdjustmentǁadjust__mutmut_29",
+    "decision": "require_kill",
+    "patch_sha256": "0fcf05e2fa2a8e12cfe1efa97b87b364f97679c395c9942fbf95888ada67e576",
+    "rationale": "The historical cohort cutoff must also strictly precede assignment."
+  },
+  {
+    "name": "omniforge.experiments.design.xǁCupedAdjustmentǁadjust__mutmut_53",
+    "decision": "require_kill",
+    "patch_sha256": "59b94f7883f8f1e0ac3144ebc2373d515a2d75172baf5a1c87a32f8f12f5b47d",
+    "rationale": "Subtract, rather than add, the frozen historical slope times the centered covariate."
+  }
+]
