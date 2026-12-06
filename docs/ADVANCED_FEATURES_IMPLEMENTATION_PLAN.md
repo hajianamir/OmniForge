@@ -106,6 +106,73 @@ See [Phase 2 SDK contracts and verification evidence](PHASE2_CAUSAL_TEMPORAL_LEA
   every other remaining Phase 3 ID (B12/B13/B14/B16/B18/B19/B20). A green slice gate is not a
   Phase 3 sign-off.
 
+- **B14 — predict-then-optimize and SDDP: SDK slice delivered and locally verified.** New
+  `omniforge.optimization.predict_then_optimize`. Two claims, kept apart. *Predict-then-optimize*
+  solves a linear decision from predicted coefficients and, given per-coefficient half-widths,
+  also solves the box-worst-case problem, reporting the **price of robustness** as a
+  non-negative number. The box is distribution-free: the robust answer is a guarantee over
+  everything inside the box and says nothing about anything outside it. Which side is pessimistic
+  follows from the objective sign for an *objective* coefficient, but a right-hand-side
+  coefficient's worst side is a modelling statement, so it is an explicit
+  `pessimistic_direction` override (defaulting to "more is better", written down rather than
+  guessed) -- with the consequence that an override can be optimistic, in which case the price
+  of robustness goes *negative* and is reported as such instead of being clamped. *SDDP* runs
+  forward/backward passes over a stage-wise independent scenario tree and reports a **valid
+  lower bound** from the first-stage cut set together with a *sampled* upper-bound estimate and
+  its standard error; the word "optimal" appears nowhere, and `gap` is clamped at zero precisely
+  because the sampled mean can sit below the optimum by a sampling error, so it is a point
+  estimate and not a proof. Four traps were caught by the oracle rather than by the tests:
+  (i) a free `theta` makes the very first forward pass unbounded, so it needs a floor -- and the
+  correct floor is the *box relaxation* of the remaining stages, because assuming `theta >= 0`
+  silently breaks any problem whose costs are negative (a profit written as a cost);
+  (ii) `scipy`'s `ineqlin.marginals` are `d(value)/d(b_ub)` while the link enters as
+  `b(x) = b_ub - A_link x`, so the cut slope is `-A_link' pi` and the wrong sign produces an
+  over-tight bound;
+  (iii) without a link between stages the problem is statistically independent and SDDP's cut
+  machinery is pointless, so `a_link` is a full matrix over the whole previous decision (not an
+  identity on carried state) and its absence is a modelling statement asserted by a test that
+  the extensive form changes;
+  (iv) the extensive form and the planner were cross-checked on a capacity-limited problem where
+  the recourse genuinely reacts to the noise -- an earlier demo where buying early was strictly
+  cheaper in proportion made the recourse degenerate and would have passed while testing nothing.
+  `solve_extensive_form` solves the deterministic equivalent as one LP and is the oracle.
+  **Not claimed:** linear right-hand-side recourse only, stage-wise independent uncertainty, no
+  integers (no SDDiP), no multistage optimality certificate, and no cut sharing that is valid
+  when noise is correlated across stages. Verified locally: 75 slice tests, ruff and mypy clean,
+  full suite at **2345 passed, 10 skipped**.
+
+- **B13 — replayable decision logs: SDK slice delivered and locally verified.** New
+  `omniforge.mlops.decision_log`. The log is an append-only hash chain in which each entry
+  commits to its predecessor's digest, so an in-place edit, a reordering, **and an interior
+  deletion** are each detected at an index with `ChainIntegrityError` -- a plain list of per-row
+  hashes would miss the deletion, which is why the chain is linked rather than merely hashed.
+  Replay digests the context *before* evaluating the rule, so an input mismatch
+  (`ReplayMismatchError` at the input stage) is never reported as a rule mismatch.
+  `what_if` compares two *model predictions* under a changed context and always sets
+  `is_estimate=True`; it never compares an observed outcome with a predicted one, which would be
+  a different and much stronger claim. `ReplayReport` reports chain status and replay counts as
+  **separate** facts and `all_matched` requires both, with a test that breaks the chain while
+  every rule still replays. `rebuild_policy` accepts either a `Policy` or a mapping, which was a
+  real bug the tests caught. **Not claimed:** the chain detects edits within a log file, not
+  wholesale replacement of the file (that needs append-only storage plus external anchoring),
+  and replay is only as faithful as the recorded context digest. Verified locally: 27 slice
+  tests, ruff and mypy clean.
+
+- **B12 — off-policy bandit evaluation: SDK slice delivered and locally verified.** New
+  `omniforge.mlops.bandits`. *Positivity* is enforced rather than assumed: rows with zero
+  propensity are rejected (`PropensityError`) instead of being silently dropped, because
+  dropping them changes the estimand. *Overlap* is reported, not hidden: the Kish effective
+  sample size and the largest importance weight are returned with warnings below ESS 10 and
+  above weight 50, and `OverlapInsufficientError` is raised under `min_effective_sample_size`.
+  IPS, SNIPS, DM, and DR are each returned together with the `ASSUMPTIONS` that justify them.
+  The asserted non-claims are the substance of the slice: a DM estimate built on a constant
+  reward model **cannot** recover the truth, SNIPS is biased at small samples (a warning is
+  raised), and DR cannot tell the caller which of its two assumptions holds. Standard errors are
+  naive i.i.d. and the horizon is a single decision. Verified locally: 39 slice tests, ruff and
+  mypy clean. A test-oracle trap worth recording: with `epsilon`-greedy exploration the mass is
+  `epsilon/n` per arm, so the calibrated "large weight" case needed `epsilon = 0.03` over 3000
+  rows to reach a weight of exactly 100.
+
 - **B19 — reproducibility and replay: SDK slice delivered and locally verified.** New
   `omniforge.semantics.replay` module. The claim is deliberately narrow: a recorded run
   re-executes to the same result digest **iff** the replaying process presents the same
