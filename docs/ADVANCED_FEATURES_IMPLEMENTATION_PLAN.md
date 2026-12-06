@@ -139,7 +139,10 @@ See [Phase 2 SDK contracts and verification evidence](PHASE2_CAUSAL_TEMPORAL_LEA
   **Not claimed:** linear right-hand-side recourse only, stage-wise independent uncertainty, no
   integers (no SDDiP), no multistage optimality certificate, and no cut sharing that is valid
   when noise is correlated across stages. Verified locally: 75 slice tests, ruff and mypy clean,
-  full suite at **2345 passed, 10 skipped**.
+  full suite at **2345 passed, 10 skipped**; all 13 hosted checks (both interpreter lanes, Redis
+  integration, Docker registry persistence on amd64 and arm64, e2e, installer, lock verification,
+  latency budget, optional backends, mutations, skill staleness) succeed on `f0e933b`. B12 and
+  B13 ride the same commit and the same hosted run.
 
 - **B13 — replayable decision logs: SDK slice delivered and locally verified.** New
   `omniforge.mlops.decision_log`. The log is an append-only hash chain in which each entry
