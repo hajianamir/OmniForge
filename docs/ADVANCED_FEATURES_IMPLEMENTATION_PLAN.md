@@ -47,6 +47,19 @@ See [Phase 2 SDK contracts and verification evidence](PHASE2_CAUSAL_TEMPORAL_LEA
 | B12, B13, B14 | Contextual bandits and off-policy evaluation; replayable decision logs and what-if; predict-then-optimize and SDDP. | Require logged propensities and overlap; simulator regret/variance checks, deterministic decision reconstruction, small SDDP instances versus extensive-form solutions, feasibility and non-anticipativity. |
 | B15, B16, B18, B19, B20 | DP and k-anonymity as distinct release mechanisms; SR 11-7 workflow; C2PA manifests; reproducibility/replay; fairness drift monitoring. | Privacy unit, bounded sensitivity and composition ledger; equivalence-class checks; separation of duties and immutable decisions; external C2PA verifier; bit-exact replay only on a pinned supported execution envelope with mismatch detection; delayed-label and small-group fairness alarm tests. |
 
+### Phase 3 progress
+
+- **B15 — privacy releases: SDK slice delivered and locally verified.** `omniforge.privacy`
+  adds `epsilon`-DP Laplace and `(epsilon, delta)`-DP analytic Gaussian mechanisms over an
+  explicit bounded-replacement privacy unit, a fail-closed sequential `PrivacyBudgetLedger`,
+  and `k`-anonymity as a separate, non-DP generalization-and-suppression mechanism. See
+  [Phase 3 privacy-release contracts](PHASE3_PRIVACY_RELEASES.md). Verified locally at
+  CPython 3.12.12 with a live Redis: full suite **1923 passed, 10 skipped**, ruff and mypy
+  clean, and the slice passes from the installed wheel. **Still open for sign-off:** durable
+  or distributed budget accounting and any advanced-composition accountant (neither is
+  implemented), side-channel resistance, Workbench routes, deployment configuration, and
+  all other B15-adjacent Phase 3 IDs. No hosted Phase 3 gate has been run.
+
 ## Phase 4 — Copilot, distributed work, and collaboration
 
 | IDs | Delivery | Independent verification gate |

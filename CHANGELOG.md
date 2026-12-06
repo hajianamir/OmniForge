@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **Phase 3 B15 — privacy releases (SDK):** new `omniforge.privacy` package adds `epsilon`-DP Laplace and `(epsilon, delta)`-DP analytic Gaussian mechanisms over an explicit bounded-replacement privacy unit, a fail-closed sequential `PrivacyBudgetLedger`, and `k`-anonymity as a separate generalization-and-suppression mechanism. No Workbench routes or durable budget store are included. See `docs/PHASE3_PRIVACY_RELEASES.md`.
 - Mann–Whitney reports the full-sample Hodges–Lehmann shift and two-sided Moses normal-rank interval, without subsampling. U and its p-value are unchanged for finite inputs.
 - SDK adaptive-window drift detection uses an ADWIN2-style variance-sensitive cutoff. Both sides of a candidate cut now require `min_window_length` observations. Unbounded-stream alarms are heuristic; this is not a change to the production API drift monitor.
 - Causal results disclose propensity clipping and unadjusted matching uncertainty. Refutation tolerances are now in outcome units, with an uncertainty-based floor; checks remain heuristic.
