@@ -132,6 +132,27 @@ See [Phase 2 SDK contracts and verification evidence](PHASE2_CAUSAL_TEMPORAL_LEA
   is a signal to investigate, not evidence of harm; and the thresholds are recorded policy
   choices, not statistical constants. Verified locally: 31 slice tests, ruff and mypy clean.
 
+- **B16 — SR 11-7 model risk workflow: SDK slice delivered and locally verified.** New
+  `omniforge.mlops.model_risk` module implementing the workflow *and its controls*: it records
+  who asserted what on which evidence and refuses careless assertions. *Separation of duties*
+  is enforced on three invariants (validator != developer, approver != developer,
+  approver != validator), and a validation cannot relabel the inventory's developer to
+  manufacture independence. *Effective challenge* is enforced structurally: a finding, closure,
+  rejection, or validation narrative must carry a substantive rationale after whitespace
+  normalisation, so `"LGTM"` is rejected. *Findings block approval*: any open HIGH/CRITICAL
+  finding, a rejected validation, or a never-validated model raises `OpenFindingError`; low and
+  medium findings do not block but remain on the record. *Decisions are tamper-evident*: every
+  entry commits to its predecessor's digest, and `verify()` reports the first broken link, so an
+  in-place edit or a reordering is detected. *Review currency*: validations expire per tier via
+  an injectable review-period function, and `stale_validations()` lists overdue models, most
+  overdue first, with never-validated models always included. A new failing validation revokes
+  a prior approval rather than letting it coast. **Not claimed:** the module does not judge
+  conceptual soundness, performance, or data quality — those remain human sign-offs — and it
+  does not authenticate principals, so it is an authorisation policy layer, not an identity
+  system. The hash chain detects edits within a ledger file, not wholesale replacement of the
+  file; that needs append-only storage plus external anchoring. Verified locally: 48 slice
+  tests, ruff and mypy clean, and the full suite at **2173 passed, 10 skipped**.
+
 ## Phase 4 — Copilot, distributed work, and collaboration
 
 | IDs | Delivery | Independent verification gate |
