@@ -3,8 +3,8 @@
 This page covers one Phase 3 slice of the [plan](ADVANCED_FEATURES_IMPLEMENTATION_PLAN.md#phase-3--governed-data-and-operational-decisions):
 **B15, privacy releases**. It records the SDK contract, the guarantees each mechanism
 actually provides, what was verified locally, and — importantly — what is **not** claimed.
-It does not close the other Phase 3 slices (B5/B10/B21/B22, B12/B13/B14, B16/B18/B19/B20),
-and it is not a hosted CI result or a release sign-off.
+It does not close the other Phase 3 slices (B5/B10/B21/B22, B12/B13/B14, B16/B18/B19/B20).
+Hosted CI for this slice is recorded below; that is a gate result, not a release sign-off.
 
 ## The separation this slice exists to enforce
 
@@ -93,6 +93,21 @@ verification, not a hosted CI run.
 | Live Redis lane (`test_redis_rate_limit.py`) | 1 passed |
 | Wheel contents | `omniforge/privacy/{__init__,differential_privacy,k_anonymity}.py` present |
 | Wheel SHA-256 (this run) | `025c3b0ec1835be976aa3b7880291102979388b72cda79553c78c5ae9a6780c6` |
+
+### Hosted verification
+
+The commit that introduced this slice ran **all 13 hosted checks green**:
+`quality-and-tests` (Python 3.12 in 15m42s and 3.13 in 15m04s), `redis-integration`
+(3.12 and 3.13), `phase2-optional-backends`, `e2e`, `selected-mutations`, `lock-verify`,
+`build-installer`, `docker-registry-persistence` (amd64 and arm64), `latency-budget`, and
+`skill-staleness`. The local full-suite count above was reproduced by the hosted
+`quality-and-tests` lane, which installs the base, build and developer locks with
+`--require-hashes` and runs the same commands, so this is no longer only a local result.
+
+These checks establish that the slice installs, lints, type-checks, and passes the Python,
+browser, Redis, and packaging lanes on the hosted runners. They do **not** constitute an
+independent review of the sensitivity bounds or of the composition claim, and they say
+nothing about a deployed privacy service.
 
 The 10 skips in the live-Redis run are pre-existing and unrelated to this slice:
 2 PyTorch (`test_studio08_forecast_contract`, `test_phase2_remaining_contracts`),

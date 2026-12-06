@@ -55,10 +55,13 @@ See [Phase 2 SDK contracts and verification evidence](PHASE2_CAUSAL_TEMPORAL_LEA
   and `k`-anonymity as a separate, non-DP generalization-and-suppression mechanism. See
   [Phase 3 privacy-release contracts](PHASE3_PRIVACY_RELEASES.md). Verified locally at
   CPython 3.12.12 with a live Redis: full suite **1923 passed, 10 skipped**, ruff and mypy
-  clean, and the slice passes from the installed wheel. **Still open for sign-off:** durable
-  or distributed budget accounting and any advanced-composition accountant (neither is
-  implemented), side-channel resistance, Workbench routes, deployment configuration, and
-  all other B15-adjacent Phase 3 IDs. No hosted Phase 3 gate has been run.
+  clean, and the slice passes from the installed wheel. The slice's own commit passed all 13
+  hosted checks (`quality-and-tests` on 3.12 and 3.13, both Redis lanes, optional backends,
+  e2e, mutations, locks, installer, Docker, latency, skill staleness). **Still open for
+  sign-off:** durable or distributed budget accounting and any advanced-composition
+  accountant (neither is implemented), independent review of the sensitivity bounds,
+  side-channel resistance, Workbench routes, deployment configuration, and all other
+  B15-adjacent Phase 3 IDs. A green slice gate is not a Phase 3 sign-off.
 
 ## Phase 4 — Copilot, distributed work, and collaboration
 
