@@ -9,6 +9,16 @@ from omniforge.automl.backends import (
     MultiLayerStackingAutoML,
     probe_automl_backends,
 )
+from omniforge.automl.fidelity import (
+    Choice,
+    Fidelity,
+    FidelityBracket,
+    FidelityJob,
+    FidelityRecord,
+    FloatRange,
+    MultiFidelityScheduler,
+    hyperband_brackets,
+)
 from omniforge.automl.nas import NeuralArchitectureSearcher
 from omniforge.automl.optimizer import HPOResult, HyperparameterOptimizer
 from omniforge.automl.pipeline_search import AutoMLPipelineSearch, AutoMLResult
@@ -17,6 +27,12 @@ __all__ = [
     "AutoMLBackendHub",
     "AutoMLPipelineSearch",
     "AutoMLResult",
+    "Choice",
+    "Fidelity",
+    "FidelityBracket",
+    "FidelityJob",
+    "FidelityRecord",
+    "FloatRange",
     "GeneticPipelineAutoML",
     "HPOResult",
     "HyperparameterOptimizer",
@@ -24,6 +40,8 @@ __all__ = [
     "MetaLearningBayesianAutoML",  # deprecated alias
     "MultiBackendAutoMLResult",
     "MultiLayerStackingAutoML",
+    "MultiFidelityScheduler",
     "NeuralArchitectureSearcher",
+    "hyperband_brackets",
     "probe_automl_backends",
 ]

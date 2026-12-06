@@ -1,0 +1,5 @@
+# Optional Phase 2 SDK backends for the Linux verification lane.
+causal-learn==0.1.4.8
+econml==0.17.1
+pacmap==0.9.1
+umap-learn==0.6.0

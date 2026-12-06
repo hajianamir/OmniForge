@@ -75,6 +75,29 @@ jobs:
       - name: Smoke-import the locked dependency set
         run: |
           python -c "import omniforge, fastapi, pandas, sklearn, numpy, duckdb, cryptography, pydantic; print('requirements.lock installs and imports cleanly')"
+  phase2-optional-backends:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      NUMBA_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install hash-locked dependencies and release wheel
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r requirements.lock -r requirements-build.lock -r locks/dev.lock -r audit/phase2-backends.lock
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/omniforge-phase2 .
+          python -m pip install --no-deps /tmp/omniforge-phase2/*.whl
+          python -m pip check
+      - name: Require every real backend and verify mathematical and data-flow contracts
+        run: |
+          python -I -c 'from causallearn.search.ScoreBased.GES import ges; from econml.grf import CausalForest; from pacmap import PaCMAP; from umap import UMAP'
+          python -I audit/verify_phase2_optional_backends.py
+          python -m pytest -q tests/unit/test_causal_discovery.py tests/unit/test_honest_causal_forest.py tests/unit/test_manifold_projection.py tests/unit/test_fidelity_scheduling.py tests/unit/test_incremental_labeling.py
   redis-integration:
     runs-on: ubuntu-latest
     strategy:
