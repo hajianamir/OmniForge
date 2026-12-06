@@ -240,8 +240,9 @@ markers = [
 [tool.mutmut]
 # Bound each mutant, leaving headroom for fork and pytest startup on shared CI runners.
 timeout_constant = 2.0
-source_paths = ["src"]
+source_paths = ["src", "scripts/experiment_ledger_recovery.py"]
 only_mutate = [
+    "scripts/experiment_ledger_recovery.py",
     "src/omniforge/api/studios/heldout_auc.py",
     "src/omniforge/api/studios/study_inputs.py",
     "src/omniforge/evaluation/bayesian_experiment.py",
@@ -255,9 +256,15 @@ only_mutate = [
     "src/omniforge/experiments/ledger.py",
     "src/omniforge/experiments/monitoring.py",
 ]
+# CLI isolation tests run uninstrumented: `python -I -S` cannot load mutmut's trampoline.
+pytest_add_cli_args = [
+    "-k",
+    "not test_receipt_cli_is_standalone_and_does_not_inspect_keys and not test_standalone_cuped_verify_preserves_incomplete_cohorts",
+]
 pytest_add_cli_args_test_selection = [
     "tests/unit/test_cuped_workbench_ledger.py",
     "tests/unit/test_experiment_inference.py",
+    "tests/unit/test_experiment_ledger_recovery.py",
     "tests/unit/test_mean_inference.py",
     "tests/unit/test_resampling_inference.py",
     "tests/unit/test_phase1_statistical_properties.py",

@@ -1,4 +1,4 @@
-"""Require selected statistical mutants to be killed and audit reviewed equivalences.
+"""Require selected Phase 1 mutants to be killed and audit reviewed equivalences.
 
 Install the optional hash-locked mutation requirements alongside the normal
 repository locks. This is not an exhaustive mutation-score campaign.
@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
@@ -24,13 +25,19 @@ from typing import Literal, TypedDict
 
 _MUTMUT_VERSION = "3.10.0"
 _MANIFEST = Path("audit/phase1-mutation-review.json")
-_ID = re.compile(r"omniforge\.(?:(?:evaluation|experiments)\.[a-z_]+|api\.studios\.(?:heldout_auc|study_inputs))\.x[\wǁ]+__mutmut_[1-9][0-9]*")
+_RECOVERY_SOURCE = Path("scripts/experiment_ledger_recovery.py")
+_ARTIFACT = "phase1-mutations"
+_EVIDENCE_TITLE = "Phase 1 mutation evidence"
+_ID = re.compile(
+    r"(?:omniforge\.(?:(?:evaluation|experiments)\.[a-z_]+|api\.studios\.(?:heldout_auc|study_inputs))"
+    r"|scripts\.experiment_ledger_recovery)\.x[\wǁ]+__mutmut_[1-9][0-9]*"
+)
 _TEST_PATH = re.compile(r"tests/unit/test_[a-z_0-9]+\.py")
 _EXPECTED_RESULTS = frozenset({"killed", "survived", "timeout", "no tests", "not checked", "suspicious", "skipped",
                                "caught by type check", "check was interrupted by user"})
 # Separate from the evidence manifest so dropping a reviewed row or changing
 # its verdict cannot silently shrink or weaken the campaign.
-_PANEL_SHA256 = "db1416132538daa79b9990971051029a296a2c786126a45be2831f5011dd03cb"
+_PANEL_SHA256 = "af9038c3db5964d2f15c0da16693e4f611c4603d2cbc8e37d70dec8a87b42cdb"
 _PATCH_FORMAT = "mutmut-function-context-v1"
 _HUNK = re.compile(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@")
 
@@ -106,6 +113,8 @@ def _load_reviews(root: Path) -> tuple[Review, ...]:
 
 def _review_source(name: str) -> str:
     module, _, _ = name.rpartition(".")
+    if module == "scripts.experiment_ledger_recovery":
+        return _RECOVERY_SOURCE.as_posix()
     return f"src/{module.replace('.', '/')}.py"
 
 
@@ -208,6 +217,8 @@ def _campaign(root: Path, names: tuple[str, ...]) -> tuple[dict[str, str], dict[
         isolated = Path(workspace)
         env = _isolated_env(isolated)
         shutil.copytree(root / "src", isolated / "src", ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
+        (isolated / _RECOVERY_SOURCE.parent).mkdir()
+        shutil.copy2(root / _RECOVERY_SOURCE, isolated / _RECOVERY_SOURCE)
         shutil.copy2(root / "pyproject.toml", isolated / "pyproject.toml")
         (isolated / "tests" / "unit").mkdir(parents=True)
         shutil.copy2(root / "tests" / "conftest.py", isolated / "tests" / "conftest.py")
@@ -226,10 +237,55 @@ def _campaign(root: Path, names: tuple[str, ...]) -> tuple[dict[str, str], dict[
         return statuses, digests
 
 
+_SUMMARY_VERDICTS = _EXPECTED_RESULTS | {
+    "equivalent", "equivalence_conflict", "invalid result", "missing", "not verified", "patch_mismatch", "patch_missing",
+}
+
+
+def _publish_github_evidence(summary: Path, report: GateReport, payload: bytes) -> None:
+    """Expose bounded evidence without including campaign diagnostics in runner commands."""
+    reviews = report["reviews"]
+    counts = Counter(r["verdict"] if r["verdict"] in _SUMMARY_VERDICTS else "unrecognized" for r in reviews.values())
+    killed = sum(reviews[name]["verdict"] == "killed" for name in report["targets"])
+    equivalents = sum(r["decision"] == "equivalent" for r in reviews.values())
+    campaign_error = "yes" if report["error"] is not None else "no"
+    result = "passed" if report["passed"] else "failed"
+    digest = sha256(payload).hexdigest()
+    lines = [
+        "", f"## {_EVIDENCE_TITLE}", "",
+        f"- Gate: **{result}** (report schema {report['schema_version']})",
+        f"- Required mutants killed: **{killed}/{len(report['targets'])}**",
+        f"- Reviewed equivalents confirmed: **{counts['equivalent']}/{equivalents}**",
+        f"- Campaign error: **{campaign_error}**",
+        f"- Panel inventory SHA-256: `{_PANEL_SHA256}`",
+        f"- JSON report SHA-256: `{digest}` (artifact: `{_ARTIFACT}`)", "",
+        "This is a selected panel, not an overall mutation score. Inspect the JSON report for individual patch evidence and diagnostics.", "",
+    ]
+    if counts:
+        lines.extend(["| Reviewed verdict | Count |", "| --- | ---: |"])
+        lines.extend(f"| `{verdict}` | {count} |" for verdict, count in sorted(counts.items()))
+        lines.append("")
+    with summary.open("a", encoding="utf-8") as stream:
+        stream.write("\n".join(lines) + "\n")
+    # All free-form failure messages remain in the JSON, not in a workflow command.
+    level = "notice" if report["passed"] else "error"
+    print(f"::{level} file=audit/check_phase1_mutations.py,line=1,title={_EVIDENCE_TITLE}::"
+          f"result={result} schema={report['schema_version']} required_killed={killed}/{len(report['targets'])} "
+          f"equivalents_confirmed={counts['equivalent']}/{equivalents} campaign_error={campaign_error} "
+          f"panel_sha256={_PANEL_SHA256} report_sha256={digest} artifact={_ARTIFACT}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--report", type=Path, help="Write a versioned JSON report, including failures.")
+    parser.add_argument("--github-summary", type=Path, help="Append GitHub job evidence and emit a check annotation; requires --report.")
     args = parser.parse_args(argv)
+    if args.github_summary is not None:
+        if args.report is None:
+            parser.error("--github-summary requires --report")
+        if (args.report.resolve() == args.github_summary.resolve()
+                or (args.report.exists() and args.github_summary.exists() and args.report.samefile(args.github_summary))):
+            parser.error("The JSON report and GitHub summary must be distinct files.")
     root = Path(__file__).resolve().parents[1]
     required: tuple[str, ...] = ()
     error = None
@@ -258,11 +314,19 @@ def main(argv: list[str] | None = None) -> int:
     equivalent = sum(item["verdict"] == "equivalent" for item in review_results.values())
     expected_equivalent = sum(review.decision == "equivalent" for review in reviews)
     passed = error is None and bool(targets) and killed == len(targets) and equivalent == expected_equivalent
+    evidence_written = True
     if args.report is not None:
         report: GateReport = {"schema_version": 3, "tool": "mutmut", "tool_version": _MUTMUT_VERSION,
                               "scope": "phase1-selected", "patch_format": _PATCH_FORMAT, "passed": passed, "error": error, "targets": targets,
                               "reviews": review_results}
-        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        payload = (json.dumps(report, indent=2) + "\n").encode("utf-8")
+        args.report.write_bytes(payload)
+        if args.github_summary is not None:
+            try:
+                _publish_github_evidence(args.github_summary, report, payload)
+            except OSError:
+                evidence_written = False
+                print("Could not append GitHub job evidence; the JSON report is still available.", file=sys.stderr)
     for name, status in targets.items():
         verdict = review_results[name]["verdict"]
         print(f"{name}: {status}" if status == verdict else f"{name}: {status} ({verdict})")
@@ -271,8 +335,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name}: {item['tool_status']} ({item['verdict']}; excluded from kill tally)")
     print(f"{killed}/{len(targets)} required Phase 1 mutants killed; {equivalent}/{expected_equivalent} reviewed equivalents confirmed.")
     if error is not None:
-        print(error, file=sys.stderr)
-    return 0 if passed else 1
+        message = error if args.github_summary is None else "Mutation campaign did not complete; inspect the JSON report for diagnostics."
+        print(message, file=sys.stderr)
+    return 0 if passed and evidence_written else 1
 
 
 if __name__ == "__main__":

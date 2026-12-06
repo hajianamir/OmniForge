@@ -660,5 +660,83 @@
     "decision": "require_kill",
     "patch_sha256": "18d2c96b158c4797923b3b10c07f5044233bb419aaf2e06e8c2ee15694259346",
     "rationale": "An exactly complete fixed CUPED horizon must release the validated rows instead of remaining unavailable."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__snapshot_digest__mutmut_10",
+    "decision": "require_kill",
+    "patch_sha256": "2e5940f25db8cee32a61f9cb00d0ceaf851cc9a63e4334d0e71ae048b2eee819",
+    "rationale": "Inverting digest equality must not accept bytes that disagree with the protected expected digest."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__canonical_receipt_time__mutmut_8",
+    "decision": "require_kill",
+    "patch_sha256": "d59e76e50bdfb7cbeb908755a5b809a4a383ffdf6417349fee5e5db0eb79607b",
+    "rationale": "Being timezone-aware is not enough; validate the canonical UTC representation independently."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_receipts__mutmut_68",
+    "decision": "require_kill",
+    "patch_sha256": "f7cc3e201e4756e107f8b7f065b963dd8885f30a26be778a616e5ce5814ee389",
+    "rationale": "An outcome must be linked to an earlier assignment in the same arm; neither defect excuses the other."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_receipts__mutmut_86",
+    "decision": "require_kill",
+    "patch_sha256": "2378043471dbbd08a82745503e6bef9238b8aa2e297840fb88eeaf46d3eaa23d",
+    "rationale": "Same-clock outcomes are valid when their receipt sequence follows the assignment."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_cuped__mutmut_73",
+    "decision": "require_kill",
+    "patch_sha256": "c8e37f43a455ee9ee5533ba84c61e2ed66ff022846171548822b6cabebf75f24",
+    "rationale": "The cap on stored pre-treatment captures must reject the first excess capture."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_cuped__mutmut_99",
+    "decision": "require_kill",
+    "patch_sha256": "f110be5813b6e5be278d16d8b771c5972fcd1c348bf4babef2a68986e04335e9",
+    "rationale": "Having a valid prior covariate does not excuse exceeding the registered CUPED enrollment horizon."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_cuped__mutmut_102",
+    "decision": "require_kill",
+    "patch_sha256": "2f3e1f1ee3da44cfc870e2e7cc61cb9c0aa33ed8d611c3aaca96d70d5a553e5f",
+    "rationale": "A capture at the assignment instant does not qualify as pre-treatment evidence."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_monitoring_plan__mutmut_25",
+    "decision": "require_kill",
+    "patch_sha256": "81f8663111b352aaa8de033e49980ff3b6722c52c5b1aee4d075143c59c4b378",
+    "rationale": "Invalid alpha is independently sufficient to reject a monitoring registration."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_monitoring_plan__mutmut_27",
+    "decision": "require_kill",
+    "patch_sha256": "9c5e88a50d3c5193d9f3e4c972b379cc5ab286fc860e9604556890ca2f63d061",
+    "rationale": "A well-typed trial cap must not excuse an arm missing from the registered allocation."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_monitoring_plan__mutmut_37",
+    "decision": "require_kill",
+    "patch_sha256": "66cc7b90bca93a6f0a193131b3a9dd0f5cedf04f7cbdb6f7d1d67c88c25d5702",
+    "rationale": "The first trial above the monitoring cap must be rejected at registration."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_monitoring_plan__mutmut_61",
+    "decision": "require_kill",
+    "patch_sha256": "b42aaa98c5ae7709f17660bbb220495ab4c0d0c6ee441ae1b603e6410caf4961",
+    "rationale": "Identical SPRT hypotheses and invalid alternative probabilities each independently invalidate a plan."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x_verify_ledger_snapshot__mutmut_1",
+    "decision": "require_kill",
+    "patch_sha256": "aa2cc7cb17838934ee8dadc7eb7f8cde5b518e76f5644ef8dc010dfbc303a16c",
+    "rationale": "Verification must preserve the structural-only default for legacy archives."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x_transfer_ledger__mutmut_2",
+    "decision": "require_kill",
+    "patch_sha256": "902e43b922f3c06ee61f4aa2181c3a97f4afcc345cb790f33d7dcf193391bc54",
+    "rationale": "Restore must preserve the structural-only default unless receipt checks are explicitly requested."
   }
 ]

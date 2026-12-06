@@ -33,6 +33,8 @@ on:
       - 'tests/unit/test_phase1_study_cohort.py'
       - 'tests/unit/test_phase1_experiment_receipts.py'
       - 'tests/unit/test_cuped_workbench_ledger.py'
+      - 'tests/unit/test_experiment_ledger_recovery.py'
+      - 'scripts/experiment_ledger_recovery.py'
       - 'scripts/build_locks.py'
       - 'pyproject.toml'
       - 'requirements.lock'
@@ -63,7 +65,7 @@ jobs:
           PYTHONPATH: src
         run: python -m pytest -q tests/unit/test_phase1_mutation_gate.py
       - name: Verify required kills and reviewed equivalences
-        run: python audit/check_phase1_mutations.py --report phase1-mutations.json
+        run: python audit/check_phase1_mutations.py --report phase1-mutations.json --github-summary "$GITHUB_STEP_SUMMARY"
       - name: Preserve the selected mutation report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v6

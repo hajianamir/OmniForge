@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from hashlib import sha256
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 
@@ -17,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_selected_manifest_has_unique_pinned_ids_and_explicit_test_paths() -> None:
     reviews = gate._load_reviews(ROOT)
     names = tuple(r.name for r in reviews)
-    assert len(names) == len(set(names)) == 110
+    assert len(names) == len(set(names)) == 123
+    assert sum(name.startswith("scripts.experiment_ledger_recovery.") for name in names) == 13
     assert sum(name.startswith("omniforge.experiments.cuped.") for name in names) == 10
     assert sum(r.decision == "equivalent" for r in reviews) == 2
     assert sum(name.startswith("omniforge.api.studios.heldout_auc.") for name in names) == 8
@@ -35,6 +37,7 @@ def test_selected_manifest_has_unique_pinned_ids_and_explicit_test_paths() -> No
     assert "tests/unit/test_phase1_heldout_provenance.py" in gate._test_paths(ROOT)
     assert "tests/unit/test_phase1_study_cohort.py" in gate._test_paths(ROOT)
     assert "tests/unit/test_phase1_experiment_receipts.py" in gate._test_paths(ROOT)
+    assert "tests/unit/test_experiment_ledger_recovery.py" in gate._test_paths(ROOT)
     assert all((ROOT / path).is_file() for path in gate._test_paths(ROOT))
     gate._check_equivalence_context(ROOT, reviews)
 
@@ -123,7 +126,7 @@ def test_required_mutant_status_controls_report_and_exit_code(tmp_path: Path, mo
     assert data["schema_version"] == 3 and data["tool_version"] == "3.10.0" and data["scope"] == "phase1-selected"
     assert data["patch_format"] == "mutmut-function-context-v1"
     assert data["passed"] is success and data["error"] is None
-    assert len(data["targets"]) == 108 and not equivalent.intersection(data["targets"])
+    assert len(data["targets"]) == 121 and not equivalent.intersection(data["targets"])
     assert data["targets"][selected.name] == special_status and data["reviews"][selected.name]["verdict"] == special_status
     assert all(data["reviews"][name]["verdict"] == "equivalent" for name in equivalent)
 
@@ -181,7 +184,7 @@ def test_child_does_not_inherit_source_overrides_or_shared_workbench_storage(tmp
     assert env["OMNIFORGE_KEY_DIR"] == str(tmp_path / "keys")
 
 
-@pytest.mark.parametrize("change", ["legacy-deletion", "cuped-deletion", "sequential-deletion", "bayesian-deletion", "holdout-deletion", "cohort-deletion", "receipt-deletion", "same-size-substitution"])
+@pytest.mark.parametrize("change", ["legacy-deletion", "cuped-deletion", "sequential-deletion", "bayesian-deletion", "holdout-deletion", "cohort-deletion", "receipt-deletion", "recovery-deletion", "same-size-substitution"])
 def test_cannot_drop_reviewed_panel_members_and_report_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
@@ -204,6 +207,8 @@ def test_cannot_drop_reviewed_panel_members_and_report_success(
             index = next(i for i, record in enumerate(records) if ".study_inputs." in record["name"])
         elif change == "receipt-deletion":
             index = next(i for i, record in enumerate(records) if "ǁsummary_snapshot__" in record["name"])
+        elif change == "recovery-deletion":
+            index = next(i for i, record in enumerate(records) if record["name"].startswith("scripts.experiment_ledger_recovery."))
         records.pop(index)
     file.write_text(json.dumps(records), encoding="utf-8")
     monkeypatch.setattr(gate, "__file__", str(tmp_path / "audit/check_phase1_mutations.py"))
@@ -239,3 +244,120 @@ def test_kill_without_matching_patch_fails_even_for_a_former_legacy_target(
     data = json.loads(report.read_text(encoding="utf-8"))
     assert data["targets"][name] == "killed" and data["reviews"][name]["verdict"] == verdict
     assert not data["passed"]
+
+
+def test_recovery_patch_cannot_claim_a_different_source_file() -> None:
+    name = "scripts.experiment_ledger_recovery.x__snapshot_digest__mutmut_10"
+    path = "scripts/experiment_ledger_recovery.py"
+    patch = f"# {name}: killed\n--- {path}\n+++ {path}\n@@ -4 +4 @@\n-    old\n+    new\n"
+    assert len(gate._patch_digest(patch, name, "killed")) == 64
+    with pytest.raises(ValueError, match="Unexpected patch source"):
+        gate._patch_digest(patch.replace(path, f"src/{path}"), name, "killed")
+    assert gate._ID.fullmatch(name)
+    assert gate._ID.fullmatch("scripts.unreviewed.x_target__mutmut_1") is None
+
+
+@pytest.mark.parametrize("outcome", ["passed", "timeout", "patch_mismatch", "setup_error"])
+def test_hosted_gate_evidence_matches_report_without_exposing_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], outcome: str,
+) -> None:
+    report = tmp_path / "phase1-mutations.json"
+    summary = tmp_path / "step-summary"
+    summary.write_text("Existing job summary\n", encoding="utf-8")
+    reviews = gate._load_reviews(ROOT)
+    required = next(r.name for r in reviews if r.decision == "require_kill")
+    diagnostic = "raw campaign detail\n::notice::this is not an evidence annotation"
+
+    def campaign(_root: Path, _names: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
+        if outcome == "setup_error":
+            raise ValueError(diagnostic)
+        statuses = {r.name: "survived" if r.decision == "equivalent" else "killed" for r in reviews}
+        digests = {r.name: r.patch_sha256 for r in reviews}
+        if outcome == "timeout":
+            statuses[required] = "timeout"
+            digests.pop(required)
+        if outcome == "patch_mismatch":
+            digests[required] = "0" * 64
+        return statuses, digests
+
+    monkeypatch.setattr(gate, "_campaign", campaign)
+    assert gate.main(["--report", str(report), "--github-summary", str(summary)]) == (0 if outcome == "passed" else 1)
+    payload = report.read_bytes()
+    digest = sha256(payload).hexdigest()
+    assert json.loads(payload)["passed"] is (outcome == "passed")
+    contents = summary.read_text(encoding="utf-8")
+    assert contents.startswith("Existing job summary\n\n## Phase 1 mutation evidence\n")
+    assert digest in contents and gate._PANEL_SHA256 in contents
+    assert "phase1-mutations" in contents and diagnostic not in contents
+    assert "not an overall mutation score" in contents
+    result = capsys.readouterr()
+    annotations = [line for line in result.out.splitlines() if line.startswith("::")]
+    assert len(annotations) == 1
+    annotation = annotations[0]
+    level = "notice" if outcome == "passed" else "error"
+    assert annotation.startswith(f"::{level} file=audit/check_phase1_mutations.py,line=1,title=Phase 1 mutation evidence::")
+    assert digest in annotation and gate._PANEL_SHA256 in annotation
+    expected_killed = 121 if outcome == "passed" else 0 if outcome == "setup_error" else 120
+    expected_equivalent = 0 if outcome == "setup_error" else 2
+    assert f"required_killed={expected_killed}/121" in annotation
+    assert f"equivalents_confirmed={expected_equivalent}/2" in annotation
+    assert f"campaign_error={'yes' if outcome == 'setup_error' else 'no'}" in annotation
+    if outcome == "setup_error":
+        assert diagnostic not in result.err
+        assert json.loads(payload)["error"] == diagnostic
+        assert "not verified" in contents
+    if outcome in ("timeout", "patch_mismatch"):
+        assert f"| `{outcome}` | 1 |" in contents
+
+
+@pytest.mark.parametrize("kind", ["missing-report", "same-path", "hardlink"])
+def test_hosted_evidence_rejects_missing_or_shared_output_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str,
+) -> None:
+    def unexpected(*_args: object) -> None:
+        pytest.fail("An invalid output configuration must not start the campaign")
+
+    monkeypatch.setattr(gate, "_campaign", unexpected)
+    report = tmp_path / "report.json"
+    summary = tmp_path / "summary.md"
+    if kind == "same-path":
+        summary = report
+    elif kind == "hardlink":
+        report.write_bytes(b"preserve this content")
+        summary.hardlink_to(report)
+    args = ["--github-summary", str(summary)]
+    if kind != "missing-report":
+        args.extend(["--report", str(report)])
+    with pytest.raises(SystemExit) as error:
+        gate.main(args)
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    if kind == "missing-report":
+        assert "requires --report" in output.err
+    else:
+        assert "distinct files" in output.err
+    if kind == "hardlink":
+        assert report.read_bytes() == b"preserve this content"
+    else:
+        assert not report.exists() and not summary.exists()
+
+
+def test_hosted_evidence_write_error_fails_without_clobbering_report_or_emitting_a_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    reviews = gate._load_reviews(ROOT)
+
+    def campaign(_root: Path, _names: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
+        return ({r.name: "survived" if r.decision == "equivalent" else "killed" for r in reviews},
+                {r.name: r.patch_sha256 for r in reviews})
+
+    monkeypatch.setattr(gate, "_campaign", campaign)
+    summary = tmp_path / "directory"
+    summary.mkdir()
+    report = tmp_path / "report.json"
+    assert gate.main(["--report", str(report), "--github-summary", str(summary)]) == 1
+    assert json.loads(report.read_bytes())["passed"] is True  # campaign passed; publication failed
+    output = capsys.readouterr()
+    assert "Could not append GitHub job evidence" in output.err
+    assert "::notice" not in output.out
+    assert list(summary.iterdir()) == []
