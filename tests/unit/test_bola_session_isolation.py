@@ -83,6 +83,43 @@ def test_same_header_value_is_isolated_across_tenants() -> None:
     assert body_a["session_id"] == SHARED_SID
 
 
+def test_studio13_copilot_cannot_read_studio01_dataset_from_another_tenant() -> None:
+    """Studio 01 ingestion must stay private when its session id is reused in Studio 13."""
+    token_a = _token("copilot-user-a", "tenant-copilot-alpha")
+    token_b = _token("copilot-user-b", "tenant-copilot-beta")
+
+    client_a = _client()
+    response = client_a.post(
+        "/api/workbench/s01/upload",
+        headers=_hdr(token_a),
+        files={"file": ("alpha_private.csv", _csv_bytes(), "text/csv")},
+    )
+    assert response.status_code == 200, response.text
+
+    # The owner sees the result in a different studio, proving the normal cross-studio
+    # workspace flow remains wired to the owner's uploaded dataset.
+    response_a = client_a.post(
+        "/api/workbench/s13/chat",
+        headers=_hdr(token_a),
+        json={"message": "Summarize my active dataset"},
+    )
+    assert response_a.status_code == 200, response_a.text
+    assert response_a.json()["tool_calls"][0]["result"]["rows"] == 8
+
+    # Reusing the identical client-selected session ID under a different tenant must
+    # neither retrieve the dataset nor its dataframe-derived summary.
+    response_b = _client().post(
+        "/api/workbench/s13/chat",
+        headers=_hdr(token_b),
+        json={"message": "Summarize my active dataset"},
+    )
+    assert response_b.status_code == 200, response_b.text
+    body_b = response_b.json()
+    assert "No dataset is loaded" in body_b["reply"]
+    assert body_b["tool_calls"] == []
+    assert "alpha_feature" not in str(body_b)
+
+
 def test_same_header_value_is_isolated_across_subjects_within_tenant() -> None:
     token_alice = _token("alice", "tenant-shared")
     token_bob = _token("bob", "tenant-shared")

@@ -5,16 +5,19 @@ implementation is actively dangerous, so the design starts from the failure mode
 
 **Notebook cells.** A "SQL cell" that executes arbitrary text in the user's process is a remote code
 execution primitive with a friendly name. This module executes cells against a *fixed, in-memory*
-DuckDB connection built from caller-supplied frames, under four stacked restrictions:
+DuckDB connection configured with external access and automatic extension loading disabled, built from caller-supplied frames, under layered restrictions:
 
 1. A statement allow-list checked on a **tokenised** statement, not on a substring search of the raw
    text, so a ``DELETE`` inside a string literal or a comment is not mistaken for a statement and a
    statement hidden after a ``;`` is not missed.
 2. A single-statement rule, so ``select 1; drop table t`` cannot smuggle a second statement.
-3. Whether the engine reports the statement as read-only, checked *after* execution begins and
-   refused if it is not, which catches dialects the allow-list has not heard of.
-4. A hard ``LIMIT`` wrapper and a row cap enforced while fetching, so a cell cannot exhaust memory
-   by selecting a cross join.
+3. DuckDB's ``enable_external_access`` is explicitly disabled and verified on connection start;
+   automatic extension loading/installation is disabled as well. This is an engine-level backstop,
+   not a substitute for a process/container boundary.
+4. A row cap enforced while fetching bounds returned rows, but the query runs without an injected
+   SQL ``LIMIT`` and may consume CPU or intermediate memory before fetching. The connection also uses
+   one execution thread and a 256 MiB DuckDB memory limit; this is not an operating-system sandbox or
+   a hard CPU deadline.
 
 Reference tables are registered as **copies**, and :class:`CellSession.close` releases them. An
 in-memory connection is *not* by itself a sandbox -- ``select * from read_csv_auto('/etc/passwd')``
@@ -238,10 +241,11 @@ class CellSession:
     """An in-memory, read-only SQL session over registered frames.
 
     Args:
-        max_rows: Hard cap on rows returned by a single cell. Enforced while fetching, not after, so
-            an enormous cross join cannot consume memory before it is rejected.
-        max_cell_chars: Cap on the cell's source text, so a pathological query cannot be used as a
-            denial-of-service vector through parsing.
+        max_rows: Hard cap on rows returned by a single cell. The query still executes inside
+            DuckDB before rows are fetched; this cap does not bound query CPU or all intermediate
+            memory. The connection separately uses one thread and a 256 MiB DuckDB memory limit.
+        max_cell_chars: Cap on the cell's source text, limiting input size and parser work but not
+            providing a query execution deadline.
     """
 
     def __init__(self, *, max_rows: int = 1000, max_cell_chars: int = 20_000) -> None:
@@ -268,9 +272,35 @@ class CellSession:
                     "Notebook cells need the optional 'duckdb' engine.",
                     suggestions=["pip install 'omniforge[data]'"],
                 ) from exc
-            # In-memory: there is no file to escape to, and no extension is loaded, so the engine
-            # has no filesystem-reading functions available to a query.
-            self._conn = duckdb.connect(database=":memory:")
+            # An in-memory database is not an I/O sandbox. Disable the engine-level escape routes
+            # as an independent backstop to validate_cell_sql's statement and function checks.
+            # Fail closed if a supported DuckDB version does not recognize one of these settings.
+            self._conn = duckdb.connect(
+                database=":memory:",
+                config={
+                    "enable_external_access": False,
+                    "autoload_known_extensions": False,
+                    "autoinstall_known_extensions": False,
+                    "allow_unsigned_extensions": False,
+                    "threads": 1,
+                    "memory_limit": "256MiB",
+                },
+            )
+            security_settings = self._conn.execute(
+                "SELECT current_setting('enable_external_access'), "
+                "current_setting('autoload_known_extensions'), "
+                "current_setting('autoinstall_known_extensions'), "
+                "current_setting('allow_unsigned_extensions'), "
+                "current_setting('threads')"
+            ).fetchall()[0]
+            expected_settings = (False, False, False, False, 1)
+            if security_settings != expected_settings:
+                self._conn.close()
+                self._conn = None
+                raise NotebookError(
+                    "DuckDB did not apply the required notebook execution restrictions.",
+                    context={"expected": expected_settings, "actual": security_settings},
+                )
         return self._conn
 
     def register(self, name: str, frame: pd.DataFrame) -> None:
@@ -464,7 +494,9 @@ class CollaborativeDocument:
         #: Children of the virtual root, i.e. characters inserted at the start of the document.
         self._roots: list[Position] = []
         self._applied: set[str] = set()
-        self._revoked: set[str] = set()
+        #: Per-site Lamport high-water marks. Operations at or below the cutoff are historical;
+        #: operations above it are rejected after revocation.
+        self._revoked_cutoffs: dict[str, int] = {}
         self._history: list[SessionEvent] = []
 
     # -- ordering --------------------------------------------------------------------------
@@ -501,8 +533,18 @@ class CollaborativeDocument:
         # local insert could sort before an insert it has already observed.
         self._counter = max(self._counter, position.counter)
 
+    def _ensure_local_write_allowed(self) -> None:
+        """Refuse local writes after this replica's site has been revoked."""
+        cutoff = self._revoked_cutoffs.get(self.site)
+        if cutoff is not None and self._counter >= cutoff:
+            raise RevokedSiteError(
+                f"Site {self.site!r} was revoked at counter {cutoff} and may not create new operations.",
+                context={"site": self.site, "cutoff": cutoff, "counter": self._counter},
+            )
+
     def insert(self, index: int, text: str) -> tuple[TextOperation, ...]:
         """Insert ``text`` at ``index``, returning one operation per character."""
+        self._ensure_local_write_allowed()
         visible = self._visible_positions()
         if not 0 <= index <= len(visible):
             raise SessionError(
@@ -526,6 +568,7 @@ class CollaborativeDocument:
 
     def delete(self, index: int) -> TextOperation:
         """Delete the character at ``index`` by tombstoning its node."""
+        self._ensure_local_write_allowed()
         visible = self._visible_positions()
         if not 0 <= index < len(visible):
             raise SessionError(
@@ -533,9 +576,10 @@ class CollaborativeDocument:
             )
         target = visible[index]
         self._nodes[target].deleted = True
+        position = self._next_position()
         operation = TextOperation(
-            op_id=f"del-{self._next_position().counter}@{self.site}",
-            position=self._next_position(),
+            op_id=f"del-{position.counter}@{self.site}",
+            position=position,
             kind="delete",
             deleted_position=target,
         )
@@ -558,10 +602,21 @@ class CollaborativeDocument:
         """
         if isinstance(event, TextOperation):
             event = SessionEvent(operation=event, author=author or event.position.site)
-        if event.author in self._revoked:
+        if event.operation.position.site != event.author:
+            raise SessionError(
+                "An operation's author must match its position site.",
+                context={"author": event.author, "position_site": event.operation.position.site},
+            )
+        cutoff = self._revoked_cutoffs.get(event.author)
+        if cutoff is not None and event.operation.position.counter > cutoff:
             raise RevokedSiteError(
-                f"Site {event.author!r} has been revoked and may not contribute operations.",
-                context={"author": event.author, "operation": event.operation.op_id},
+                f"Site {event.author!r} was revoked at counter {cutoff}; this operation is newer.",
+                context={
+                    "author": event.author,
+                    "cutoff": cutoff,
+                    "operation": event.operation.op_id,
+                    "counter": event.operation.position.counter,
+                },
             )
         if event.operation.op_id in self._applied:
             return False
@@ -571,30 +626,113 @@ class CollaborativeDocument:
         return True
 
     def _apply(self, operation: TextOperation) -> None:
-        self._observe_counter(operation.position)
+        """Apply one operation only after its causal dependency is present."""
         if operation.kind == "insert":
+            if operation.parent is not None and operation.parent not in self._nodes:
+                raise StaleRevisionError(
+                    "The insert cites a parent position this replica has not observed.",
+                    context={
+                        "operation": operation.op_id,
+                        "parent_counter": operation.parent.counter,
+                        "parent_site": operation.parent.site,
+                    },
+                )
+            existing = self._nodes.get(operation.position)
+            if existing is not None:
+                if (existing.char, existing.parent) != (operation.char, operation.parent):
+                    raise SessionError(
+                        "Two operations claim the same CRDT position with different contents.",
+                        context={"position": (operation.position.counter, operation.position.site)},
+                    )
+                return
             node = _Node(position=operation.position, char=operation.char, parent=operation.parent)
             self._nodes[operation.position] = node
             siblings = self._siblings(operation.parent)
             if operation.position not in siblings:
                 siblings.append(operation.position)
+            self._observe_counter(operation.position)
             return
+
         target = operation.deleted_position
         assert target is not None
+        if target not in self._nodes:
+            raise StaleRevisionError(
+                "The delete cites a character position this replica has not observed.",
+                context={
+                    "operation": operation.op_id,
+                    "target_counter": target.counter,
+                    "target_site": target.site,
+                },
+            )
+        self._nodes[target].deleted = True
+        self._observe_counter(operation.position)
         self._observe_counter(target)
-        if target in self._nodes:
-            self._nodes[target].deleted = True
+
+    def _merge_events(self, events: Sequence[SessionEvent]) -> None:
+        """Replay dependencies in causal order, retaining history and rejecting unresolved gaps."""
+        pending = [
+            event for event in events
+            if event.operation.op_id not in self._applied
+            and self._is_before_or_at_revocation(event)
+        ]
+        while pending:
+            remaining: list[SessionEvent] = []
+            progressed = False
+            last_stale: StaleRevisionError | None = None
+            for event in pending:
+                if event.operation.op_id in self._applied:
+                    continue
+                if event.operation.position.site != event.author:
+                    raise SessionError(
+                        "An operation's author must match its position site.",
+                        context={"author": event.author, "position_site": event.operation.position.site},
+                    )
+                try:
+                    self._apply(event.operation)
+                except StaleRevisionError as exc:
+                    remaining.append(event)
+                    last_stale = exc
+                    continue
+                self._applied.add(event.operation.op_id)
+                self._history.append(event)
+                progressed = True
+            if not progressed:
+                assert last_stale is not None
+                raise StaleRevisionError(
+                    "The merge contains operations whose causal prerequisites are absent.",
+                    context={
+                        "pending_operations": [event.operation.op_id for event in remaining],
+                        "blocked_operation": last_stale.context.get("operation"),
+                        "missing_dependency": last_stale.context,
+                    },
+                ) from last_stale
+            pending = remaining
+
+    def _is_before_or_at_revocation(self, event: SessionEvent) -> bool:
+        """Whether this event falls within the site's accepted historical cutoff."""
+        cutoff = self._revoked_cutoffs.get(event.author)
+        return cutoff is None or event.operation.position.counter <= cutoff
+
+    def _merge_revocations(self, other: CollaborativeDocument) -> None:
+        """Adopt the most restrictive known per-site cutoff from another replica."""
+        for site, cutoff in other._revoked_cutoffs.items():
+            current = self._revoked_cutoffs.get(site)
+            self._revoked_cutoffs[site] = cutoff if current is None else min(current, cutoff)
 
     def merge(self, other: CollaborativeDocument) -> None:
-        """Merge another replica's full operation history into this one."""
-        for event in other.history:
-            if event.author in self._revoked:
-                continue
-            if event.operation.op_id in self._applied:
-                continue
-            self._apply(event.operation)
-            self._applied.add(event.operation.op_id)
-            self._history.append(event)
+        """Merge another replica's operation history and revocation cutoffs.
+
+        Previously observed operations from a revoked site remain in history when their Lamport
+        counter is at or below the revocation cutoff. Newer operations are ignored during history
+        replay and refused by :meth:`apply_remote`.
+        """
+        if self.document_id != other.document_id:
+            raise SessionError(
+                "Cannot merge documents with different identities.",
+                context={"this_document": self.document_id, "other_document": other.document_id},
+            )
+        self._merge_revocations(other)
+        self._merge_events(other.history)
 
     # -- accessors -------------------------------------------------------------------------
 
@@ -615,26 +753,58 @@ class CollaborativeDocument:
         """
         import hashlib  # noqa: PLC0415 - only needed here
 
-        material = f"{self.document_id}|{self.text}|{sorted(self.tombstones, key=lambda p: (p.counter, p.site))}"
+        tombstones = sorted(self.tombstones, key=lambda p: (p.counter, p.site))
+        revocations = sorted(self._revoked_cutoffs.items())
+        material = f"{self.document_id}|{self.text}|{tombstones}|{revocations}"
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
     # -- revocation ------------------------------------------------------------------------
 
-    def revoke(self, site: str, *, reason: str = "access revoked") -> int:
-        """Revoke a site. Its future operations are refused; its recorded operations stay.
+    def revoke(
+        self,
+        site: str,
+        *,
+        reason: str = "access revoked",
+        through_counter: int | None = None,
+    ) -> int:
+        """Fence a site's operations at an explicit Lamport high-water mark.
 
-        Erasing the site's history would let one participant rewrite the document by revoking
-        another, which is a worse failure than the revoked edits remaining visible.
+        Operations at or below the cutoff are historical and remain eligible for merge; operations
+        above it are refused or omitted. By default, the cutoff is the greatest operation counter
+        from that site already present in this replica. If an authoritative coordinator has a later
+        acknowledged high-water mark, it may supply ``through_counter`` so delayed pre-revocation
+        messages can still converge. A naive set of revoked site names cannot distinguish delayed
+        historical messages from post-revocation writes, hence the cutoff is part of document state.
         """
         if not site.strip():
             raise SessionError("A site identifier is required for revocation.")
-        self._revoked.add(site)
+        known_counter = max(
+            (
+                event.operation.position.counter
+                for event in self._history
+                if event.author == site
+            ),
+            default=0,
+        )
+        cutoff = known_counter if through_counter is None else through_counter
+        if isinstance(cutoff, bool) or not isinstance(cutoff, int) or cutoff < known_counter:
+            raise SessionError(
+                "A revocation cutoff must be an integer no smaller than the highest observed site counter.",
+                context={"site": site, "known_counter": known_counter, "requested_cutoff": cutoff},
+            )
+        existing = self._revoked_cutoffs.get(site)
+        self._revoked_cutoffs[site] = cutoff if existing is None else min(existing, cutoff)
         self.revocation_reason = reason
-        return len(self._revoked)
+        return len(self._revoked_cutoffs)
 
     @property
     def revoked(self) -> frozenset[str]:
-        return frozenset(self._revoked)
+        return frozenset(self._revoked_cutoffs)
+
+    @property
+    def revocation_cutoffs(self) -> Mapping[str, int]:
+        """A defensive snapshot of revoked-site counter cutoffs."""
+        return dict(self._revoked_cutoffs)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -643,32 +813,31 @@ class CollaborativeDocument:
             "text": self.text,
             "digest": self.digest,
             "tombstones": len(self.tombstones),
-            "revoked": sorted(self._revoked),
+            "revoked": sorted(self._revoked_cutoffs),
+            "revocation_cutoffs": dict(sorted(self._revoked_cutoffs.items())),
             "history": [event.to_dict() for event in self._history],
         }
 
 
 def converge(documents: Sequence[CollaborativeDocument]) -> CollaborativeDocument:
-    """Apply every document's history to one replica and return it.
+    """Replay compatible replicas in causal order and return their converged state.
 
-    Used by tests and by a joining replica: converging by replay rather than by pairwise merge is
-    what makes the result independent of merge order.
+    Histories are deduplicated by operation id, parent/delete dependencies are topologically applied,
+    and the most restrictive observed revocation cutoff is retained. Previously accepted operations
+    at or below a cutoff remain; future operations above it do not.
     """
     if not documents:
         raise SessionError("Convergence needs at least one document.")
-    target = CollaborativeDocument(document_id=documents[0].document_id, site="converged")
-    revoked: set[str] = set()
+    document_id = documents[0].document_id
+    if any(document.document_id != document_id for document in documents):
+        raise SessionError("Cannot converge documents with different identities.")
+    target = CollaborativeDocument(document_id=document_id, site="converged")
     for document in documents:
-        revoked |= document.revoked
-    seen: set[str] = set()
-    for event in itertools.chain.from_iterable(document.history for document in documents):
-        if event.author in revoked or event.operation.op_id in seen:
-            continue
-        seen.add(event.operation.op_id)
-        target._apply(event.operation)
-        target._applied.add(event.operation.op_id)
-        target._history.append(event)
-    target._revoked = revoked
+        for site, cutoff in document._revoked_cutoffs.items():
+            current = target._revoked_cutoffs.get(site)
+            target._revoked_cutoffs[site] = cutoff if current is None else min(current, cutoff)
+    events = list(itertools.chain.from_iterable(document.history for document in documents))
+    target._merge_events(events)
     return target
 
 

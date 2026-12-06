@@ -743,16 +743,17 @@ export interface BackendsProbeResponse {
 }
 
 export interface VisionResponse extends StateEnvelope {
-  detections?: { n_detections?: number; detections?: JsonRow[]; [key: string]: unknown } | null;
-  segmentation?: { n_segments?: number; regions?: JsonRow[]; [key: string]: unknown } | null;
+  detections?: { n_detections?: number; detections?: JsonRow[]; error?: string; [key: string]: unknown } | null;
+  segmentation?: { n_segments?: number; regions?: JsonRow[]; error?: string; [key: string]: unknown } | null;
   zero_shot?: {
     backend?: string;
+    error?: string;
     score_kind?: string;
     top_label?: string | null;
     note?: string;
     predictions?: { label: string; score?: number; probability?: number }[];
   } | null;
-  embedding?: { dim?: number; image_shape?: unknown } | null;
+  embedding?: { dim?: number; image_shape?: unknown; error?: string; [key: string]: unknown } | null;
   [key: string]: unknown;
 }
 

@@ -20,6 +20,26 @@ from omniforge.core.logging import get_logger
 
 logger = get_logger(__name__)
 
+#: Least-privilege tools available to an ordinary chat turn when its caller does not supply a
+#: principal-derived allow-list. State-changing tools (ingest, clean, train, register, promote, and
+#: control) require an explicit scope. This is a product default, not authentication; service callers
+#: must still derive explicit grants from the authenticated principal.
+DEFAULT_CHAT_ALLOWED_TOOLS: frozenset[str] = frozenset(
+    {
+        "profile_quality",
+        "summarize_dataset",
+        "run_eda",
+        "explain_model",
+        "audit_fairness",
+        "check_drift",
+        "list_domains",
+        "domain_validate",
+        "workspace_status",
+        "list_studios",
+        "studio_overview",
+    }
+)
+
 
 class _ScopedToolRegistry:
     """A read-through view of the tool registry limited to an allow-list.
@@ -112,9 +132,10 @@ class OmniForgeCopilotAgent:
         would leave :meth:`chat`'s own tool invocation ungated, so the scoping is done here, at the
         single boundary every invocation crosses.
         """
-        if allowed_tools is None:
-            return self._registry
-        return _ScopedToolRegistry(self._registry, allowed_tools)
+        effective_allow_list = (
+            sorted(DEFAULT_CHAT_ALLOWED_TOOLS) if allowed_tools is None else allowed_tools
+        )
+        return _ScopedToolRegistry(self._registry, effective_allow_list)
 
     def load_dataframe(self, df: pd.DataFrame, name: str = "active_dataset") -> None:
         """Attach an in-memory DataFrame to the Copilot's working context."""
@@ -125,10 +146,10 @@ class OmniForgeCopilotAgent:
 
         Args:
             user_message: The instruction.
-            allowed_tools: Tools this turn may use. ``None`` means every registered tool, which is
-                the historical behaviour and is right for a local, single-user run. A caller serving
-                untrusted text must pass an explicit list: the allow-list is the only thing the loop
-                consults, so a prompt or a retrieved document cannot widen it.
+            allowed_tools: Tools this turn may use. ``None`` selects the built-in read-oriented
+                default allow-list; state-changing tools require an explicit list. A service must
+                derive that list from the authenticated principal. The allow-list is enforced at
+                invocation, so a prompt or retrieved document cannot widen it.
 
         Raises:
             CopilotError: If the message tries to grant permissions in prose. Permissions come from
@@ -176,18 +197,23 @@ class OmniForgeCopilotAgent:
         """Drive an explicit planner through the bounded agent loop.
 
         This is the entry point for anything that is not the deterministic offline planner: the
-        caller supplies the policy and the tool allow-list, and the loop enforces the budgets, refuses
-        tools outside the list, and records a verifiable trace. Wiring the loop here rather than
-        leaving it a standalone module is deliberate -- an unenforced loop is a library nobody calls.
+        caller supplies the policy; the default tool scope is read-oriented, and state-changing
+        access requires an explicit allow-list. The loop enforces budgets, refuses tools outside the
+        scope, and records a verifiable trace. Wiring the loop here rather than leaving it standalone
+        is deliberate -- an unenforced loop is a library nobody calls.
 
         Raises:
             CopilotError: If the objective tries to grant permissions in prose.
         """
         assert_no_prompt_permissions(objective)
+        effective_allow_list = (
+            sorted(DEFAULT_CHAT_ALLOWED_TOOLS) if allowed_tools is None else allowed_tools
+        )
+        scoped = self._scoped_registry(effective_allow_list)
         return AgentLoop(
-            self._scoped_registry(allowed_tools),
+            scoped,
             planner,
-            allowed_tools=allowed_tools,
+            allowed_tools=effective_allow_list,
             max_steps=max_steps,
         ).run(objective, principal=principal)
 

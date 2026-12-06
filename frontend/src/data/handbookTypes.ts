@@ -139,7 +139,7 @@ export const WORKFLOW_ROADMAP: WorkflowRoadmapStep[] = [
     studioId: '01',
     stageName: 'Enable Anti-Leakage Train/Test Split Lock (BEFORE Data Cleaning)',
     requirement: 'RECOMMENDED',
-    objective: 'Freeze an auditable Train/Test holdout partition prior to any statistic-dependent preprocessing so validation accuracy remains 100% scientifically honest.',
+    objective: 'Freeze an auditable Train/Test holdout partition before statistic-dependent preprocessing. This can reduce preprocessing leakage when every fitted transform respects the lock; it does not guarantee model validity, accuracy, or freedom from test-set reuse and distribution shift.',
     exactActions: [
       'Click "Split Lock" in the topbar.',
       'Choose Stratified (for classification), Random (for IID regression), Group (for repeated subjects/machines), or Chronological Time-Series (for ordered temporal data).',

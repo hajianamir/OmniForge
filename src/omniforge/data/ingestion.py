@@ -739,7 +739,7 @@ class DataIngestionEngine:
                 if not collection_name:
                     raise DataIngestionError("MongoDB ingestion requires 'collection' or 'table'.")
                 mongo_filter = kwargs.pop("filter", {})
-                client = MongoClient(uri, directConnection=True)
+                client: Any = MongoClient(uri, directConnection=True)
                 try:
                     docs = list(client[db_name][collection_name].find(mongo_filter))
                 finally:
