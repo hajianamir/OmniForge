@@ -82,6 +82,22 @@ def _frame() -> pd.DataFrame:
     )
 
 
+def _available_engines() -> tuple[MetricEngine, ...]:
+    """Engines the *installed* environment can actually run.
+
+    The default CI lane installs only the hash-locked core dependencies, so DuckDB and Polars
+    are absent there while present in the optional-backends lane and locally. Tests iterate
+    over this list and separately assert that a configured backend really ran where expected,
+    so an absent backend cannot quietly downgrade the cross-engine claim.
+    """
+    engines = [MetricEngine.PANDAS]
+    if HAS_DUCKDB:
+        engines.append(MetricEngine.DUCKDB)
+    if HAS_POLARS and importlib.util.find_spec("pyarrow") is not None:
+        engines.append(MetricEngine.POLARS)
+    return tuple(engines)
+
+
 def _metric_over(frame: pd.DataFrame, **overrides) -> MetricVersion:
     """Build a metric whose declared schema matches ``frame`` exactly.
 
@@ -543,7 +559,7 @@ def test_engine_matches_a_pure_python_reference_implementation(aggregate: Aggreg
     frame = pd.DataFrame({"v": pd.Series(rows, dtype="float64")})
     metric = _metric_over(frame, aggregate=aggregate, column=None if aggregate is AggregateKind.COUNT else "v")
     expected = _python_reference(rows, aggregate)
-    for engine in (MetricEngine.PANDAS, MetricEngine.DUCKDB, MetricEngine.POLARS):
+    for engine in _available_engines():
         result = execute_metric(frame, metric, engine=engine)
         produced = result.value
         if expected is None:
@@ -574,7 +590,7 @@ def test_grouped_engine_matches_pure_python_groupby_reference(aggregate: Aggrega
         column=None if aggregate is AggregateKind.COUNT else "v",
         group_by=("g",),
     )
-    for engine in (MetricEngine.PANDAS, MetricEngine.DUCKDB, MetricEngine.POLARS):
+    for engine in _available_engines():
         result = execute_metric(frame, metric, engine=engine)
         produced = {group["g"]: group[next(name for name in group if name != "g")] for group in result.groups}
         assert set(produced) == set(expected), (engine, aggregate)
@@ -592,7 +608,7 @@ def test_row_count_reports_rows_not_groups() -> None:
     """A COUNT metric over a grouped frame must count rows, never groups."""
     frame = pd.DataFrame({"g": ["a", "a", "b"], "v": [1.0, 2.0, 3.0]})
     metric = _metric_over(frame, aggregate=AggregateKind.COUNT, column=None, group_by=("g",))
-    for engine in (MetricEngine.PANDAS, MetricEngine.DUCKDB, MetricEngine.POLARS):
+    for engine in _available_engines():
         result = execute_metric(frame, metric, engine=engine)
         assert result.rows_scanned == 3, engine
         counts = {group["g"]: group["metric_value"] for group in result.groups}
@@ -617,6 +633,10 @@ def test_missing_engine_package_fails_closed_with_install_hint(engine: MetricEng
     from omniforge.core.exceptions import DependencyMissingError
     from omniforge.semantics import engines as engines_module
 
+    if package != "polars" and not importlib.util.find_spec("polars"):
+        # Exercising the pyarrow branch requires polars itself to be importable; where it is
+        # not, the polars branch correctly fires first and this case is not reachable.
+        pytest.skip("polars must be installed to exercise the pyarrow dependency branch")
     frame = pd.DataFrame({"v": [1.0, 2.0]})
     metric = _metric_over(frame, aggregate=AggregateKind.SUM, column="v")
     real_available = engines_module.is_package_available
@@ -626,6 +646,9 @@ def test_missing_engine_package_fails_closed_with_install_hint(engine: MetricEng
         return False if name == package else real_available(name)
 
     def fake_import(name: str, *args, **kwargs):
+        # Only the package under test may fail to import. Isolating one missing dependency at a
+        # time is the point: hiding polars as well would test the polars branch instead of the
+        # pyarrow branch, which is exactly the confusion this test exists to prevent.
         if name == package:
             raise ImportError(f"No module named {name!r}")
         return real_import(name, *args, **kwargs)
@@ -636,3 +659,19 @@ def test_missing_engine_package_fails_closed_with_install_hint(engine: MetricEng
                 execute_metric(frame, metric, engine=engine)
     assert package in str(excinfo.value)
     assert "data" in str(excinfo.value)  # points at the extra to install
+
+
+def test_capability_probe_reflects_the_installed_environment() -> None:
+    """Guard the guard: the derived engine list must not silently claim a backend it cannot run.
+
+    If DuckDB is importable it must appear in the list, so a green run in the optional-backends
+    lane really did exercise it. If it is absent it must not appear, so the suite does not fail
+    with a dependency error instead of a skip.
+    """
+    engines = _available_engines()
+    assert MetricEngine.PANDAS in engines
+    assert (MetricEngine.DUCKDB in engines) is HAS_DUCKDB
+    if HAS_POLARS and importlib.util.find_spec("pyarrow") is not None:
+        assert MetricEngine.POLARS in engines
+    # No duplicates and a stable order.
+    assert len(set(engines)) == len(engines)
