@@ -115,6 +115,23 @@ See [Phase 2 SDK contracts and verification evidence](PHASE2_CAUSAL_TEMPORAL_LEA
   ruff and mypy clean, 29 slice tests plus the full suite green. **Still open for sign-off:**
   durable run storage, Workbench replay routes, and envelope capture for GPU code paths.
 
+- **B20 — fairness drift monitoring: SDK slice delivered and locally verified.** New
+  `omniforge.evaluation.fairness_drift` module handling the three problems that separate
+  monitoring from a one-off audit. *Delayed labels:* every window carries row-weighted label
+  coverage, and a window below `min_label_coverage` is `PARTIAL` and is never assessed — its
+  descriptive rates are still reported, but it can produce neither an alarm nor an `OK`.
+  *Small groups:* groups below `min_group_size` appear in `suppressed_groups` rather than
+  being dropped, and when too few groups are testable the result is `INSUFFICIENT_EVIDENCE`,
+  never `OK` — "nothing to check" and "checked and clean" are different answers.
+  *Multiple comparisons:* Benjamini–Hochberg q-values are computed across the whole family of
+  tests (verified against a brute-force BH oracle over 200 random samples), and an alarm
+  additionally requires `practical_threshold`, so a statistically detectable 0.4-point drift
+  on 200k rows does not page anyone. Reference-mode compares every group against one anchor;
+  history-mode compares each group with its own baseline. **Not claimed:** the label delay
+  process is unknown, so full coverage does not imply labels are missing at random; an alarm
+  is a signal to investigate, not evidence of harm; and the thresholds are recorded policy
+  choices, not statistical constants. Verified locally: 31 slice tests, ruff and mypy clean.
+
 ## Phase 4 — Copilot, distributed work, and collaboration
 
 | IDs | Delivery | Independent verification gate |
