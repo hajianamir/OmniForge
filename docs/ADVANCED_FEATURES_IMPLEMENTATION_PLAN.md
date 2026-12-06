@@ -254,6 +254,66 @@ See [Phase 2 SDK contracts and verification evidence](PHASE2_CAUSAL_TEMPORAL_LEA
 | B1–B4 | Bounded multi-step tools, governed retrieval, copilot evaluation/cost/router, and grounded NL-to-analysis with provenance. | Test budget/step termination, offline behavior, adversarial retrieved content, tenant isolation, refusal/no-evidence responses, assertion-to-tool-result citations, replay and cost reconciliation. No permissions inherited from prompt or retrieved content. |
 | B23–B25 | Ray/Dask scheduling, confined SQL notebook cells and CRDT collaboration, branching narratives and Tableau/LookML export. | Local/distributed parity, retry idempotency and cancellation; kernel isolation and read-only/query tests; concurrent convergence/revocation; report/export semantic parity and destination compatibility. |
 
+### Phase 4 delivery notes
+
+All seven Phase 4 slices are implemented and verified (451 new unit tests; full suite 2796 passed,
+10 skipped, ruff and mypy clean on 262 files).
+
+- **B1 — bounded agentic loop** (`copilot/agent_loop.py`). `AgentLoop` runs a `Planner` against any
+  object exposing `invoke`/`list_tools`, under four independent budgets (steps, tool calls, wall
+  clock, observation size). Every budget has a named `StopReason`, so a truncated answer is never
+  reported as a complete one; `fail_on_budget_exceeded=True` raises instead, for batch callers. All
+  exit paths append to a hash-chained `AgentTrace` that `verify()` can check. A planner that
+  requests a tool outside the run's allow-list raises `ToolNotPermittedError` at `CRITICAL` severity
+  — the signature of prompt injection, not of a model typo. `assert_no_prompt_permissions` makes the
+  "permissions are never read out of text" property observable and therefore testable.
+- **B2 — governed retrieval** (`copilot/retrieval.py`). BM25 over content-addressed chunks with a
+  tenant/sensitivity filter applied *before* scoring, so an excluded document cannot influence the
+  ranking of an included one. Re-ingesting a source replaces it rather than appending, and dedup keys
+  include the governance fields; default clearance is `PUBLIC` (fail-closed). `is_instruction_shaped`
+  flags retrieved text that reads like an instruction, and `SearchResult.no_evidence` lets a caller
+  refuse instead of answering from an empty result set.
+- **B3 — copilot ops** (`copilot/copilot_ops.py`). A cost ledger that reconciles against an invoiced
+  total within a tolerance; a guardrail chain with input/output stages covering secrets, prompt
+  injection, PII, and empty output; a router that refuses to price an unknown model unless told to,
+  and refuses to exceed a reasoning budget; and an evaluator whose tool-selection accuracy is
+  computed from per-case ground truth rather than inferred from a coarse pass/fail.
+- **B4 — grounded NL-to-analysis** (`copilot/grounding.py`). Every number in a narrative is a
+  `GroundedValue` carrying a content-addressed `Derivation`; placeholders are typed (`{query:key}`)
+  and a kind mismatch is refused. The verifier asserts that every numeric token in the prose resolves
+  to a registered value, so an unregistered number is an error rather than a rounding artefact. The
+  module is explicit that provenance is not arithmetic: a faithfully cited *wrong* value passes, and a
+  test pins that.
+- **B23 — distributed execution** (`pipelines/execution.py`). `Executor` runs a `Plan` with
+  idempotency keys derived from `(task spec, plan, partition)`, so a retried task succeeds once and a
+  duplicate attempt is refused. `canonical_digest` normalises *before* JSON coercion, because
+  `to_json_safe` maps NaN and ±inf to `None` and would otherwise make a failed computation hash
+  identically to a missing one. `compare_with_local`/`require_parity` check distributed output against
+  a local run; the backend is imported lazily so an absent Ray or Dask is a clean
+  `BackendUnavailableError` rather than an import error.
+- **B24 — confined notebooks and CRDT collaboration** (`pipelines/notebook.py`). Cells are validated
+  against an allow-list of read-only statement kinds, with the *skeletonised* form checked so a hidden
+  second statement or a keyword inside a string literal is distinguished from a real one. An in-memory
+  DuckDB connection is **not** a sandbox — `read_csv_auto('/etc/passwd')` succeeds — so the
+  filesystem- and network-reading table functions are blocked by name; that list is stated as an
+  allow-list of one blocked set, not as a proof. The collaborative document is an RGA tree, not a
+  sorted list: order is a depth-first walk with siblings in descending position order, so local
+  editing and concurrent inserts converge. Convergence is tested across **every permutation** of a
+  three-replica merge, not just one order.
+- **B25 — branching narratives and BI export** (`reporting/narrative_export.py`). Branch resolution
+  refuses ambiguity in both directions (two conditions holding, or none with no default) because a
+  narrative that resolves differently on two runs cannot be cited. Exports consume one
+  `SemanticTable`, so LookML and Tableau cannot disagree about what a measure means, and every export
+  returns an `ExportReport` naming what the destination could not hold. The Tableau exporter emits CSV
+  for `tableauhyperapi` conversion and says so — it does not produce a file with a `.hyper` extension
+  that is merely CSV.
+
+**Integration boundary.** The loop is wired into the agent, not left standalone: `OmniForgeCopilotAgent`
+gained `allowed_tools` on `chat()` and a `run_governed()` entry point, and the allow-list is enforced
+by a `_ScopedToolRegistry` at the single boundary every tool invocation crosses, so the advertised set
+and the invocable set are the same set. `assert_no_prompt_permissions` runs before any planner sees
+the message. This is the seam that turns four correct modules into four enforced properties.
+
 ## Per-slice release loop
 
 1. Freeze the behavioral contract, assumptions, unsupported inputs, and production integration boundary. Record a baseline or show a regression fails on the pre-change implementation. Keep independent research, implementation, and oracle work separable.

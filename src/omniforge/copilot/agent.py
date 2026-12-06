@@ -11,13 +11,49 @@ import httpx
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from omniforge.copilot.agent_loop import AgentLoop, AgentRunResult, assert_no_prompt_permissions
 from omniforge.copilot.memory import CopilotMemory
 from omniforge.copilot.prompts import SYSTEM_PROMPT, TOOL_CALLING_INSTRUCTION
 from omniforge.copilot.tools import CopilotToolRegistry
-from omniforge.core.exceptions import SecurityError
+from omniforge.core.exceptions import CopilotError, SecurityError
 from omniforge.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+class _ScopedToolRegistry:
+    """A read-through view of the tool registry limited to an allow-list.
+
+    Exists so the allow-list is enforced where the call happens rather than where it is declared. A
+    key property is that the *advertised* tools and the *invocable* tools are the same set: a model
+    shown twelve tools and permitted four will ask for the other eight, and refusing at invoke time
+    after advertising is a confusing, leaky interface.
+
+    Raises:
+        copilot_errors.CopilotError: on an attempt to invoke a tool outside the list. The message
+            names the refusal explicitly, because "unknown tool" would suggest a typo rather than a
+            permission decision.
+    """
+
+    def __init__(self, inner: CopilotToolRegistry, allowed: list[str] | tuple[str, ...]) -> None:
+        self._inner = inner
+        self._allowed = frozenset(str(name) for name in allowed)
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        return [spec for spec in self._inner.list_tools() if str(spec["name"]) in self._allowed]
+
+    def invoke(self, tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        if tool_name not in self._allowed:
+            raise CopilotError(
+                f"Tool '{tool_name}' is not permitted for this turn.",
+                suggestions=[f"Permitted tools: {sorted(self._allowed)}"],
+                context={"tool": tool_name, "allowed": sorted(self._allowed)},
+            )
+        return self._inner.invoke(tool_name, arguments)
+
+    @property
+    def allowed_tools(self) -> frozenset[str]:
+        return self._allowed
 
 
 class CopilotResponse(BaseModel):
@@ -27,6 +63,14 @@ class CopilotResponse(BaseModel):
     provider_used: str
     tools_executed: list[dict[str, Any]] = Field(default_factory=list)
     suggested_next_steps: list[str] = Field(default_factory=list)
+    #: Tools that were available to the model this turn. Recorded per turn because an empty reply is
+    #: otherwise indistinguishable from a reply produced with no tools at all.
+    #:
+    #: There is deliberately no ``trace_digest`` here. A trace belongs to a bounded loop run, which
+    #: returns an :class:`~omniforge.copilot.agent_loop.AgentRunResult` directly; putting a field on
+    #: this model that ``chat()`` can never populate would imply an auditability the single-shot path
+    #: does not have. Use :meth:`OmniForgeCopilotAgent.run_governed` when the trace is the artefact.
+    allowed_tools: list[str] = Field(default_factory=list)
 
 
 class OmniForgeCopilotAgent:
@@ -53,29 +97,99 @@ class OmniForgeCopilotAgent:
         self.ollama_base_url = ollama_base_url
         self.azure_endpoint = azure_endpoint or os.getenv("AZURE_OPENAI_ENDPOINT")
         self.memory = memory or CopilotMemory()
-        self.tools = CopilotToolRegistry(self.memory)
+        self._registry = CopilotToolRegistry(self.memory)
+
+    @property
+    def tools(self) -> CopilotToolRegistry:
+        """The tool registry. Exposed so a caller can inspect schemas, but never to bypass a turn's
+        allow-list -- the allow-list is enforced by :meth:`chat`, which builds a scoped view."""
+        return self._registry
+
+    def _scoped_registry(self, allowed_tools: list[str] | None) -> Any:
+        """Return a registry view limited to ``allowed_tools``.
+
+        The allow-list has to be enforced where the call actually happens. Delegating it to the loop
+        would leave :meth:`chat`'s own tool invocation ungated, so the scoping is done here, at the
+        single boundary every invocation crosses.
+        """
+        if allowed_tools is None:
+            return self._registry
+        return _ScopedToolRegistry(self._registry, allowed_tools)
 
     def load_dataframe(self, df: pd.DataFrame, name: str = "active_dataset") -> None:
         """Attach an in-memory DataFrame to the Copilot's working context."""
         self.memory.set_dataset(name, df)
 
-    def chat(self, user_message: str) -> CopilotResponse:
-        """Process an English natural-language instruction, invoke OmniForge tools, and return findings."""
+    def chat(self, user_message: str, *, allowed_tools: list[str] | None = None) -> CopilotResponse:
+        """Process an English natural-language instruction, invoke OmniForge tools, and return findings.
+
+        Args:
+            user_message: The instruction.
+            allowed_tools: Tools this turn may use. ``None`` means every registered tool, which is
+                the historical behaviour and is right for a local, single-user run. A caller serving
+                untrusted text must pass an explicit list: the allow-list is the only thing the loop
+                consults, so a prompt or a retrieved document cannot widen it.
+
+        Raises:
+            CopilotError: If the message tries to grant permissions in prose. Permissions come from
+                the authenticated principal and the tool allow-list, never from the text following
+                this docstring.
+            CopilotError: If the turn reaches for a tool outside ``allowed_tools``.
+        """
+        # Refuse permission-granting prose before it reaches a planner or a trace. The loop itself
+        # never reads permissions out of text; this check makes that guarantee observable, so a
+        # future change that starts parsing permission language fails this line.
+        assert_no_prompt_permissions(user_message)
         self.memory.add_turn("user", user_message)
+
+        # Scope the registry for this turn. Every path below -- live provider, offline planner,
+        # governed loop -- invokes tools through ``scoped``, so one check covers all of them.
+        scoped = self._scoped_registry(allowed_tools)
+        advertised = [str(spec["name"]) for spec in scoped.list_tools()]
 
         if self.provider != "local" and self._provider_credentials_available():
             try:
-                response = self._chat_with_llm(user_message)
+                response = self._chat_with_llm(user_message, registry=scoped)
+                response.allowed_tools = advertised
                 self.memory.add_turn("assistant", response.reply)
                 return response
             except SecurityError:
+                # A security refusal is the intended outcome, not a reason to retry locally.
                 raise
             except Exception as exc:
                 logger.warning("copilot_llm_fallback_to_local", provider=self.provider, reason=str(exc))
 
-        response = self._chat_local_planner(user_message)
+        response = self._chat_local_planner(user_message, registry=scoped)
+        response.allowed_tools = advertised
         self.memory.add_turn("assistant", response.reply)
         return response
+
+    def run_governed(
+        self,
+        objective: str,
+        planner: Any,
+        *,
+        allowed_tools: list[str] | None = None,
+        max_steps: int = 8,
+        principal: Any = None,
+    ) -> AgentRunResult:
+        """Drive an explicit planner through the bounded agent loop.
+
+        This is the entry point for anything that is not the deterministic offline planner: the
+        caller supplies the policy and the tool allow-list, and the loop enforces the budgets, refuses
+        tools outside the list, and records a verifiable trace. Wiring the loop here rather than
+        leaving it a standalone module is deliberate -- an unenforced loop is a library nobody calls.
+
+        Raises:
+            CopilotError: If the objective tries to grant permissions in prose.
+        """
+        assert_no_prompt_permissions(objective)
+        return AgentLoop(
+            self._scoped_registry(allowed_tools),
+            planner,
+            allowed_tools=allowed_tools,
+            max_steps=max_steps,
+        ).run(objective, principal=principal)
 
     def _provider_credentials_available(self) -> bool:
         if self.provider == "openai":
@@ -88,8 +202,9 @@ class OmniForgeCopilotAgent:
             return True
         return False
 
-    def _chat_with_llm(self, user_message: str) -> CopilotResponse:
-        tool_spec_str = json.dumps(self.tools.list_tools(), indent=2)
+    def _chat_with_llm(self, user_message: str, *, registry: CopilotToolRegistry | None = None) -> CopilotResponse:
+        tools = registry or self._registry
+        tool_spec_str = json.dumps(tools.list_tools(), indent=2)
         sys_prompt = f"{SYSTEM_PROMPT}\n\n{TOOL_CALLING_INSTRUCTION}\nTools:\n{tool_spec_str}"
         messages = [{"role": "system", "content": sys_prompt}, *self.memory.to_messages()]
 
@@ -101,7 +216,7 @@ class OmniForgeCopilotAgent:
         if parsed_call is not None:
             t_name = str(parsed_call["tool"])
             t_args = dict(parsed_call.get("arguments", {}))
-            result = self.tools.invoke(t_name, t_args)
+            result = tools.invoke(t_name, t_args)
             tools_executed.append({"tool": t_name, "arguments": t_args, "result": result})
             self.memory.add_turn("tool", json.dumps(result), tool_name=t_name, tool_result=result)
             followup = [
@@ -166,7 +281,9 @@ class OmniForgeCopilotAgent:
             resp.raise_for_status()
             return str(resp.json()["message"]["content"])
 
-    def _chat_local_planner(self, user_message: str) -> CopilotResponse:
+    def _chat_local_planner(
+        self, user_message: str, *, registry: CopilotToolRegistry | None = None
+    ) -> CopilotResponse:
         """Deterministic English NLP planner routing instructions directly to live OmniForge tools.
 
         Uses word-boundary keyword matching (not substring matching) so that short
@@ -174,6 +291,7 @@ class OmniForgeCopilotAgent:
         or ``Update``. Never silently generates demo data — requires an explicitly
         loaded dataset for data-dependent intents.
         """
+        tools = registry or self._registry
         msg = user_message.lower().strip()
         executed: list[dict[str, Any]] = []
         reply_parts: list[str] = []
@@ -203,19 +321,19 @@ class OmniForgeCopilotAgent:
         try:
             if _contains_word(msg, ("register model", "model registry", "promote model", "model promotion")):
                 if _contains_word(msg, ("promote model", "model promotion")):
-                    res = self.tools.invoke("promote_model", {"model_name": "copilot_champion", "version": 1, "stage": "Production"})
+                    res = tools.invoke("promote_model", {"model_name": "copilot_champion", "version": 1, "stage": "Production"})
                     executed.append({"tool": "promote_model", "arguments": {"model_name": "copilot_champion", "version": 1, "stage": "Production"}, "result": res})
                     reply_parts.append(f"Model promotion result: {res}.")
                     next_steps = ["Configure drift monitoring", "Verify serving endpoint"]
                 else:
-                    res = self.tools.invoke("register_model", {"model_name": "copilot_champion", "stage": "Staging"})
+                    res = tools.invoke("register_model", {"model_name": "copilot_champion", "stage": "Staging"})
                     executed.append({"tool": "register_model", "arguments": {"model_name": "copilot_champion", "stage": "Staging"}, "result": res})
                     reply_parts.append(f"Model registered to MLOps Registry (Staging): {res.get('registered', {}).get('version', 'n/a')}.")
                     next_steps = ["Promote to Production", "Configure drift monitoring"]
 
             elif _contains_word(msg, ("pareto", "green-ai", "carbon budget", "latency budget", "green automl")):
                 _require_dataset()
-                res = self.tools.invoke("pareto_automl", {"target_column": target_col, "time_budget_seconds": 25.0})
+                res = tools.invoke("pareto_automl", {"target_column": target_col, "time_budget_seconds": 25.0})
                 executed.append({"tool": "pareto_automl", "arguments": {"target_column": target_col, "time_budget_seconds": 25.0}, "result": res})
                 reply_parts.append(
                     f"C3 Green-AI Pareto AutoML: champion={res.get('best_algorithm')} "
@@ -237,7 +355,7 @@ class OmniForgeCopilotAgent:
                     next_steps = ["Validate domain finance", "List domains"]
                 else:
                     args = {"domain": domain_name}
-                    res = self.tools.invoke("domain_validate", args)
+                    res = tools.invoke("domain_validate", args)
                     executed.append({"tool": "domain_validate", "arguments": args, "result": res})
                     status = {
                         "no_rules": "has no registered rules",
@@ -254,14 +372,14 @@ class OmniForgeCopilotAgent:
                     next_steps = ["Profile data quality", "Summarize my active dataset"]
 
             elif _contains_word(msg, ("domain", "industry", "plugin")):
-                res = self.tools.invoke("list_domains")
+                res = tools.invoke("list_domains")
                 executed.append({"tool": "list_domains", "arguments": {}, "result": res})
                 names = [d["display_name"] for d in res["domains"]]
                 reply_parts.append(f"OmniForge includes **{len(names)} ready-to-use industry domain plugins**: {', '.join(names)}.")
                 next_steps = ["Specify a domain (e.g., finance, healthcare, energy) to load domain KPIs and compliance rules."]
 
             elif _contains_word(msg, ("pipeline", "code", "dag", "generate pipeline")):
-                res = self.tools.invoke("generate_pipeline_code", {"target_column": target_col})
+                res = tools.invoke("generate_pipeline_code", {"target_column": target_col})
                 executed.append({"tool": "generate_pipeline_code", "arguments": {"target_column": target_col}, "result": res})
                 reply_parts.append(
                     f"Generated a reproducible DAG pipeline (`{res['pipeline_name']}`) with Mermaid topology and standalone Python code:\n\n"
@@ -273,7 +391,7 @@ class OmniForgeCopilotAgent:
                 _require_dataset()
                 _, df = self.memory.get_dataset()
                 fc_target = target_col if target_col in df.columns else ("y" if "y" in df.columns else str(df.select_dtypes(include=["number"]).columns[-1]))
-                res = self.tools.invoke("run_forecast", {"target_column": fc_target, "horizon": 14})
+                res = tools.invoke("run_forecast", {"target_column": fc_target, "horizon": 14})
                 executed.append({"tool": "run_forecast", "arguments": {"target_column": fc_target, "horizon": 14}, "result": res})
                 reply_parts.append(
                     f"Completed forecasting tournament for **`{fc_target}`** (horizon=14). "
@@ -283,7 +401,7 @@ class OmniForgeCopilotAgent:
 
             elif _contains_word(msg, ("causal", "treatment", "uplift")):
                 _require_dataset()
-                res = self.tools.invoke("run_causal", {"method": "aipw"})
+                res = tools.invoke("run_causal", {"method": "aipw"})
                 executed.append({"tool": "run_causal", "arguments": {"method": "aipw"}, "result": res})
                 reply_parts.append(
                     f"Doubly Robust (AIPW) causal estimate: **ATE = {res['ate']}** "
@@ -294,7 +412,7 @@ class OmniForgeCopilotAgent:
 
             elif _contains_word(msg, ("clean", "impute", "outlier", "dedup")):
                 _require_dataset()
-                res = self.tools.invoke("clean_data")
+                res = tools.invoke("clean_data")
                 executed.append({"tool": "clean_data", "arguments": {}, "result": res})
                 reply_parts.append(
                     f"Data cleaning completed into **`{res['output_dataset']}`**: "
@@ -305,7 +423,7 @@ class OmniForgeCopilotAgent:
 
             elif _contains_word(msg, ("summarize", "summarise", "dataset summary", "study summary", "describe my dataset", "describe the dataset")):
                 _require_dataset()
-                res = self.tools.invoke("summarize_dataset")
+                res = tools.invoke("summarize_dataset")
                 executed.append({"tool": "summarize_dataset", "arguments": {}, "result": res})
                 reply_parts.append(
                     f"'{res['dataset']}' contains {res['rows']} rows, {res['columns']} columns "
@@ -315,7 +433,7 @@ class OmniForgeCopilotAgent:
 
             elif _contains_word(msg, ("quality", "scorecard")):
                 _require_dataset()
-                res = self.tools.invoke("profile_quality")
+                res = tools.invoke("profile_quality")
                 executed.append({"tool": "profile_quality", "arguments": {}, "result": res})
                 reply_parts.append(
                     f"Six-dimensional Data Quality Score: **{res['overall_score']}/100 (Grade {res['grade']})**. "
@@ -325,7 +443,7 @@ class OmniForgeCopilotAgent:
 
             elif _contains_word(msg, ("eda", "explore", "profile", "insight")):
                 _require_dataset()
-                res = self.tools.invoke("run_eda", {"target_column": target_col})
+                res = tools.invoke("run_eda", {"target_column": target_col})
                 executed.append({"tool": "run_eda", "arguments": {"target_column": target_col}, "result": res})
                 reply_parts.append(res["narrative"])
                 next_steps = ["Clean data if alerts were raised", "Run AutoML pipeline search"]
@@ -333,9 +451,9 @@ class OmniForgeCopilotAgent:
             elif _contains_word(msg, ("fairness", "bias", "disparate")):
                 _require_dataset()
                 if not self.memory.working_state["models"]:
-                    tr = self.tools.invoke("train_automl", {"target_column": target_col, "time_budget_seconds": 15.0})
+                    tr = tools.invoke("train_automl", {"target_column": target_col, "time_budget_seconds": 15.0})
                     executed.append({"tool": "train_automl", "arguments": {"target_column": target_col}, "result": tr})
-                res = self.tools.invoke("audit_fairness", {"target_column": target_col})
+                res = tools.invoke("audit_fairness", {"target_column": target_col})
                 executed.append({"tool": "audit_fairness", "arguments": {"target_column": target_col}, "result": res})
                 eod = res["equalized_odds_diff"]
                 eod_str = f"{eod:.3f}" if eod is not None else "undefined"
@@ -348,9 +466,9 @@ class OmniForgeCopilotAgent:
             elif _contains_word(msg, ("explain", "shap", "interpret", "why")):
                 _require_dataset()
                 if not self.memory.working_state["models"]:
-                    tr = self.tools.invoke("train_automl", {"target_column": target_col, "time_budget_seconds": 15.0})
+                    tr = tools.invoke("train_automl", {"target_column": target_col, "time_budget_seconds": 15.0})
                     executed.append({"tool": "train_automl", "arguments": {"target_column": target_col}, "result": tr})
-                res = self.tools.invoke("explain_model", {"target_column": target_col})
+                res = tools.invoke("explain_model", {"target_column": target_col})
                 executed.append({"tool": "explain_model", "arguments": {"target_column": target_col}, "result": res})
                 top_shap = list(res["local_shap_sample_0"]["attributions"].items())[:5]
                 reply_parts.append(
@@ -362,7 +480,7 @@ class OmniForgeCopilotAgent:
 
             elif _contains_word(msg, ("train", "automl", "model", "predict")):
                 _require_dataset()
-                res = self.tools.invoke("train_automl", {"target_column": target_col, "time_budget_seconds": 25.0})
+                res = tools.invoke("train_automl", {"target_column": target_col, "time_budget_seconds": 25.0})
                 executed.append({"tool": "train_automl", "arguments": {"target_column": target_col}, "result": res})
                 lift = res.get("lift_over_best_baseline")
                 lift_label = f"{lift:+.4f}" if isinstance(lift, (int, float)) else "unavailable"
@@ -386,7 +504,7 @@ class OmniForgeCopilotAgent:
                     )
                     next_steps = ["Load reference dataset", "Load current dataset", "Re-run root-cause diagnosis"]
                 else:
-                    res = self.tools.invoke("root_cause_diagnosis", {"reference_dataset": ref_name, "current_dataset": cur_name})
+                    res = tools.invoke("root_cause_diagnosis", {"reference_dataset": ref_name, "current_dataset": cur_name})
                     executed.append({"tool": "root_cause_diagnosis", "arguments": {"reference_dataset": ref_name, "current_dataset": cur_name}, "result": res})
                     rc = res.get("root_causes", [])
                     sym = res.get("symptoms", [])
@@ -399,7 +517,7 @@ class OmniForgeCopilotAgent:
                     next_steps = ["Remediate upstream root-cause sensors/feeds", "Re-run drift check after remediation", "Register updated model"]
 
             elif _contains_word(msg, ("twin control", "mpc", "closed-loop", "closed loop", "receding horizon", "digital twin control")):
-                res = self.tools.invoke("twin_control", {"n_x": 2, "n_u": 1, "horizon": 10, "n_steps": 8, "dt": 1.0})
+                res = tools.invoke("twin_control", {"n_x": 2, "n_u": 1, "horizon": 10, "n_steps": 8, "dt": 1.0})
                 executed.append({"tool": "twin_control", "arguments": {"n_x": 2, "n_u": 1, "horizon": 10, "n_steps": 8, "dt": 1.0}, "result": res})
                 reply_parts.append(
                     f"C7 Closed-Loop Twin MPC: {res['n_steps_applied']} steps applied, "
@@ -408,7 +526,7 @@ class OmniForgeCopilotAgent:
                 next_steps = ["Inspect trajectory chart", "Tighten state safety bounds", "Export control log"]
 
             elif _contains_word(msg, ("split lock", "split_lock", "leakage guard", "train/test integrity")):
-                res = self.tools.invoke("split_lock", {})
+                res = tools.invoke("split_lock", {})
                 executed.append({"tool": "split_lock", "arguments": {}, "result": res})
                 passed = res.get("passed", False)
                 reply_parts.append(
@@ -419,7 +537,7 @@ class OmniForgeCopilotAgent:
                 next_steps = ["Fix overlapping groups/rows before training", "Re-run split lock"]
 
             elif _contains_word(msg, ("pii audit", "pii_audit", "pseudonymize", "pii guard", "zero trust pii")):
-                res = self.tools.invoke("pii_audit", {"dataset_name": None, "pii_policy": "pseudonymize"})
+                res = tools.invoke("pii_audit", {"dataset_name": None, "pii_policy": "pseudonymize"})
                 executed.append({"tool": "pii_audit", "arguments": {"dataset_name": None, "pii_policy": "pseudonymize"}, "result": res})
                 reply_parts.append(
                     f"C8 PII Audit (policy=pseudonymize): PII detected={res.get('pii_detected')}, "
@@ -428,14 +546,14 @@ class OmniForgeCopilotAgent:
                 next_steps = ["Inspect guarded output dataset", "Re-audit with policy=block to fail-closed"]
 
             elif _contains_word(msg, ("list studios", "studios", "studio overview")):
-                res = self.tools.invoke("list_studios", {})
+                res = tools.invoke("list_studios", {})
                 executed.append({"tool": "list_studios", "arguments": {}, "result": res})
                 studio_names = ", ".join(s["name"] for s in res.get("studios", []))
                 reply_parts.append(f"OmniForge Workbench has {res.get('count', 0)} studios: {studio_names}.")
                 next_steps = ["Open a studio in the Workbench UI", "Run a studio endpoint via API"]
 
             elif _contains_word(msg, ("workspace", "status")):
-                res = self.tools.invoke("workspace_status", {})
+                res = tools.invoke("workspace_status", {})
                 executed.append({"tool": "workspace_status", "arguments": {}, "result": res})
                 reply_parts.append(
                     f"Current workspace state: {len(res.get('loaded_datasets', []))} dataset(s), {len(res.get('trained_models', []))} trained model(s)."
