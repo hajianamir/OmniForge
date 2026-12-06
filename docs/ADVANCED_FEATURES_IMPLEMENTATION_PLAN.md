@@ -63,6 +63,42 @@ See [Phase 2 SDK contracts and verification evidence](PHASE2_CAUSAL_TEMPORAL_LEA
   side-channel resistance, Workbench routes, deployment configuration, and all other
   B15-adjacent Phase 3 IDs. A green slice gate is not a Phase 3 sign-off.
 
+- **B5/B21 + B22 + B10 — semantic metrics, cross-studio lineage, and enforceable
+  contracts: SDK slice delivered and locally verified.** New `omniforge.semantics` package:
+
+  * `semantics.metrics` — versioned `MetricVersion` definitions over a closed `AggregateKind`
+    set, with the null policy *derived* from the aggregate instead of asserted by the caller.
+    `definition_digest` (the text) and `schema_digest` (the column contract) are kept separate
+    so a schema change is attributable to the schema, and `cache_key` folds both.
+    `SemanticMetricRegistry` is idempotent on identical re-registration and raises
+    `MetricVersionConflictError` when a version label would denote two definitions. Evidence
+    fields are full SHA-256 digests; the blake2b-128 frame fingerprint is folded in with a
+    domain-separated hash rather than truncated.
+  * `semantics.engines` — real pandas/DuckDB/Polars execution over a restricted predicate
+    grammar that is **parsed and re-emitted, never forwarded**: no parentheses, functions,
+    `LIKE`, or subqueries, so a caller cannot smuggle SQL through a filter. Cross-engine
+    semantics are fixed and tested (`count` counts rows; `count_non_null`/`count_distinct`
+    skip nulls; all-null `sum` is `0.0`; all-null `mean`/`median` are `NaN`; all-null
+    `min`/`max` are `None`). `assert_engine_parity` *asserts* agreement on values, group-key
+    sets, and NaN-versus-value disagreement, and the guard is itself tested.
+  * `semantics.lineage` — content-addressed DAG with cycle rejection and a single
+    topological pass for **transitive** invalidation, plus an independent reachability oracle
+    over randomly generated DAGs.
+  * `semantics.contracts` — extends the existing `omniforge.data.validation.DataContract`
+    rather than redefining it, and adds a **compatibility matrix as data**: every
+    `SchemaChangeKind` x `ColumnRole` cell is declared, validated for completeness, and
+    asserted cell-by-cell in tests. Verdicts are contract-relative, and "compatible" means
+    structurally compatible only — it does not promise downstream metric values are
+    unchanged.
+
+  Verified locally at CPython 3.12.12 with a live Redis: full suite **2062 passed,
+  10 skipped**, ruff and mypy clean; the metric engines were additionally cross-checked
+  against a from-scratch pure-Python oracle that shares no code with the implementation.
+  **Still open for sign-off:** durable/distributed lineage storage, lineage for Workbench
+  routes, automatic contract migration and backfills, budgeted pushdown cost accounting, and
+  every other remaining Phase 3 ID (B12/B13/B14/B16/B18/B19/B20). A green slice gate is not a
+  Phase 3 sign-off.
+
 ## Phase 4 — Copilot, distributed work, and collaboration
 
 | IDs | Delivery | Independent verification gate |
