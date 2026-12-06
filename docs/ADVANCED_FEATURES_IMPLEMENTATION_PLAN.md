@@ -91,9 +91,16 @@ See [Phase 2 SDK contracts and verification evidence](PHASE2_CAUSAL_TEMPORAL_LEA
     structurally compatible only — it does not promise downstream metric values are
     unchanged.
 
-  Verified locally at CPython 3.12.12 with a live Redis: full suite **2062 passed,
-  10 skipped**, ruff and mypy clean; the metric engines were additionally cross-checked
-  against a from-scratch pure-Python oracle that shares no code with the implementation.
+  Verified locally at CPython 3.12.12 with a live Redis: full suite green, ruff and mypy
+  clean; the metric engines were additionally cross-checked against a from-scratch pure-Python
+  oracle that shares no code with the implementation. The slice was then re-verified in a
+  reproduction of the CI lane (hash-locked deps: DuckDB present, Polars absent, pyarrow
+  present) at **2189 passed, 24 skipped, 0 failed**, and all 13 hosted checks pass on
+  `27c5f4c`. Two earlier hosted failures were a real regression in these tests, not noise:
+  the oracle tests iterated a hard-coded `(pandas, duckdb, polars)` tuple against a lane that
+  does not install Polars. They now derive the engine list from the installed environment,
+  with a test asserting the probe itself so an absent-or-present backend cannot quietly
+  change what was verified.
   **Still open for sign-off:** durable/distributed lineage storage, lineage for Workbench
   routes, automatic contract migration and backfills, budgeted pushdown cost accounting, and
   every other remaining Phase 3 ID (B12/B13/B14/B16/B18/B19/B20). A green slice gate is not a
