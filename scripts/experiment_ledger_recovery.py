@@ -188,6 +188,195 @@ def _check_receipts(db: sqlite3.Connection) -> None:
                 raise RecoveryError(invalid)
 
 
+_CUPED_COLUMNS = {
+    "experiment_cuped": {"experiment_id", "plan", "registered_at", "target"},
+    "experiment_cuped_history": {"experiment_id", "unit_token"},
+    "experiment_cuped_covariates": {"experiment_id", "unit_token", "value", "captured_at"},
+}
+_CUPED_PLAN_FIELDS = {
+    "covariate_name", "closed_at", "target_assignments", "confidence", "coefficient", "center", "reference_rows", "history_digest",
+}
+_CUPED_INVALID = "The ledger contains inconsistent CUPED registration or covariate receipts."
+
+
+def _finite_number(value: object) -> bool:
+    if not isinstance(value, (float, int)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _valid_token(value: object) -> bool:
+    return isinstance(value, str) and _TOKEN.fullmatch(value) is not None
+
+
+def _cuped_plan_limits(raw: object, registered: str, target: object) -> tuple[int, int]:
+    """Validate stored plan shape, not the fit or the historical HMAC."""
+    if not isinstance(raw, str) or not _canonical_receipt_time(registered) or type(target) is not int or not 4 <= target <= 10_000:
+        raise RecoveryError(_CUPED_INVALID)
+    try:
+        plan = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise RecoveryError(_CUPED_INVALID) from exc
+    if not isinstance(plan, dict) or plan.keys() != _CUPED_PLAN_FIELDS:
+        raise RecoveryError(_CUPED_INVALID)
+    name, cutoff = plan["covariate_name"], plan["closed_at"]
+    confidence, reference_rows = plan["confidence"], plan["reference_rows"]
+    if (not isinstance(name, str) or not 1 <= len(name) <= 96 or name != name.strip()
+            or not _canonical_receipt_time(cutoff) or cutoff >= registered
+            or type(plan["target_assignments"]) is not int or plan["target_assignments"] != target
+            or not _finite_number(confidence) or not 0.5 < confidence < 1
+            or not _finite_number(plan["coefficient"]) or not _finite_number(plan["center"])
+            or type(reference_rows) is not int or not 3 <= reference_rows <= 2_000
+            or not _valid_token(plan["history_digest"])):
+        raise RecoveryError(_CUPED_INVALID)
+    return target, reference_rows
+
+
+def _check_cuped(db: sqlite3.Connection) -> None:
+    """Check the pre-treatment evidence in an archive, including unused captures."""
+    tables = dict(db.execute("""
+        SELECT name, type FROM sqlite_schema
+        WHERE name IN ('experiment_cuped', 'experiment_cuped_history', 'experiment_cuped_covariates')
+    """))
+    if not tables:  # A pre-CUPED archive has none of these tables.
+        return
+    for table, required in _CUPED_COLUMNS.items():
+        if tables.get(table) != "table" or not required <= {row[1] for row in db.execute("SELECT * FROM pragma_table_info(?)", (table,))}:
+            raise RecoveryError(_CUPED_INVALID)
+    if db.execute("""
+        SELECT 1 FROM experiment_cuped p
+        LEFT JOIN experiment_catalog c ON c.experiment_id = p.experiment_id COLLATE BINARY
+        WHERE c.experiment_id IS NULL OR typeof(p.experiment_id) != 'text'
+        UNION ALL
+        SELECT 1 FROM experiment_cuped GROUP BY experiment_id COLLATE BINARY HAVING COUNT(*) > 1
+        UNION ALL
+        SELECT 1 FROM experiment_cuped_history h
+        LEFT JOIN experiment_cuped p ON p.experiment_id = h.experiment_id COLLATE BINARY
+        WHERE p.experiment_id IS NULL OR typeof(h.experiment_id) != 'text'
+        UNION ALL
+        SELECT 1 FROM experiment_cuped_covariates v
+        LEFT JOIN experiment_cuped p ON p.experiment_id = v.experiment_id COLLATE BINARY
+        WHERE p.experiment_id IS NULL OR typeof(v.experiment_id) != 'text'
+        LIMIT 1
+    """).fetchone():
+        raise RecoveryError(_CUPED_INVALID)
+    for experiment, raw, registered, target, allocations, fingerprint in db.execute("""
+        SELECT p.experiment_id, p.plan, p.registered_at, p.target, c.allocations, s.fingerprint
+        FROM experiment_cuped p
+        JOIN experiment_catalog c ON c.experiment_id = p.experiment_id COLLATE BINARY
+        JOIN experiment_specs s ON s.experiment_id = c.experiment_id COLLATE BINARY
+    """):
+        if len(_receipt_arms(experiment, allocations, fingerprint)) != 2:
+            raise RecoveryError(_CUPED_INVALID)
+        horizon, reference_rows = _cuped_plan_limits(raw, registered, target)
+        history: set[str] = set()
+        for (token,) in db.execute("""
+            SELECT unit_token FROM experiment_cuped_history WHERE experiment_id = ? COLLATE BINARY
+        """, (experiment,)):
+            if not _valid_token(token) or token in history or len(history) >= reference_rows:
+                raise RecoveryError(_CUPED_INVALID)
+            history.add(token)
+        if len(history) != reference_rows:
+            raise RecoveryError(_CUPED_INVALID)
+        captures: dict[str, str] = {}
+        capture_limit = max(100, 2 * horizon)
+        for token, value, captured in db.execute("""
+            SELECT unit_token, value, captured_at FROM experiment_cuped_covariates WHERE experiment_id = ? COLLATE BINARY
+        """, (experiment,)):
+            if (not _valid_token(token) or token in history or token in captures or len(captures) >= capture_limit
+                    or not _finite_number(value) or not -1_000_000 <= value <= 1_000_000
+                    or not _canonical_receipt_time(captured) or captured < registered):
+                raise RecoveryError(_CUPED_INVALID)
+            captures[token] = captured
+        # Primary receipt checks already proved unique assignments and exact
+        # UTC formatting. Lexical comparison preserves microsecond ordering.
+        for index, (token, assigned) in enumerate(db.execute("""
+            SELECT unit_token, event_time FROM experiment_events
+            WHERE experiment_id = ? COLLATE BINARY AND kind = 'assignment' COLLATE BINARY
+        """, (experiment,)), start=1):
+            captured_at = captures.get(token)
+            if index > horizon or captured_at is None or captured_at >= assigned:
+                raise RecoveryError(_CUPED_INVALID)
+
+
+_MONITORING_REQUIRED = {"arm", "method", "max_trials", "alpha"}
+_SPRT_FIELDS = ("beta", "null_probability", "alternative_probability")
+_MONITORING_INVALID = "The ledger contains an inconsistent sequential monitoring registration."
+
+
+def _monitoring_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    plan = dict(pairs)
+    if len(plan) != len(pairs):
+        raise RecoveryError(_MONITORING_INVALID)
+    return plan
+
+
+def _monitoring_range(value: object, lower: float, upper: float) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and lower <= value <= upper
+
+
+def _check_monitoring_plan(raw: object, arms: set[str]) -> None:
+    """Mirror the persisted SDK plan contract without importing the runtime."""
+    if not isinstance(raw, str):
+        raise RecoveryError(_MONITORING_INVALID)
+    try:
+        plan = json.loads(raw, object_pairs_hook=_monitoring_object)
+    except (ValueError, RecursionError) as exc:
+        raise RecoveryError(_MONITORING_INVALID) from exc
+    if (not isinstance(plan, dict) or not _MONITORING_REQUIRED <= plan.keys()
+            or plan.keys() - _MONITORING_REQUIRED - set(_SPRT_FIELDS)):
+        raise RecoveryError(_MONITORING_INVALID)
+    arm, method, limit = plan["arm"], plan["method"], plan["max_trials"]
+    if (not isinstance(arm, str) or arm not in arms or type(limit) is not int or not 1 <= limit <= 100_000
+            or not _monitoring_range(plan["alpha"], 0.001, 0.5)):
+        raise RecoveryError(_MONITORING_INVALID)
+    beta, null, alternative = (plan.get(field) for field in _SPRT_FIELDS)
+    if method == "confidence_sequence":
+        if any(value is not None for value in (beta, null, alternative)):
+            raise RecoveryError(_MONITORING_INVALID)
+    elif method == "sprt":
+        if (not _monitoring_range(beta, 0.001, 0.5) or not _monitoring_range(null, 0.000001, 0.999999)
+                or not _monitoring_range(alternative, 0.000001, 0.999999) or null == alternative):
+            raise RecoveryError(_MONITORING_INVALID)
+    else:
+        raise RecoveryError(_MONITORING_INVALID)
+
+
+def _check_monitoring(db: sqlite3.Connection) -> None:
+    """Validate registered designs, not statistical assumptions or live prefix states."""
+    table = db.execute("""
+        SELECT name, type FROM sqlite_schema WHERE name = 'experiment_monitoring' COLLATE NOCASE
+    """).fetchone()
+    if table is None:  # A legacy ledger need not support monitoring.
+        return
+    columns = {row[1] for row in db.execute("SELECT * FROM pragma_table_info('experiment_monitoring')")}
+    if table != ("experiment_monitoring", "table") or not {"experiment_id", "plan"} <= columns:
+        raise RecoveryError(_MONITORING_INVALID)
+    if db.execute("""
+        SELECT 1 FROM experiment_monitoring GROUP BY experiment_id COLLATE BINARY HAVING COUNT(*) > 1 LIMIT 1
+    """).fetchone():
+        raise RecoveryError(_MONITORING_INVALID)
+    # CUPED table shape and scope have already been verified if present.
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'experiment_cuped' AND type = 'table'").fetchone():
+        if db.execute("""
+            SELECT 1 FROM experiment_monitoring m JOIN experiment_cuped p
+              ON p.experiment_id = m.experiment_id COLLATE BINARY LIMIT 1
+        """).fetchone():
+            raise RecoveryError(_MONITORING_INVALID)
+    for experiment, catalog_id, plan, allocations, fingerprint in db.execute("""
+        SELECT m.experiment_id, c.experiment_id, m.plan, c.allocations, s.fingerprint
+        FROM experiment_monitoring m
+        LEFT JOIN experiment_catalog c ON c.experiment_id = m.experiment_id COLLATE BINARY
+        LEFT JOIN experiment_specs s ON s.experiment_id = c.experiment_id COLLATE BINARY
+    """):
+        if not isinstance(experiment, str) or experiment != catalog_id:
+            raise RecoveryError(_MONITORING_INVALID)
+        _check_monitoring_plan(plan, _receipt_arms(experiment, allocations, fingerprint))
+
+
 def _expected_digest(expected_sha256: str | None) -> str | None:
     if expected_sha256 is None:
         return None
@@ -278,6 +467,8 @@ def verify_ledger_snapshot(
             _check_snapshot(origin)
             if check_receipts:
                 _check_receipts(origin)
+                _check_cuped(origin)
+                _check_monitoring(origin)
         return digest
     except (OSError, sqlite3.Error, RuntimeError) as exc:
         raise RecoveryError("Could not read or verify the offline SQLite snapshot.") from exc
@@ -344,6 +535,8 @@ def transfer_ledger(
             _check_snapshot(copy)
             if check_receipts:
                 _check_receipts(copy)
+                _check_cuped(copy)
+                _check_monitoring(copy)
         if any(os.path.lexists(sidecar) for sidecar in _sidecars(temporary)):
             raise RecoveryError("The checked snapshot still has SQLite sidecars.")
         with temporary.open("rb") as snapshot:
@@ -384,7 +577,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("destination", type=Path, nargs="?")
     parser.add_argument("--timeout-seconds", type=float, help="SQLite transfer deadline, not a bound on integrity checking")
     parser.add_argument("--expected-sha256", help="Snapshot digest recorded separately, for verify or restore")
-    parser.add_argument("--check-receipts", action="store_true", help="Validate allocations and primary receipts for verify or restore")
+    parser.add_argument("--check-receipts", action="store_true", help="Validate allocations, receipts, CUPED provenance and monitoring registrations for verify or restore")
     args = parser.parse_args(argv)
     receipt_note = "\nExperiment allocation and receipt checks passed." if args.check_receipts else ""
     try:
