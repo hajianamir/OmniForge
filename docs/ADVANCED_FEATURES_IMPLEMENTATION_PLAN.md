@@ -153,6 +153,23 @@ See [Phase 2 SDK contracts and verification evidence](PHASE2_CAUSAL_TEMPORAL_LEA
   file; that needs append-only storage plus external anchoring. Verified locally: 48 slice
   tests, ruff and mypy clean, and the full suite at **2173 passed, 10 skipped**.
 
+- **B18 — C2PA-style content provenance: SDK slice delivered and locally verified.** New
+  `omniforge.reporting.provenance` module producing a **C2PA-shaped** manifest, and explicit
+  about not being a conforming C2PA implementation. Implemented: SHA-256 hard binding of the
+  asset bytes, a canonical JSON claim covering actions (`c2pa.created`/`edited`/`converted`/
+  `published`), assertions and the ingredient DAG, a detached HMAC-SHA256 signature over the
+  claim bytes with a **C2PA-specific domain separation** (so a claim signature cannot be
+  replayed as an artifact signature), and an **independent verifier** that reparses the claim,
+  re-hashes the asset, and reports *every* failure code rather than stopping at the first —
+  distinguishing hard-binding mismatch, claim-digest mismatch, claim malformation, signature
+  invalidity, unsupported version, and missing or mismatched ingredients. **Not implemented
+  and not claimed:** no COSE_Sign1, no X.509, no trust list, no SD-JWT/clustering, no
+  timestamping authority, and no revocation. Because integrity rests on HMAC with a shared
+  secret, a valid manifest proves the bytes are unmodified and that a holder of the workspace
+  key produced the claim — it provides **no public verifiability and no authorship claim**.
+  `signer_id` is an assertion, not an authenticated identity, which is asserted in a test.
+  Verified locally: 30 slice tests, ruff and mypy clean.
+
 ## Phase 4 — Copilot, distributed work, and collaboration
 
 | IDs | Delivery | Independent verification gate |
