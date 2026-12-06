@@ -8,9 +8,9 @@ export const HANDBOOK_CHAPTERS_PART1: StudioChapter[] = [
     studioId: '00',
     chapterNum: 'Chapter 00',
     title: 'Data Ingestion, Intake Audit, Split Lock & Data Relationships',
-    subtitle: 'Multi-source data loading, immutable raw view preservation, zero-leakage Split Lock, and linear/nonlinear relationship diagnostics.',
+    subtitle: 'Multi-source data loading, raw-view preservation, leakage-aware Split Lock, and linear/nonlinear relationship diagnostics.',
     overview:
-      'Studio 00 is the entry point of OmniForge. It handles multi-source ingestion (CSV, Excel, Parquet, JSON, SQL, MS Access, and Benchmark datasets), preserves an immutable raw copy (uap_raw_df), executes InitialIntakeAuditor, enforces Split Lock before any cleaning or modeling, and visualizes pairwise variable relationships (Pearson r, Spearman rho, and Distance Correlation dCor) via interactive charts and tables.',
+      'Studio 00 is the entry point of OmniForge. It handles multi-source ingestion (CSV, Excel, Parquet, JSON, SQL, MS Access, and benchmark datasets), preserves a raw-data view, runs the initial intake audit, and provides Split Lock setup and pairwise relationship diagnostics. Split Lock is a workflow control, not a guarantee that every later analysis path will respect the holdout; verify provenance and split evidence for each run.',
     realWorldApplications: [
       'Onboarding raw enterprise datasets while preserving an unclipped audit copy.',
       'Detecting linear, monotonic, and nonlinear dependencies (dCor) immediately after ingestion.',
@@ -32,15 +32,15 @@ export const HANDBOOK_CHAPTERS_PART1: StudioChapter[] = [
   {
     studioId: '01',
     chapterNum: 'Chapter 01',
-    title: 'Data Ingestion, Automatic Defect Audit, Split Lock & Cleaning',
-    subtitle: 'Multi-source data loading, 6D quality auditing, zero-leakage Train/Test locking, imputation, and outlier remediation.',
+    title: 'Data Preparation, Automatic Defect Audit & Cleaning',
+    subtitle: 'Multi-source data loading, six-dimension quality profiling, leakage-aware Train/Test locking, imputation, and outlier remediation.',
     overview:
-      'Studio 01 is the scientific foundation of every OmniForge workflow. Every statistical test, baseline equation, AutoML ensemble, and live supervisory monitor downstream inherits the data quality and anti-leakage guarantees established here. Immediately upon ingestion, OmniForge runs InitialIntakeAuditor to grade structural and statistical health before you alter a single cell, preserves an immutable copy of Raw Data alongside your Active Data, and records every removed record or dropped column in a forensic audit log.',
+      'Studio 01 provides data preparation and cleaning controls. Intake checks run when data is loaded, and cleaning actions are recorded against the active workspace. Downstream results do not automatically inherit a validity guarantee: check the recorded data snapshot, target/exclusion choices, split, preprocessing fit scope, and method assumptions for each analysis.',
     realWorldApplications: [
       'Industrial SCADA, turbine, HVAC, and IoT sensor telemetry sanitization (handling sensor dropouts, spikes, and formatting noise).',
       'Enterprise ETL & multi-sheet Excel / SQL / MS Access data onboarding with automated schema validation.',
       'Clinical, financial, and supply-chain dataset preparation with regulatory audit trails of every excluded record.',
-      'Zero-leakage Train/Test partitioning prior to machine learning benchmarking.',
+      'Leakage-aware Train/Test partitioning before supported predictive workflows.',
     ],
     stepByStep: [
       'Ingest data from File Upload (CSV/TSV/XLSX/Parquet/JSON), SQL Database Connector, MS Access (.accdb/.mdb), or Benchmark Datasets.',
@@ -57,7 +57,7 @@ export const HANDBOOK_CHAPTERS_PART1: StudioChapter[] = [
         name: 'Anti-Leakage Train/Test Split Lock',
         paradigm: 'Validation Governance',
         whatItDoes:
-          'Separates the dataset into a frozen Training set and an unseen Holdout Test set BEFORE any data-dependent statistics (medians, means, standard deviations, IQR fences, KNN neighborhoods, scalers, or cluster centroids) are computed. This guarantees that validation metrics measure true out-of-sample generalization rather than memorized test statistics.',
+          'Freezes Training and Holdout membership before supported preprocessing steps fit data-dependent statistics. When every fitted transform and selection step respects the lock, this reduces one important source of leakage. It does not by itself guarantee out-of-sample validity: test reuse, target leakage, wrong split design, temporal/group dependence, distribution shift, or an unsupported path can still invalidate evaluation.',
         formula: {
           equation: 'θ_clean = fit(X_train),    X̃_train = transform(X_train; θ_clean),    X̃_test = transform(X_test; θ_clean)',
           symbols: 'θ_clean = learned imputation/outlier/scaling parameters strictly estimated from X_train only.',
@@ -77,7 +77,7 @@ export const HANDBOOK_CHAPTERS_PART1: StudioChapter[] = [
           symbols: 'N_k(i) = k nearest observed rows to row i; w_ir = inverse Euclidean distance; X_{-j} = all columns other than j.',
         },
         whenToUse: 'Median: skewed/outlier-prone numeric columns (safest default). Mean: symmetric bell-shaped columns (<10% missing). KNN/MICE: correlated features with 5–30% missingness (with Split Lock). ffill/Interpolate: chronological time-series.',
-        assumptions: 'Mean/Median assume Missing Completely At Random (MCAR); KNN/MICE handle Missing At Random (MAR) using cross-column covariance.',
+        assumptions: 'No imputer makes a missingness mechanism ignorable by itself. Mean/median imputation can be reasonable under restricted settings such as MCAR but may bias associations and uncertainty; KNN/MICE can use observed predictors under MAR only when the imputation model is adequate and includes relevant variables. MNAR generally needs sensitivity analysis, domain information, or explicit modeling.',
         recommendedParams: 'Enable "Add Missingness Indicator Flags" when missingness exceeds 5% — missingness itself is often predictive (MNAR).',
         pitfalls: 'Never use backward-fill (bfill) on causal time series — it leaks future values backward (OmniForge automatically enforces causal past-only ffill in causal mode).',
       },
@@ -402,8 +402,8 @@ export const HANDBOOK_CHAPTERS_PART1: StudioChapter[] = [
         name: "Welch's Two-Sample t-Test vs. Mann-Whitney U Test",
         paradigm: '2 Independent Groups (Tests 6–7)',
         whatItDoes:
-          "Compares two separate populations (e.g., Machine A vs Machine B). Welch's t-test tests equality of group means WITHOUT assuming equal variances (using Welch-Satterthwaite degrees of freedom). Mann-Whitney U ranks all combined observations and tests whether one group stochastically tends to produce larger values than the other — completely immune to skew and extreme outliers.",
-        nullHypothesis: 'H₀ (Welch): μ₁ = μ₂   |   H₀ (Mann-Whitney): P(X₁ > X₂) = 0.50 (identical stochastic dominance).',
+          "Compares two independent groups (e.g., Machine A vs Machine B). Welch's t-test targets a difference in means without assuming equal variances, using Welch-Satterthwaite degrees of freedom. Mann–Whitney U compares rank ordering/distributions; a simple location-shift interpretation needs additional shape assumptions. It is not immune to outliers, ties, unequal spread, or dependence, and is not generally a test of equal medians.",
+        nullHypothesis: 'H₀ (Welch): μ₁ = μ₂   |   H₀ (Mann–Whitney): equal distributions under the classical two-sample null (with tie handling as implemented); the test is not a general test of equal medians.',
         formula: {
           equation: 'Welch: t = (x̄₁ − x̄₂) / √(s₁²/n₁ + s₂²/n₂)    |    Cohen d = (x̄₁ − x̄₂) / s_pooled    |    U = R₁ − n₁(n₁+1)/2',
           symbols: 'x̄₁, x̄₂ = group means; s₁², s₂² = group variances; R₁ = sum of ranks in group 1.',

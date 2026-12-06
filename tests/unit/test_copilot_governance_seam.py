@@ -58,10 +58,17 @@ class TestScopedRegistry:
 
 
 class TestChatScoping:
-    def test_unscoped_chat_advertises_every_tool(self, agent: OmniForgeCopilotAgent) -> None:
+    def test_default_chat_advertises_only_read_oriented_tools(self, agent: OmniForgeCopilotAgent) -> None:
         response = agent.chat("list the studios")
-        assert len(response.allowed_tools) > 1
         assert "list_studios" in response.allowed_tools
+        assert "summarize_dataset" in response.allowed_tools
+        assert "domain_validate" in response.allowed_tools
+        assert "clean_data" not in response.allowed_tools
+        assert "ingest_data" not in response.allowed_tools
+        assert "train_automl" not in response.allowed_tools
+        assert "register_model" not in response.allowed_tools
+        assert "promote_model" not in response.allowed_tools
+        assert "twin_control" not in response.allowed_tools
 
     def test_scoped_chat_advertises_only_the_list(self, agent: OmniForgeCopilotAgent) -> None:
         response = agent.chat("list the studios", allowed_tools=["list_studios"])
@@ -120,6 +127,13 @@ class TestGovernedRuns:
             agent.run_governed(
                 "run eda", planner, allowed_tools=["list_studios"], max_steps=3
             )
+
+    def test_default_governed_run_cannot_invoke_state_changing_tools(
+        self, agent: OmniForgeCopilotAgent
+    ) -> None:
+        planner = ScriptedPlanner([call("promote_model", model_name="m", version=1)], answer="done")
+        with pytest.raises(ToolNotPermittedError):
+            agent.run_governed("promote model", planner, max_steps=2)
 
     def test_governed_run_respects_the_step_budget(self, agent: OmniForgeCopilotAgent) -> None:
         planner = ScriptedPlanner([call("list_studios")] * 10, answer="done")

@@ -224,7 +224,8 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
             <div className="grid-2">
               <div>
                 <h4>Zero-Shot Classification ({visRes.zero_shot?.backend})</h4>
-                {visRes.zero_shot?.top_label === null && <p>No supported top label.</p>}
+                {visRes.zero_shot?.error && <p className="alert alert-error" role="alert">Analysis unavailable: {visRes.zero_shot.error}</p>}
+                {!visRes.zero_shot?.error && visRes.zero_shot?.top_label === null && <p>No supported top label was produced.</p>}
                 {visRes.zero_shot?.note && <p>{visRes.zero_shot.note}</p>}
                 <SimpleTable
                   title={visRes.zero_shot?.score_kind === 'cosine_similarity' ? 'Cosine similarity' : 'Uncalibrated visual scores'}
@@ -232,9 +233,15 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
                 />
               </div>
               <div>
-                <h4>Detections ({visRes.detections?.n_detections}) &amp; Regions ({visRes.segmentation?.n_segments})</h4>
-                <SimpleTable rows={visRes.segmentation?.regions || []} />
-                <div style={{ marginTop: 10 }}><SimpleTable rows={visRes.detections?.detections || []} /></div>
+                <h4>
+                  Detections ({visRes.detections?.error ? 'unavailable' : (visRes.detections?.n_detections ?? '—')})
+                  {' & '}
+                  Regions ({visRes.segmentation?.error ? 'unavailable' : (visRes.segmentation?.n_segments ?? '—')})
+                </h4>
+                {visRes.detections?.error && <p className="alert alert-error" role="alert">Detection unavailable: {visRes.detections.error}</p>}
+                {!visRes.segmentation?.error && <SimpleTable rows={visRes.segmentation?.regions || []} />}
+                {visRes.segmentation?.error && <p className="alert alert-error" role="alert">Segmentation unavailable: {visRes.segmentation.error}</p>}
+                {!visRes.detections?.error && <div style={{ marginTop: 10 }}><SimpleTable rows={visRes.detections?.detections || []} /></div>}
               </div>
             </div>
           )}

@@ -255,7 +255,7 @@ export const DEEP_SUPPLEMENTS_PART_2: Record<'08' | '09' | '10' | '11' | '12' | 
           'Pack 1 (Executive Brief): Toggle ON Sections 1 (Executive Overview), 6 (AutoML Champion & Equation), 12 (Future Predictions), 14 (Supervisory Status & Fixes) -> Export as PDF + DOCX.',
           'Pack 2 (Full Technical & Regulatory Audit): Toggle Select All (14/14 Sections including Forensic Deleted-Records Log, Statistical Tests, VIF, SHAP & Fairness Card) -> Export as PDF + multi-sheet XLSX + JSON.',
         ],
-        numericalConclusion: 'Both packs share 100% identical traced numbers directly from the active OmniForge session cache — zero manual copy-paste transcription errors.',
+        numericalConclusion: 'Both packs are generated from the same active-session results. Verify each exported value against the source run and inspect any omitted or reformatted fields; this workflow does not prove zero transcription or rendering errors for every export target.',
         engineeringAction: 'Always save the .omniforge project file alongside your exported PDF/XLSX so any future auditor can re-open and re-verify every chart interactively.',
       },
     ],

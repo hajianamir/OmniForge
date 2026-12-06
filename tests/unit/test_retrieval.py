@@ -26,7 +26,6 @@ from omniforge.copilot.retrieval import (
     SearchResult,
     Sensitivity,
     SensitivityError,
-    TenantViolationError,
     chunk_artefact,
     content_digest,
     is_instruction_shaped,
@@ -488,7 +487,7 @@ class TestSearchResult:
         result = index.search("churn model", tenant="acme")
         assert [pair[0] for pair in result.citations] == ["a", "b"]
 
-    def test_exclusion_counts_are_reported(self) -> None:
+    def test_exclusion_counts_are_internal_by_default_and_opt_in_for_auditors(self) -> None:
         index = RetrievalIndex()
         index.add(model_card(tenant="acme", sensitivity=Sensitivity.PUBLIC))
         index.add(model_card(tenant="globex", sensitivity=Sensitivity.PUBLIC))
@@ -497,20 +496,31 @@ class TestSearchResult:
         )
         result = index.search("churn", tenant="acme", clearance=Sensitivity.PUBLIC)
         assert result.excluded_by_tenant == 1
-        # One tenant-matching PUBLIC chunk is visible; the RESTRICTED one is counted as excluded,
-        # so sensitivity and tenant exclusion are reported as separate facts.
         assert len(result.hits) == 1
         assert result.excluded_by_sensitivity == 1
         assert result.candidates_considered == 1
 
+        tenant_payload = result.to_dict()
+        assert "candidates_considered" not in tenant_payload
+        assert "excluded_by_tenant" not in tenant_payload
+        assert "excluded_by_sensitivity" not in tenant_payload
+
+        audit_payload = result.to_dict(include_internal_diagnostics=True)
+        assert audit_payload["candidates_considered"] == 1
+        assert audit_payload["excluded_by_tenant"] == 1
+        assert audit_payload["excluded_by_sensitivity"] == 1
+
 
 class TestErrorHierarchy:
     def test_errors_inherit_from_omni_forge_error(self) -> None:
-        for cls in (RetrievalError, TenantViolationError, SensitivityError):
+        for cls in (RetrievalError, SensitivityError):
             assert issubclass(cls, OmniForgeError)
 
     def test_error_codes_are_distinct(self) -> None:
-        codes = {
-            cls.default_error_code for cls in (RetrievalError, TenantViolationError, SensitivityError)
-        }
-        assert len(codes) == 3
+        codes = {cls.default_error_code for cls in (RetrievalError, SensitivityError)}
+        assert len(codes) == 2
+
+    def test_unrecognized_clearance_raises_sensitivity_error(self) -> None:
+        index = RetrievalIndex()
+        with pytest.raises(SensitivityError, match="recognized Sensitivity"):
+            index.search("churn", tenant="acme", clearance="secret")  # type: ignore[arg-type]

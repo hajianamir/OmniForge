@@ -50,16 +50,10 @@ class RetrievalError(OmniForgeError):
     default_error_code = "OmniForge-RETRIEVAL-001"
 
 
-class TenantViolationError(RetrievalError):
-    """Raised when a request tries to read outside its tenant."""
-
-    default_error_code = "OmniForge-RETRIEVAL-002"
-
-
 class SensitivityError(RetrievalError):
     """Raised when a caller asks for a sensitivity level it is not cleared for."""
 
-    default_error_code = "OmniForge-RETRIEVAL-003"
+    default_error_code = "OmniForge-RETRIEVAL-002"
 
 
 class Sensitivity(SerializableStrEnum):
@@ -223,7 +217,13 @@ class RetrievedChunk:
 
 @dataclass(frozen=True, slots=True)
 class SearchResult:
-    """Outcome of one search, including what was denied so the denial is observable."""
+    """Outcome of one search.
+
+    Exclusion counts and candidate totals are retained for trusted internal audits, but omitted from
+    the default serialized response because they can reveal protected corpus inventory. A service
+    must still derive ``tenant`` and ``clearance`` from authenticated identity; this data structure
+    does not authenticate its caller.
+    """
 
     query: str
     tenant: str
@@ -243,18 +243,28 @@ class SearchResult:
         """True when nothing quotable was found. A caller must say so rather than improvise."""
         return not any(hit.quotable for hit in self.hits)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self, *, include_internal_diagnostics: bool = False) -> dict[str, Any]:
+        """Serialize the authorized result without exposing corpus-denial counts by default.
+
+        ``include_internal_diagnostics`` is for trusted operator/audit contexts only. It must not be
+        enabled for a tenant-facing response unless the caller is authorized to learn aggregate
+        information about other tenants' and higher-sensitivity documents.
+        """
+        payload: dict[str, Any] = {
             "query": self.query,
             "tenant": self.tenant,
             "hits": [hit.to_dict() for hit in self.hits],
             "citations": [list(pair) for pair in self.citations],
             "no_evidence": self.no_evidence,
-            "candidates_considered": self.candidates_considered,
-            "excluded_by_tenant": self.excluded_by_tenant,
-            "excluded_by_sensitivity": self.excluded_by_sensitivity,
-            "excluded_unquotable": self.excluded_unquotable,
         }
+        if include_internal_diagnostics:
+            payload.update(
+                candidates_considered=self.candidates_considered,
+                excluded_by_tenant=self.excluded_by_tenant,
+                excluded_by_sensitivity=self.excluded_by_sensitivity,
+                excluded_unquotable=self.excluded_unquotable,
+            )
+        return payload
 
 
 class Scorer:
@@ -407,8 +417,11 @@ class RetrievalIndex:
             raise RetrievalError("A retrieval query must name a tenant.")
         if top_k < 1:
             raise RetrievalError("top_k must be at least 1.")
-        if clearance.rank < Sensitivity.PUBLIC.rank:  # pragma: no cover - enum guarantees this
-            raise SensitivityError("Unknown clearance level.")
+        if not isinstance(clearance, Sensitivity):
+            raise SensitivityError(
+                "Clearance must be a recognized Sensitivity level.",
+                context={"clearance_type": type(clearance).__name__},
+            )
 
         allowed_kinds = set(kinds) if kinds is not None else None
         visible: list[Chunk] = []

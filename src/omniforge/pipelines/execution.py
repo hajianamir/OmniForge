@@ -56,7 +56,7 @@ class BackendUnavailableError(ExecutionError):
 
 
 class TaskFailedError(ExecutionError):
-    """Raised when a task exhausts its retries."""
+    """Raised by ``Executor.run(..., raise_on_failure=True)`` when tasks exhaust their retries."""
 
     default_error_code = "OmniForge-EXEC-003"
 
@@ -467,8 +467,14 @@ class Executor:
         self.cancellation = cancellation or CancellationToken()
         self.retry_backoff_seconds = retry_backoff_seconds
 
-    def run(self, plan: Plan) -> PlanResult:
-        """Execute every task in the plan, preserving declaration order in the results."""
+    def run(self, plan: Plan, *, raise_on_failure: bool = False) -> PlanResult:
+        """Execute every task in declaration order and optionally raise for exhausted tasks.
+
+        By default, individual task failures are represented in the returned :class:`PlanResult`,
+        which supports batch reporting. Set ``raise_on_failure`` when the caller requires an
+        exception-based control flow; the exception context includes each failed task's name,
+        partition, attempts, and safe error summary.
+        """
         started = time.monotonic()
         results: list[TaskResult] = []
         cancelled = False
@@ -487,12 +493,30 @@ class Executor:
         if cancelled:
             # A cancelled plan is not a successful plan, even though the tasks that ran did fine.
             self._assert_no_silent_failure(results)
-        return PlanResult(
+        result = PlanResult(
             backend=self.backend,
             results=tuple(results),
             elapsed_seconds=elapsed,
             plan_digest=plan.digest,
         )
+        failed = [task for task in result.results if task.status is TaskStatus.FAILED]
+        if raise_on_failure and failed:
+            raise TaskFailedError(
+                f"{len(failed)} task(s) exhausted their retries.",
+                context={
+                    "plan_digest": result.plan_digest,
+                    "failed_tasks": [
+                        {
+                            "name": task.name,
+                            "partition": task.partition,
+                            "attempts": task.attempts,
+                            "error": task.error,
+                        }
+                        for task in failed
+                    ],
+                },
+            )
+        return result
 
     def _assert_no_silent_failure(self, results: Sequence[TaskResult]) -> None:
         cancelled = [r.name for r in results if r.status is TaskStatus.CANCELLED]

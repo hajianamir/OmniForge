@@ -243,6 +243,16 @@ class TestExecution:
         assert task_result.attempts == 3  # one initial attempt plus two retries
         assert "transient failure" in (task_result.error or "")
 
+    def test_run_can_raise_task_failed_error_with_retry_evidence(self) -> None:
+        body = CountingTask(fail_times=10)
+        plan = Plan(name="p", tasks=(TaskSpec(name="broken", fn=body, max_retries=1),))
+        with pytest.raises(TaskFailedError, match="exhausted their retries") as exc_info:
+            Executor().run(plan, raise_on_failure=True)
+        failed = exc_info.value.context["failed_tasks"]
+        assert failed[0]["name"] == "broken"
+        assert failed[0]["attempts"] == 2
+        assert "transient failure" in failed[0]["error"]
+
     def test_zero_retries_fails_after_one_attempt(self) -> None:
         body = CountingTask(fail_times=1)
         plan = Plan(name="p", tasks=(TaskSpec(name="t", fn=body, max_retries=0),))

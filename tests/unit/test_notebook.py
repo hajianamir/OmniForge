@@ -29,6 +29,7 @@ from omniforge.pipelines.notebook import (
     RevokedSiteError,
     SessionError,
     SessionEvent,
+    StaleRevisionError,
     TextOperation,
     UnsafeCellError,
     converge,
@@ -123,6 +124,19 @@ class TestStatementValidation:
 
 
 class TestCellSessionExecution:
+    def test_connection_disables_duckdb_external_access(self) -> None:
+        with CellSession() as session:
+            assert session.execute(
+                "select current_setting('enable_external_access') as external_access"
+            ).rows == ((False,),)
+
+    def test_duckdb_engine_rejects_external_file_reads_even_bypassing_validator(self) -> None:
+        duckdb = pytest.importorskip("duckdb")
+        with CellSession() as session:
+            connection = session._connection()
+            with pytest.raises(duckdb.Error):
+                connection.execute("select * from read_csv_auto('/etc/passwd')").fetchall()
+
     def test_selects_from_a_registered_frame(self) -> None:
         with CellSession() as session:
             session.register("sales", frame())
@@ -438,6 +452,50 @@ class TestConvergence:
         assert unified.text == a.text
         assert unified.digest == a.digest
 
+    def test_remote_child_before_parent_raises_stale_revision_then_can_retry(self) -> None:
+        source = CollaborativeDocument(document_id="d", site="a")
+        parent = source.insert(0, "a")[0]
+        child = TextOperation(
+            op_id="1@b", position=Position(1, "b"), kind="insert", char="b", parent=parent.position
+        )
+        receiver = CollaborativeDocument(document_id="d", site="receiver")
+        with pytest.raises(StaleRevisionError, match="parent position"):
+            receiver.apply_remote(child)
+        assert receiver.text == ""
+        assert receiver.apply_remote(parent)
+        assert receiver.apply_remote(child)
+        assert receiver.text == "ab"
+
+    def test_merge_replays_causal_dependencies_not_arrival_order(self) -> None:
+        source = CollaborativeDocument(document_id="d", site="a")
+        parent = source.insert(0, "a")[0]
+        child = TextOperation(
+            op_id="1@b", position=Position(2, "b"), kind="insert", char="b", parent=parent.position
+        )
+        receiver = CollaborativeDocument(document_id="d", site="receiver")
+        receiver._merge_events(
+            [SessionEvent(operation=child, author="b"), SessionEvent(operation=parent, author="a")]
+        )
+        assert receiver.text == "ab"
+        assert len(receiver.history) == 2
+
+    def test_unresolvable_merge_raises_stale_revision_without_partial_apply(self) -> None:
+        child = TextOperation(
+            op_id="1@b", position=Position(2, "b"), kind="insert", char="b",
+            parent=Position(1, "missing"),
+        )
+        receiver = CollaborativeDocument(document_id="d", site="receiver")
+        with pytest.raises(StaleRevisionError, match="causal prerequisites"):
+            receiver._merge_events([SessionEvent(operation=child, author="b")])
+        assert receiver.text == ""
+        assert not receiver.history
+
+    def test_converge_rejects_mixed_document_ids(self) -> None:
+        a = CollaborativeDocument(document_id="a", site="a")
+        b = CollaborativeDocument(document_id="b", site="b")
+        with pytest.raises(SessionError, match="different identities"):
+            converge([a, b])
+
     def test_converge_requires_a_document(self) -> None:
         with pytest.raises(SessionError, match="at least one"):
             converge([])
@@ -472,15 +530,29 @@ class TestRevocation:
         assert a.revoke("b", reason="offboarded") == 1
         assert a.revoked == frozenset({"b"})
 
-    def test_revoked_site_operations_are_skipped_during_merge(self) -> None:
+    def test_revocation_preserves_observed_history_and_blocks_later_writes(self) -> None:
         a = CollaborativeDocument(document_id="d", site="a")
         b = CollaborativeDocument(document_id="d", site="b")
         a.insert(0, "mine")
         b.insert(0, "theirs")
-        b.revoke("a")
         b.merge(a)
-        assert "mine" not in b.text
+        cutoff = max(event.operation.position.counter for event in b.history if event.author == "a")
+        b.revoke("a")
+        with pytest.raises(RevokedSiteError):
+            b.apply_remote(a.insert(len(a.text), "!")[0])
+        b.merge(a)
+        assert "mine" in b.text
         assert "theirs" in b.text
+        assert len(b.history) == 10  # four historical inserts from site a and six from site b
+        assert b.revocation_cutoffs["a"] == cutoff
+
+    def test_local_site_cannot_write_after_its_own_revocation(self) -> None:
+        document = CollaborativeDocument(document_id="d", site="a")
+        document.insert(0, "before")
+        document.revoke("a")
+        with pytest.raises(RevokedSiteError):
+            document.insert(len(document.text), "after")
+        assert document.text == "before"
 
     def test_blank_site_cannot_be_revoked(self) -> None:
         with pytest.raises(SessionError, match="site identifier"):
