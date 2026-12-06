@@ -2,6 +2,8 @@
 
 from omniforge.features.embeddings import EmbeddingGenerator
 from omniforge.features.engineering import FeatureConfig, FeatureEngineeringPipeline
+from omniforge.features.inverse_regression import InverseRegressionProjection, fit_inverse_regression
+from omniforge.features.manifold import ManifoldProjection, fit_manifold
 from omniforge.features.selection import FeatureSelectionReport, FeatureSelector
 from omniforge.features.store_client import FeatureStoreClient
 
@@ -12,4 +14,8 @@ __all__ = [
     "FeatureSelectionReport",
     "FeatureSelector",
     "FeatureStoreClient",
+    "InverseRegressionProjection",
+    "ManifoldProjection",
+    "fit_inverse_regression",
+    "fit_manifold",
 ]

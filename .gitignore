@@ -16,6 +16,8 @@ env/
 
 # Testing & linting
 .pytest_cache/
+.hypothesis/
+/mutants/
 .mypy_cache/
 .ruff_cache/
 .coverage

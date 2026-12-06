@@ -2241,6 +2241,10 @@ def s02_data_mining(req: MiningReq, x_session_id: str | None = Header(default="d
 # Studio 03 — Universal Diagnostics, Baselines & Risk
 # ---------------------------------------------------------------------------
 from omniforge.api.studios.charts_hub import router as charts_hub_router  # noqa: E402
+from omniforge.api.studios.cluster_regression import router as cluster_regression_router  # noqa: E402
+from omniforge.api.studios.experiments import router as experiments_router  # noqa: E402
+from omniforge.api.studios.heldout_auc import router as heldout_auc_router  # noqa: E402
+from omniforge.api.studios.mean_comparison import router as mean_comparison_router  # noqa: E402
 from omniforge.api.studios.s00_ingestion import router as s00_router  # noqa: E402
 from omniforge.api.studios.s01_cleaning import router as s01_router  # noqa: E402
 from omniforge.api.studios.s02_mining import resolve_mining_target, run_mining_component  # noqa: E402
@@ -2259,6 +2263,10 @@ from omniforge.api.studios.s13_copilot import router as s13_router  # noqa: E402
 from omniforge.api.studios.s14_supervisory import router as s14_router  # noqa: E402
 
 router.include_router(charts_hub_router)
+router.include_router(experiments_router)
+router.include_router(mean_comparison_router)
+router.include_router(heldout_auc_router)
+router.include_router(cluster_regression_router)
 router.include_router(s00_router)
 router.include_router(s01_router)
 router.include_router(s02_router)

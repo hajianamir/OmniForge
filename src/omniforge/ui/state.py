@@ -49,6 +49,7 @@ _DOWNSTREAM_KEYS: tuple[str, ...] = (
     "uap_active_y_test",
     "uap_active_holdout_fingerprint",
     "uap_active_holdout_model",
+    "_uap_native_auc_holdout",
     "uap_model_equations",
     "uap_baseline_equations",
     "uap_dl_benchmark_df",
@@ -907,6 +908,7 @@ def record_active_holdout(state: dict[str, Any]) -> None:
     """Record the holdout for a newly published champion and invalidate old evidence."""
     from omniforge.mlops.fairness_evidence import holdout_fingerprint
 
+    state["_uap_native_auc_holdout"] = None
     X_test, y_test = state.get("uap_active_X_test"), state.get("uap_active_y_test")
     state["uap_active_holdout_fingerprint"] = (
         holdout_fingerprint(X_test, y_test)

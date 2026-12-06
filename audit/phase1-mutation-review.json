@@ -1,0 +1,742 @@
+[
+  {
+    "name": "omniforge.evaluation.mean_inference.x_cliffs_delta__mutmut_18",
+    "decision": "require_kill",
+    "rationale": "Arm reversal reverses the sign of Cliff’s delta.",
+    "patch_sha256": "3b1bd00b315319ff3b4e3790d5207febf64ae298a06bf27c5e0a8e2d1f17fdbc"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x_cliffs_delta__mutmut_25",
+    "decision": "require_kill",
+    "rationale": "Ties contribute zero to the signed pair count.",
+    "patch_sha256": "c767b5b0788f40023693532f74481ae36ee0eaaa8c55fcb424688c2a8f49e030"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x_hedges_g__mutmut_2",
+    "decision": "require_kill",
+    "rationale": "Extended-range arithmetic is preserved in the first sample.",
+    "patch_sha256": "9d3a3e4e13e29fb7d739434e1147c01641e6099d532fd8f6cd19de80a22e5fc2"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x_hedges_g__mutmut_9",
+    "decision": "require_kill",
+    "rationale": "Extended-range arithmetic is preserved in the second sample.",
+    "patch_sha256": "a6962664495d0dc2e0ed09c4bf25ec5aeeb66577e4d646fb61c929edb55a2371"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x_hedges_g__mutmut_47",
+    "decision": "require_kill",
+    "rationale": "The first sample contributes n−1 degrees of freedom to the pooled variance.",
+    "patch_sha256": "14fb35545013c4b4c3b79f9a9aa2ed3e941248e7608499897d55de4b7f500d05"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x_hedges_g__mutmut_70",
+    "decision": "require_kill",
+    "rationale": "The exact small-sample correction divides by the beta function.",
+    "patch_sha256": "891daf4795af8280f501b4c675869a0f172cc166b722d008ac12618183d5fc98"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x__mean_contrast__mutmut_66",
+    "decision": "require_kill",
+    "rationale": "A single variable Welch arm contributes n−1 degrees of freedom.",
+    "patch_sha256": "8d93d496296be97f4329b6137f6093d5fc06d3265e9a4e68df073e51a126bbcb"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x__mean_contrast__mutmut_92",
+    "decision": "require_kill",
+    "rationale": "Welch–Satterthwaite adds both fourth-power terms.",
+    "patch_sha256": "4cc264a22673b4f15a7e58750b48208743ebee818f99d26f5263667440b1a184"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x__studentized_gap__mutmut_2",
+    "decision": "require_kill",
+    "rationale": "The null-centered statistic subtracts the boundary.",
+    "patch_sha256": "c6d4e3cdf170f0db9322d2d5c821a2cad4d1bcb345e66d60fdc4b77c3eb3db64"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x_tost_equivalence__mutmut_65",
+    "decision": "require_kill",
+    "rationale": "The result retains the prespecified alpha.",
+    "patch_sha256": "7be3e76b53d8f6273932eb6a511c427066a4bcd339747cbb465678332e8f1b91"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x_tost_equivalence__mutmut_80",
+    "decision": "require_kill",
+    "rationale": "A p-value equal to alpha does not establish equivalence.",
+    "patch_sha256": "59018e0195e5b921aab10f8ab7ae868db71f68d7b74533fcb62cc98937276d4a"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x_non_inferiority_test__mutmut_33",
+    "decision": "require_kill",
+    "rationale": "The requested non-inferiority direction controls the sign.",
+    "patch_sha256": "4ceea1885cb66dd659742fd7971663d1586bd4684bc034c8022f7cacb04e6f8a"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x_non_inferiority_test__mutmut_40",
+    "decision": "require_kill",
+    "rationale": "The null boundary is a tolerated loss, not a gain.",
+    "patch_sha256": "aa05a01bb734ffac63c840ea010c93112eb20f64884eb67ff91624e54005f8ac"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x_non_inferiority_test__mutmut_66",
+    "decision": "require_kill",
+    "rationale": "The result retains the specified tolerated loss.",
+    "patch_sha256": "cf57ae34d7041fb726337d3f364be9707bad9d5224f3001aa3d43ad96a9b1159"
+  },
+  {
+    "name": "omniforge.evaluation.mean_inference.x_non_inferiority_test__mutmut_80",
+    "decision": "require_kill",
+    "rationale": "A p-value equal to alpha does not establish non-inferiority.",
+    "patch_sha256": "0fbd71ead0e489a807117be0b6eba450f842ad3377e075b9b8dec8dd9c04b591"
+  },
+  {
+    "name": "omniforge.evaluation.bootstrap.x_bca_interval__mutmut_115",
+    "decision": "require_kill",
+    "rationale": "BCa acceleration divides standardized cubed influence by six.",
+    "patch_sha256": "fe70d49e37d7311cd6345273f29764241d660cd456dd98490d9f81dde292767f"
+  },
+  {
+    "name": "omniforge.evaluation.bootstrap.x_bca_interval__mutmut_132",
+    "decision": "require_kill",
+    "rationale": "The BCa adjustment denominator subtracts acceleration times the shifted quantile.",
+    "patch_sha256": "30c5dd9307113c2f901304a9d647d6de426d0b7ed67de275ccee169edcbaedf5"
+  },
+  {
+    "name": "omniforge.evaluation.bootstrap.x_cluster_bootstrap_interval__mutmut_78",
+    "decision": "require_kill",
+    "rationale": "The two-sided cluster interval splits its error mass evenly.",
+    "patch_sha256": "5196a0f2e64a604e6b9570e2c2877de9e1a0fc1610d3ec70beba7c0f8b60ef66"
+  },
+  {
+    "name": "omniforge.evaluation.holdout_inference.x__placements__mutmut_20",
+    "decision": "require_kill",
+    "rationale": "AUC ties receive half credit via both search boundaries.",
+    "patch_sha256": "36991e3b7bb0e1bb85c514d16770c2d5285f8f4d23aeef58046756f86fa54f8b"
+  },
+  {
+    "name": "omniforge.evaluation.holdout_inference.x_delong_auc_test__mutmut_96",
+    "decision": "require_kill",
+    "rationale": "DeLong variance adds both placement variance components.",
+    "patch_sha256": "e36fc9f98d85d7b5ebc1a76f50f74767b0600ffc36620e4e22813fe53b0812f0"
+  },
+  {
+    "name": "omniforge.evaluation.holdout_inference.x_delong_auc_test__mutmut_136",
+    "decision": "require_kill",
+    "rationale": "The lower DeLong limit subtracts the confidence radius.",
+    "patch_sha256": "df53f3d7b545eff9ee9f89147edb830871b734a04e4744f580fc4f45c8a9271a"
+  },
+  {
+    "name": "omniforge.evaluation.holdout_inference.x_paired_permutation_test__mutmut_165",
+    "decision": "require_kill",
+    "rationale": "Exact permutation inference includes ties at the observed threshold.",
+    "patch_sha256": "aa9761a4c7cfd31a2916052cff3b1e82df910161f9df99a5df80dded4526b458"
+  },
+  {
+    "name": "omniforge.evaluation.holdout_inference.x_paired_permutation_test__mutmut_170",
+    "decision": "require_kill",
+    "rationale": "Sampled permutations apply the plus-one correction.",
+    "patch_sha256": "b145f312a6e00a9b26d679f1b5c19326bf29dacd6ac43da07f53aec9c7b49138"
+  },
+  {
+    "name": "omniforge.evaluation.cluster_inference.x__fit__mutmut_117",
+    "decision": "require_kill",
+    "rationale": "CR1 uses the cluster count divided by the cluster count minus one.",
+    "patch_sha256": "07f802c45dc5fdb7036191728a1e2375e7f82855efc7cb4d913ac857c837e6c7"
+  },
+  {
+    "name": "omniforge.evaluation.cluster_inference.x_wild_cluster_bootstrap_test__mutmut_60",
+    "decision": "require_kill",
+    "rationale": "The restricted wild bootstrap imposes the null with the correct residual shift.",
+    "patch_sha256": "286471d9f3106e92f83ae8bbd8bf4ae41ab7bfe7b533b97cc4669837f7717007"
+  },
+  {
+    "name": "omniforge.evaluation.cluster_inference.x_wild_cluster_bootstrap_test__mutmut_136",
+    "decision": "require_kill",
+    "rationale": "Numerical tolerance must include rather than exclude ties in wild bootstrap evidence.",
+    "patch_sha256": "62c6f11fbedaa3a127295b29a15ce196a7d428133f0d42b04eb91a075156bfca"
+  },
+  {
+    "name": "omniforge.evaluation.sequential.x_bernoulli_confidence_sequence__mutmut_50",
+    "decision": "require_kill",
+    "rationale": "The confidence sequence evidence cutoff is minus log alpha.",
+    "patch_sha256": "2d954bb9a8eaa0a60fafb89e53891183e196f989a94794f88dd6baf473a6ad11"
+  },
+  {
+    "name": "omniforge.evaluation.sequential.x_bernoulli_sprt__mutmut_48",
+    "decision": "require_kill",
+    "rationale": "The SPRT upper boundary is minus log alpha.",
+    "patch_sha256": "7d95d0faac6e47100258b9e927b2fa1f8185e6246c46fdd37a0ecff9fea6dc1c"
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x__posterior__mutmut_30",
+    "decision": "require_kill",
+    "rationale": "The beta posterior adds failures, not trials plus successes, to beta.",
+    "patch_sha256": "c711bb81af95c2db149c2e1a26164f68aa58728104302db9516dd096925825d1"
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x_bayesian_ab_test__mutmut_55",
+    "decision": "require_kill",
+    "rationale": "Practical equivalence is the probability left after removing both disjoint tails.",
+    "patch_sha256": "86458a733f14175550f958f7cfc1222503589c58d7b9730d2f54481f9b12abf0"
+  },
+  {
+    "name": "omniforge.evaluation.bootstrap.x_bca_interval__mutmut_53",
+    "decision": "require_kill",
+    "patch_sha256": "cf03d7fbc16e2542792bb80c7ac3dc9b2964fe522ac6c3e28c4c1a45b38c904f",
+    "rationale": "BCa bias correction splits observed-estimate ties equally; subtracting half the ties changes interval endpoints."
+  },
+  {
+    "name": "omniforge.evaluation.bootstrap.x_cluster_bootstrap_interval__mutmut_39",
+    "decision": "require_kill",
+    "patch_sha256": "3bb4ef4e6129b6b8261932fa0acca63bc57dc478bf41fac1a5e11f047f08d12c",
+    "rationale": "Default sort need not preserve observation order inside a resampled cluster; the statistic can observe that order."
+  },
+  {
+    "name": "omniforge.evaluation.bootstrap.x_cluster_bootstrap_interval__mutmut_70",
+    "decision": "require_kill",
+    "patch_sha256": "b48ae21faf9abcc3e5b52d5ff515bb2b450aba3efa7c267b83b9ab811a8f5178",
+    "rationale": "Each replicate must draw as many complete clusters as observed, not a single cluster."
+  },
+  {
+    "name": "omniforge.experiments.design.x_assign_arm__mutmut_12",
+    "decision": "require_kill",
+    "patch_sha256": "8af712bbef191b3e0d719aac4406ea1471f255463c8bfce97040300ade6d5d86",
+    "rationale": "Adding the residue to the rejection ceiling admits nonuniform HMAC buckets."
+  },
+  {
+    "name": "omniforge.experiments.design.x_assign_arm__mutmut_40",
+    "decision": "equivalent",
+    "patch_sha256": "b4575b88bd46a9504c7edaff326133a1a23d21fc01c713d6ced8d75c121180dd",
+    "rationale": "Python 3.12+ defaults int.from_bytes byteorder to big; omitting the explicit big argument preserves conversion of the HMAC bytes.",
+    "source_sha256": "56da9686596a94fade83b8c2b9c197ae9eb71d5e2703fb01f5ee160a3d8ae8ea"
+  },
+  {
+    "name": "omniforge.experiments.design.x_assign_arm__mutmut_43",
+    "decision": "require_kill",
+    "patch_sha256": "85359fcfa83953c4916d16937e56fa13a245db3c02ec8f5a38558be103c65d9d",
+    "rationale": "The first inadmissible HMAC integer is the ceiling itself; it must not enter the bucket mapping."
+  },
+  {
+    "name": "omniforge.experiments.design.x_assign_arm__mutmut_48",
+    "decision": "require_kill",
+    "patch_sha256": "85954187e2969500417eabf9de9457764be7dca2f6ca44bd934d0469dc9a9587",
+    "rationale": "Rejection sampling must increment the domain-separation counter for a retry."
+  },
+  {
+    "name": "omniforge.experiments.design.x_assign_arm__mutmut_58",
+    "decision": "require_kill",
+    "patch_sha256": "3868521f698673ec91ceab1f08478c79451f6c5be7f917465d4cda26cd50a4dc",
+    "rationale": "An integer bucket equal to an arm boundary belongs to the next arm."
+  },
+  {
+    "name": "omniforge.experiments.design.x_sample_ratio_mismatch__mutmut_39",
+    "decision": "require_kill",
+    "patch_sha256": "c0a9a5ac51af71f4c6fe1333d8459d0d282959e97a6265fddb69527f15bcc497",
+    "rationale": "Exactly five expected assignments is sufficient for the registered Pearson SRM diagnostic."
+  },
+  {
+    "name": "omniforge.experiments.design.x_sample_ratio_mismatch__mutmut_47",
+    "decision": "require_kill",
+    "patch_sha256": "5d7a415b3b985fd9600bfbe40d17b51727d7907b2df6572e4f9bc984d88a8ab6",
+    "rationale": "Pearson contributions divide squared deviations by the expected count."
+  },
+  {
+    "name": "omniforge.experiments.design.x_sample_ratio_mismatch__mutmut_56",
+    "decision": "equivalent",
+    "patch_sha256": "597240c4072ad654db709bf60fe4b49109dde6912b041ff77a03bf0186f9360e",
+    "rationale": "The two vectors are built from the same validated immutable allocation: one count and one expectation per arm. The strict zip flag cannot affect iteration on this supported input.",
+    "source_sha256": "56da9686596a94fade83b8c2b9c197ae9eb71d5e2703fb01f5ee160a3d8ae8ea"
+  },
+  {
+    "name": "omniforge.experiments.design.x_sample_ratio_mismatch__mutmut_59",
+    "decision": "require_kill",
+    "patch_sha256": "0490b134326b55d56672c38197b31a1c74595ccdce2055014d60196b55ffd470",
+    "rationale": "The SRM chi-square reference has number of arms minus one degrees of freedom."
+  },
+  {
+    "name": "omniforge.experiments.design.xǁCupedAdjustmentǁadjust__mutmut_11",
+    "decision": "require_kill",
+    "patch_sha256": "d0a7f491c6b53598764938227bfebf4ba7ae4444d69c276e90bf0564d6ada883",
+    "rationale": "The fitted historical references and experimental IDs must be disjoint."
+  },
+  {
+    "name": "omniforge.experiments.design.xǁCupedAdjustmentǁadjust__mutmut_26",
+    "decision": "require_kill",
+    "patch_sha256": "d5f1e60e6fd2484c10850bdd7bf817e83f8d38528f829fe4edde58d0afd963d4",
+    "rationale": "An invalid covariate receipt time or an invalid historical cutoff must independently prevent adjustment."
+  },
+  {
+    "name": "omniforge.experiments.design.xǁCupedAdjustmentǁadjust__mutmut_28",
+    "decision": "require_kill",
+    "patch_sha256": "5c1d3e6e22dfbc1f102c2f2e50aa93ed86837c9d5fd467fa5b972f7561d56458",
+    "rationale": "A covariate measured at assignment does not strictly precede assignment."
+  },
+  {
+    "name": "omniforge.experiments.design.xǁCupedAdjustmentǁadjust__mutmut_29",
+    "decision": "require_kill",
+    "patch_sha256": "269b7c0b9d5fde66572c24b711c6ca577258031ca5703b7563246d13e6714d1c",
+    "rationale": "The historical cohort cutoff must also strictly precede assignment."
+  },
+  {
+    "name": "omniforge.experiments.design.xǁCupedAdjustmentǁadjust__mutmut_53",
+    "decision": "require_kill",
+    "patch_sha256": "8f581cff55a54e90c385be6545be5ff733d4f151e3be8030ea7ebe215172c49f",
+    "rationale": "Subtract, rather than add, the frozen historical slope times the centered covariate."
+  },
+  {
+    "name": "omniforge.experiments.cuped.x_compute_cuped__mutmut_3",
+    "decision": "require_kill",
+    "rationale": "An incomplete horizon or a wrong reference count independently invalidates CUPED.",
+    "patch_sha256": "0c5cac64ac8257c4ec93d893965ff833dfe5afea888923478bf51c72f1569292"
+  },
+  {
+    "name": "omniforge.experiments.cuped.x_compute_cuped__mutmut_10",
+    "decision": "require_kill",
+    "rationale": "A Boolean is not a registered binary integer outcome, even when equal to one.",
+    "patch_sha256": "3e7b00ff7d6db3d727c49a9eef9794b55685f1ceba2efe802fbd93d246d5d53f"
+  },
+  {
+    "name": "omniforge.experiments.cuped.x_compute_cuped__mutmut_11",
+    "decision": "require_kill",
+    "rationale": "An unregistered arm invalidates the cohort even if both registered arms remain estimable.",
+    "patch_sha256": "78975dc7f2b0d742abea61961f95694f7b63bae183884a12ae2301a606f45095"
+  },
+  {
+    "name": "omniforge.experiments.cuped.x_compute_cuped__mutmut_73",
+    "decision": "require_kill",
+    "rationale": "The CUPED confidence radius multiplies the t critical value by the standard error.",
+    "patch_sha256": "822a620a24c7ca59f1e0c13b463256b73db56019130a8863a30a31c18a6367fe"
+  },
+  {
+    "name": "omniforge.experiments.cuped.x_compute_cuped__mutmut_79",
+    "decision": "require_kill",
+    "rationale": "The two-sided CUPED interval assigns half the error probability to each tail.",
+    "patch_sha256": "c34992a52f466c25d7bce9ab13122bf43f7e9bdb5abeb53f4e925f266fe74902"
+  },
+  {
+    "name": "omniforge.experiments.cuped.x_compute_cuped__mutmut_84",
+    "decision": "require_kill",
+    "rationale": "The lower CUPED interval endpoint subtracts the radius.",
+    "patch_sha256": "be33f8da437645d5038b5cea99ac33363d79e39045768a389e36edfb0a9ddea9"
+  },
+  {
+    "name": "omniforge.experiments.cuped.x_compute_cuped__mutmut_120",
+    "decision": "require_kill",
+    "rationale": "The raw contrast is the first rate minus the second rate.",
+    "patch_sha256": "8b36ba27b48a012cc1203199f378047928b6b46635b14a01fad121e888d8ee54"
+  },
+  {
+    "name": "omniforge.experiments.cuped.x_compute_cuped__mutmut_123",
+    "decision": "require_kill",
+    "rationale": "The CUPED two-sided p-value doubles the Welch t tail probability.",
+    "patch_sha256": "3af381606aa7f753ad4b43259f597b7aacada8042a29a1b89428b5cef1ae6da1"
+  },
+  {
+    "name": "omniforge.experiments.cuped.xǁCupedRegistrationǁfreeze__mutmut_12",
+    "decision": "require_kill",
+    "rationale": "The 2,000-row historical cohort limit includes its upper endpoint.",
+    "patch_sha256": "7d2da2fb1f2619d2622184e747f8f110d33659393760cc8d530cf61531eab159"
+  },
+  {
+    "name": "omniforge.experiments.cuped.xǁCupedRegistrationǁfreeze__mutmut_31",
+    "decision": "require_kill",
+    "rationale": "Historical CUPED outcomes must be literal binary integers, without Boolean coercion.",
+    "patch_sha256": "96fda24c30d520cbaaee5ede57acebe48d0c0be61ad58f4219483f6a8a247c02"
+  },
+  {
+    "name": "omniforge.evaluation.sequential.x_bernoulli_sprt__mutmut_73",
+    "decision": "require_kill",
+    "patch_sha256": "017a5749e4a00ffbcdc2a15d35260735bfc0b2360f361025e989c87a0a6fd1a7",
+    "rationale": "The log likelihood ratio adds the failure contribution, with its own sign."
+  },
+  {
+    "name": "omniforge.evaluation.sequential.x_bernoulli_sprt__mutmut_77",
+    "decision": "require_kill",
+    "patch_sha256": "b035d681b06cb00104c3fe738d194ed22fb26414dd6c1f31fc29c9375e577baf",
+    "rationale": "A log likelihood ratio exactly at the upper boundary rejects the null."
+  },
+  {
+    "name": "omniforge.evaluation.sequential.x_bernoulli_sprt__mutmut_81",
+    "decision": "require_kill",
+    "patch_sha256": "e3d81056d4ece8a4d1293dd1d3b62db82afbfb36dbcc2b4cdc9d14d530f215b5",
+    "rationale": "The upper crossing stops iteration but still returns the structured decision."
+  },
+  {
+    "name": "omniforge.evaluation.sequential.x_bernoulli_sprt__mutmut_82",
+    "decision": "require_kill",
+    "patch_sha256": "ea84d4be5f110aab28da8d43b0a089ff0637013342909210214309ffcf53deca",
+    "rationale": "A log likelihood ratio exactly at the lower boundary rejects the alternative."
+  },
+  {
+    "name": "omniforge.evaluation.sequential.x_bernoulli_sprt__mutmut_86",
+    "decision": "require_kill",
+    "patch_sha256": "bbd76c2f001666def9d70f2de6775a869e5ee62108bd60a56dd95b0386b06ddf",
+    "rationale": "The lower crossing stops iteration but still returns the structured decision."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁmonitoring_prefix__mutmut_21",
+    "decision": "require_kill",
+    "patch_sha256": "50d41a8d7e654761a4ee9408c118a2e6347ca45a54cf73c12a73212c403fc36d",
+    "rationale": "A missing outcome stops prefix collection; a committed zero or one does not."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁmonitoring_prefix__mutmut_33",
+    "decision": "require_kill",
+    "patch_sha256": "78fbff0d5623d70e9877cc85bdbde8a05b821e7400a47a84ca8c5d71c954197c",
+    "rationale": "A fully observed prefix at the registered cap must report the cap reached."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁmonitoring_prefix__mutmut_34",
+    "decision": "require_kill",
+    "patch_sha256": "a7b1e2fdc74c7f2ac816ecbb7b18831f547f7bce5c4bb43219640db3ff0804fb",
+    "rationale": "A complete but below-cap prefix must stay accepting."
+  },
+  {
+    "name": "omniforge.experiments.monitoring.x__in_range__mutmut_2",
+    "decision": "require_kill",
+    "patch_sha256": "00885fac2b5d23a0bf50428fdc23e0252ce0a6ac09f5fa8c9b6378edc993f3f0",
+    "rationale": "A numeric value must also be non-Boolean and within the plan's range."
+  },
+  {
+    "name": "omniforge.experiments.monitoring.x__in_range__mutmut_4",
+    "decision": "require_kill",
+    "patch_sha256": "0b859e5430d2a9f530b534c4a01d9b17728870ee4a8a8af67f230fd7a6128ecc",
+    "rationale": "The lower endpoint is included for monitoring errors and hypotheses."
+  },
+  {
+    "name": "omniforge.experiments.monitoring.x__in_range__mutmut_5",
+    "decision": "require_kill",
+    "patch_sha256": "bcfa67c7b7a352a6387ee4d4bd92ae0fac1f425d260dacbbba37d7f68e658d2b",
+    "rationale": "The upper endpoint is included for monitoring errors and hypotheses."
+  },
+  {
+    "name": "omniforge.experiments.monitoring.xǁSequentialMonitoringPlanǁ__post_init____mutmut_8",
+    "decision": "require_kill",
+    "patch_sha256": "577e5b0a86f263fe49d296fffd0904fecfd528321f6d85d0b82313bae7d116cb",
+    "rationale": "The trial limit must meet both the integer-type and range requirements."
+  },
+  {
+    "name": "omniforge.experiments.monitoring.xǁSequentialMonitoringPlanǁ__post_init____mutmut_14",
+    "decision": "require_kill",
+    "patch_sha256": "059d7c90f0a47027fb06b6de367a12893f0fb2a1109df8229c8ea57de261bf1d",
+    "rationale": "A trial limit equal to the 100,000-trial cap is permitted."
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x__posterior__mutmut_28",
+    "decision": "require_kill",
+    "patch_sha256": "eef9194084a884513d2eb4328ec562637953a3e9a7f23a1219546e91f2333574",
+    "rationale": "Observed successes add to the first Beta shape; they do not decrease it."
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x__posterior__mutmut_33",
+    "decision": "require_kill",
+    "patch_sha256": "28b96dbea0d887199f3e5fbd7a0418c63d64325336bb0f3e2bf54e09c47e1be3",
+    "rationale": "The marginal equal-tail posterior interval allocates half its excluded mass to each tail."
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x__cross_integrals__mutmut_15",
+    "decision": "require_kill",
+    "patch_sha256": "6a4f30e7e0360f5e0b920aa59cb60addfd49ccb10efbf72ab2cca43cd30762ce",
+    "rationale": "Winning thresholds outside the support must clip at one, the maximum Bernoulli rate."
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x__cross_integrals__mutmut_16",
+    "decision": "require_kill",
+    "patch_sha256": "23dc6dc66dba507e6768aac161e1663cb99b9640a90b6d0220046b12f0aee8fb",
+    "rationale": "To win, an arm must exceed the other by the positive practical margin."
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x__cross_integrals__mutmut_33",
+    "decision": "require_kill",
+    "patch_sha256": "fb584e596e56e21029622e224615d4c133419b9b36dba2947cccd9922673d9de",
+    "rationale": "The expected excess above an arm rate subtracts the rate times the exceedance probability."
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x__cross_integrals__mutmut_41",
+    "decision": "require_kill",
+    "patch_sha256": "c03878b828444cb7ce4266b9c5b79f1da3324143249e90c745e4d6d77afa632b",
+    "rationale": "The truncated first moment increases the second arm's first Beta shape by one."
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x_bayesian_ab_test__mutmut_10",
+    "decision": "require_kill",
+    "patch_sha256": "ab067a4b111015daa38c526d8c7cb7a06fb4f566dc8319a0cefc1e52b3558aa2",
+    "rationale": "A margin must be finite and in range; failing either criterion is sufficient for rejection."
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x_bayesian_ab_test__mutmut_17",
+    "decision": "require_kill",
+    "patch_sha256": "b865459f77950283b18bd7318ff48960bd24b2ec1e17de0444fc244209985ea6",
+    "rationale": "A margin above the maximum possible difference is invalid."
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x_bayesian_ab_test__mutmut_59",
+    "decision": "require_kill",
+    "patch_sha256": "7d396ba1da3597e10044db682d9c77ef69f330af2944d9c748dfb9de14513759",
+    "rationale": "Expected signed lift subtracts the first posterior mean from the second."
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x_bayesian_ab_test__mutmut_70",
+    "decision": "require_kill",
+    "patch_sha256": "a3330cf0ff57adb71801abe6fc41acbc47860a581ecbfc4f93de2fd7bb0d18c6",
+    "rationale": "Overlapping win mass and inconsistent regret each independently invalidate the result."
+  },
+  {
+    "name": "omniforge.evaluation.bayesian_experiment.x_bayesian_ab_test__mutmut_107",
+    "decision": "require_kill",
+    "patch_sha256": "5c41909fc3ddbbca42388afb30f2a2b1d5c67b55ec3841bafc12651cce5b69bd",
+    "rationale": "Practical equivalence may be less than one and is floored at zero, not one."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__matches_split__mutmut_15",
+    "decision": "require_kill",
+    "patch_sha256": "8a36d991d29e26028a9fb17ce9ff2be3027860b9c4219167eed239b60abf4a10",
+    "rationale": "An eligible split needs a passing audit, a supported strategy, and zero exact duplicates crossing the split."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__matches_split__mutmut_43",
+    "decision": "require_kill",
+    "patch_sha256": "4c0ae2b50113219b743594ec5ed29ae8436c6c487ebe0d5ba863d637bbe2f9b9",
+    "rationale": "A split with exact duplicate leakage cannot supply paired AUC evidence."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__source_cohort_fingerprint__mutmut_6",
+    "decision": "require_kill",
+    "patch_sha256": "846774da87e36d89fdfe9dfe846c3a7757f0d064cde3f4a60c5697e3862c5495",
+    "rationale": "Duplicate source row identities independently make the scored cohort ambiguous."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__source_cohort_fingerprint__mutmut_18",
+    "decision": "require_kill",
+    "patch_sha256": "b2111f025c4b01b302aa08f91d84f0e898ff000c3031b495662baa92e6a24c39",
+    "rationale": "An active-frame row at position zero is valid; only a negative lookup signals a missing row."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x_bind_native_auc__mutmut_20",
+    "decision": "require_kill",
+    "patch_sha256": "5021bc48f2a4ba4fdcf0440388cd72923ca13b53d913f7847cf7b1d773e7fcbc",
+    "rationale": "Matching indices cannot replace matching the trained predictor and outcome contents."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__current_holdout__mutmut_9",
+    "decision": "require_kill",
+    "patch_sha256": "66d186e296dfa00480d59b67a782f4f7a13461c0f5ad5c1db01dfab04073d43e",
+    "rationale": "Changing the active model alone invalidates the captured scores."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__current_holdout__mutmut_58",
+    "decision": "require_kill",
+    "patch_sha256": "276000a73ee010fdc06a97d0ee9ce04dad765e476dfba2bf9aefe3e533e8676e",
+    "rationale": "Prepared inputs and labels must continue to match their published fingerprint."
+  },
+  {
+    "name": "omniforge.api.studios.heldout_auc.x__current_holdout__mutmut_70",
+    "decision": "require_kill",
+    "patch_sha256": "bf2174f18f7db2becba9a1638b446eb1fcc0663488011fb491edf5b6b3e3805b",
+    "rationale": "Raw scored source cells must still match even if prepared copies have not changed."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁcapture__mutmut_6",
+    "decision": "require_kill",
+    "patch_sha256": "ee178da88f261d2c389a8a3e34c2b5c581bde7968cea0e5c359ea7a3a5523eb5",
+    "rationale": "Baseline provenance must include validated group or cluster memberships."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁcapture__mutmut_7",
+    "decision": "require_kill",
+    "patch_sha256": "6ecb9c4f09c53c6ce26083bd93f983616fd2eb506ba999992bdb4fced85b8a57",
+    "rationale": "Baseline measurement provenance must respect the participating-row mask."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁ_fingerprint__mutmut_3",
+    "decision": "require_kill",
+    "patch_sha256": "f09ee168fa4335c54c35873762726fc34e9d50fbaab1a282b2b28e3bd12a7a4c",
+    "rationale": "Apply the row mask only for independent groups; paired and clustered analyses use every row."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁis_current__mutmut_3",
+    "decision": "require_kill",
+    "patch_sha256": "149f68a8be104b4538a328cebd923dc47b6c4ecfb2d60b51d6f6577710e2f56f",
+    "rationale": "A replacement or scope change must reject publication rather than accepting unchanged selected values."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁis_current__mutmut_6",
+    "decision": "require_kill",
+    "patch_sha256": "689e40031ba350c2dbd2a50725d0e71e5cde4de0cd97f877ae64255e9787d454",
+    "rationale": "An in-place row-count change must invalidate the comparison sample and disclosure."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁis_current__mutmut_9",
+    "decision": "require_kill",
+    "patch_sha256": "f7a861f7af42fa1140117be8c64750ca211243b2169dcc3d276e53ff8149ce82",
+    "rationale": "Different ordered row identities must block the result even if the mixed object index hashes match."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁis_current__mutmut_18",
+    "decision": "require_kill",
+    "patch_sha256": "793da78516730b18376ec6ba9e69f0d1bfe7ef5c171ea6d9e8c59c56eb400c2f",
+    "rationale": "Publication requires matching selected inputs, not a different measurement or cohort fingerprint."
+  },
+  {
+    "name": "omniforge.api.studios.study_inputs.xǁInferenceCohortǁis_current__mutmut_19",
+    "decision": "require_kill",
+    "patch_sha256": "4680e608e625dc1c00587e32129dc3a0a8894039cd171798976cfd1f9d045fb9",
+    "rationale": "Invalid current membership must withhold the previously calculated result."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁ_summary_arms__mutmut_9",
+    "decision": "require_kill",
+    "patch_sha256": "99594c3006201b5cd6be9d79f6d514a5e735b5c31f2ff04f85ef544d72866215",
+    "rationale": "Reject either an undeclared arm or an invalid receipt even when the other constraint still holds."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁ_summary_arms__mutmut_24",
+    "decision": "require_kill",
+    "patch_sha256": "b49919c32aca8b82e0386750f9681619c38ca75e9146797804dbf7a0d71668ab",
+    "rationale": "A nonempty arm must disclose the observed count, distinct from enrollment and successes."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁ_summary_arms__mutmut_25",
+    "decision": "require_kill",
+    "patch_sha256": "e4cadb0dbdc0d2150177d943231e6c44cfdd26f1d7a0059fc4d7b7939f4f4aae",
+    "rationale": "A nonempty arm must disclose the validated success numerator used by the Bayesian posterior."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁ_summary_arms__mutmut_47",
+    "decision": "require_kill",
+    "patch_sha256": "355f98cd4f320742c11e6a9fb1ce2af92a470e66944bcf47731357ef2eb7969c",
+    "rationale": "An arm with no receipts must not claim a success."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁsummary_snapshot__mutmut_15",
+    "decision": "require_kill",
+    "patch_sha256": "efe3aa906b75ab9b205573110088505344fa64c9d75dff3d17747ac069bf656a",
+    "rationale": "A configured CUPED horizon must remain attached to the transactionally consistent arm aggregates."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁsummary_snapshot__mutmut_21",
+    "decision": "require_kill",
+    "patch_sha256": "e0fe8285043dbb68e453a72a65a58b09e778406b1ae44e5e553b5c750a9544e3",
+    "rationale": "Enrollment equal to the registered target is valid; only a count above target is inconsistent."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__monitoring_outcome__mutmut_14",
+    "decision": "require_kill",
+    "patch_sha256": "1e98bd5d6aaf14293e43680ff94bfdc8a693330e6345fae02db40ba0af57e6e0",
+    "rationale": "Only an actually absent outcome receipt can end the sequential prefix as a missing outcome."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__monitoring_outcome__mutmut_18",
+    "decision": "require_kill",
+    "patch_sha256": "2c7929ded045d184f6cc187e41e6ff42d77d0fadc831822d27d155f5b86241bb",
+    "rationale": "Either a backwards outcome timestamp or a backwards receipt sequence invalidates the monitored row."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__monitoring_outcome__mutmut_19",
+    "decision": "require_kill",
+    "patch_sha256": "a4cbf79d9d7be00653c7ef6bf596b620f8d26baa7e5d6d23985f36b6e225efff",
+    "rationale": "An arm mismatch invalidates the outcome even when the append order is correct."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__monitoring_outcome__mutmut_25",
+    "decision": "require_kill",
+    "patch_sha256": "e7264747748f3dc773ce89f11496f82b170b8d561302f74081fed38ea9b01e95",
+    "rationale": "A recorded zero is a valid Bernoulli failure and must not be mistaken for a gap or invalid receipt."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__monitoring_outcome__mutmut_40",
+    "decision": "require_kill",
+    "patch_sha256": "0b81ca5414c3020c98fb7860a55f53d8a1c41c49b9f8642821a445b35406f987",
+    "rationale": "Identical canonical clocks are allowed when the assignment sequence still precedes the outcome."
+  },
+  {
+    "name": "omniforge.experiments.ledger.x__receipt_time__mutmut_7",
+    "decision": "require_kill",
+    "patch_sha256": "7282b639d4524f633d262c772cdde1b3929d675cb0f0c7b31eb2489efe9492dd",
+    "rationale": "Canonical UTC timestamps must parse and round-trip exactly for monitored rows and complete CUPED covariates."
+  },
+  {
+    "name": "omniforge.experiments.ledger.xǁExperimentLedgerǁcuped_snapshot__mutmut_25",
+    "decision": "require_kill",
+    "patch_sha256": "18d2c96b158c4797923b3b10c07f5044233bb419aaf2e06e8c2ee15694259346",
+    "rationale": "An exactly complete fixed CUPED horizon must release the validated rows instead of remaining unavailable."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__snapshot_digest__mutmut_10",
+    "decision": "require_kill",
+    "patch_sha256": "2e5940f25db8cee32a61f9cb00d0ceaf851cc9a63e4334d0e71ae048b2eee819",
+    "rationale": "Inverting digest equality must not accept bytes that disagree with the protected expected digest."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__canonical_receipt_time__mutmut_8",
+    "decision": "require_kill",
+    "patch_sha256": "d59e76e50bdfb7cbeb908755a5b809a4a383ffdf6417349fee5e5db0eb79607b",
+    "rationale": "Being timezone-aware is not enough; validate the canonical UTC representation independently."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_receipts__mutmut_68",
+    "decision": "require_kill",
+    "patch_sha256": "f7cc3e201e4756e107f8b7f065b963dd8885f30a26be778a616e5ce5814ee389",
+    "rationale": "An outcome must be linked to an earlier assignment in the same arm; neither defect excuses the other."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_receipts__mutmut_86",
+    "decision": "require_kill",
+    "patch_sha256": "2378043471dbbd08a82745503e6bef9238b8aa2e297840fb88eeaf46d3eaa23d",
+    "rationale": "Same-clock outcomes are valid when their receipt sequence follows the assignment."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_cuped__mutmut_73",
+    "decision": "require_kill",
+    "patch_sha256": "c8e37f43a455ee9ee5533ba84c61e2ed66ff022846171548822b6cabebf75f24",
+    "rationale": "The cap on stored pre-treatment captures must reject the first excess capture."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_cuped__mutmut_99",
+    "decision": "require_kill",
+    "patch_sha256": "f110be5813b6e5be278d16d8b771c5972fcd1c348bf4babef2a68986e04335e9",
+    "rationale": "Having a valid prior covariate does not excuse exceeding the registered CUPED enrollment horizon."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_cuped__mutmut_102",
+    "decision": "require_kill",
+    "patch_sha256": "2f3e1f1ee3da44cfc870e2e7cc61cb9c0aa33ed8d611c3aaca96d70d5a553e5f",
+    "rationale": "A capture at the assignment instant does not qualify as pre-treatment evidence."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_monitoring_plan__mutmut_25",
+    "decision": "require_kill",
+    "patch_sha256": "81f8663111b352aaa8de033e49980ff3b6722c52c5b1aee4d075143c59c4b378",
+    "rationale": "Invalid alpha is independently sufficient to reject a monitoring registration."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_monitoring_plan__mutmut_27",
+    "decision": "require_kill",
+    "patch_sha256": "9c5e88a50d3c5193d9f3e4c972b379cc5ab286fc860e9604556890ca2f63d061",
+    "rationale": "A well-typed trial cap must not excuse an arm missing from the registered allocation."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_monitoring_plan__mutmut_37",
+    "decision": "require_kill",
+    "patch_sha256": "66cc7b90bca93a6f0a193131b3a9dd0f5cedf04f7cbdb6f7d1d67c88c25d5702",
+    "rationale": "The first trial above the monitoring cap must be rejected at registration."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x__check_monitoring_plan__mutmut_61",
+    "decision": "require_kill",
+    "patch_sha256": "b42aaa98c5ae7709f17660bbb220495ab4c0d0c6ee441ae1b603e6410caf4961",
+    "rationale": "Identical SPRT hypotheses and invalid alternative probabilities each independently invalidate a plan."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x_verify_ledger_snapshot__mutmut_1",
+    "decision": "require_kill",
+    "patch_sha256": "aa2cc7cb17838934ee8dadc7eb7f8cde5b518e76f5644ef8dc010dfbc303a16c",
+    "rationale": "Verification must preserve the structural-only default for legacy archives."
+  },
+  {
+    "name": "scripts.experiment_ledger_recovery.x_transfer_ledger__mutmut_2",
+    "decision": "require_kill",
+    "patch_sha256": "902e43b922f3c06ee61f4aa2181c3a97f4afcc345cb790f33d7dcf193391bc54",
+    "rationale": "Restore must preserve the structural-only default unless receipt checks are explicitly requested."
+  }
+]

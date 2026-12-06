@@ -61,6 +61,7 @@ from omniforge.data.number_parsing import Delimiter, NumberConvention
 from omniforge.data.quality import DataQualityProfiler
 from omniforge.domains import default_domain_registry
 from omniforge.eda.automated_eda import AutomatedEDA
+from omniforge.experiments.ledger import ExperimentStorageError
 from omniforge.forecasting.engine import ForecastingEngine
 from omniforge.mlops.drift import DriftDetector
 from omniforge.mlops.registry import ModelRegistry
@@ -143,6 +144,13 @@ def create_app() -> FastAPI:
             and "set-cookie" not in response.headers
         ):
             clear_local_workbench_cookies(response, secure=(request.url.scheme == "https"))
+        # These Studio 04 results are owner-specific even when authorization
+        # or lookup fails. Do not allow reuse across principals.
+        experiment_prefix = "/api/workbench/s04/experiments"
+        if (request.url.path in {experiment_prefix, "/api/workbench/s04/mean-comparison", "/api/workbench/s04/heldout-auc",
+                                 "/api/workbench/s04/cluster-regression"}
+                or request.url.path.startswith(experiment_prefix + "/")):
+            response.headers["Cache-Control"] = "no-store"
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         response.headers.setdefault("Referrer-Policy", "same-origin")
@@ -204,7 +212,7 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(OmniForgeError)
     async def uap_error_handler(request: Request, exc: OmniForgeError) -> JSONResponse:
-        status_code = 403 if isinstance(exc, SecurityError) else 400
+        status_code = 503 if isinstance(exc, ExperimentStorageError) else 403 if isinstance(exc, SecurityError) else 400
         logger.warning(
             "omniforge_api_error",
             path=str(request.url.path),

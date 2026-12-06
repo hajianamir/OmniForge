@@ -37,12 +37,14 @@ from omniforge.data.splitting import (
     SplitConfig,
     SplitStrategyType,
 )
+from omniforge.evaluation.auc_evidence import MAX_AUC_ROWS, NativeAUCEvidence
 from omniforge.evaluation.paired_comparison import paired_score_interval
 from omniforge.features.inference import WorkbenchInputPreprocessor, nonconstant_predictors
 from omniforge.models.base import BaseOmniForgeModel
 from omniforge.models.baselines import (
     BaselineBenchmarkSuite,
     BaselineEvidence,
+    LogisticBaseline,
     baseline_feature_evidence,
     strongest_scored_reference,
 )
@@ -77,6 +79,7 @@ class AutoMLResult:
     max_inference_latency_ms: float | None = None
     pareto_frontier: list[dict[str, Any]] = field(default_factory=list)
     test_indices: np.ndarray | None = None
+    auc_holdout: NativeAUCEvidence | None = field(default=None, repr=False, compare=False)
 
 
 class _ChampionEstimator(BaseEstimator):
@@ -312,11 +315,14 @@ class AutoMLPipelineSearch:
         time_values: pd.Series | np.ndarray | None = None,
         holdout: tuple[pd.DataFrame, pd.Series] | None = None,
         holdout_strategy: str | None = None,
+        capture_auc_evidence: bool = False,
     ) -> AutoMLResult:
         """Search on development data and evaluate on the supplied or internally reserved holdout.
 
         A supplied holdout must be reserved independently by the caller. Returned
         test positions refer to those held-out rows, appended after the development rows.
+        Opt in to collecting ephemeral binary AUC evidence when the caller can
+        validate and hold the reserved partition in its own runtime scope.
         """
         t0 = time.perf_counter()
         X_work = X.reset_index(drop=True).copy()
@@ -728,10 +734,32 @@ class AutoMLPipelineSearch:
             test_evidence: BaselineEvidence = {}
             baseline_predictions: dict[str, np.ndarray] = {}
             baseline_preprocessor = WorkbenchInputPreprocessor(mode="numeric").fit(X_dev)
-            baselines, _ = benchmark(
-                baseline_preprocessor.transform(X_dev), y_dev, baseline_preprocessor.transform(X_test), y_test,
+            baseline_test_inputs = baseline_preprocessor.transform(X_test)
+            baselines, test_models = benchmark(
+                baseline_preprocessor.transform(X_dev), y_dev, baseline_test_inputs, y_test,
                 self.random_seed, evidence=test_evidence, predictions=baseline_predictions,
             )
+            # The L1 logistic reference is fixed by protocol, not selected from
+            # test scores. Champion selection was frozen on development data.
+            auc_holdout = None
+            strategy = holdout_strategy if holdout is not None else split_res.strategy_used
+            if (capture_auc_evidence and task == TaskType.BINARY_CLASSIFICATION
+                    and strategy in {"random", "stratified"} and len(y_test) <= MAX_AUC_ROWS):
+                reference = next((model for model in test_models.values() if isinstance(model, LogisticBaseline)), None)
+                row_ids = holdout[1].index if holdout is not None else X.index.take(te_idx)
+                # For supplied data, positional disjointness inside the
+                # development splitter cannot certify disjoint source IDs.
+                disjoint = holdout is None or (X.index.is_unique and X.index.intersection(row_ids).empty)
+                if reference is not None and disjoint:
+                    try:
+                        auc_holdout = NativeAUCEvidence.capture(
+                            X_test, y_test, row_ids, best_model, baseline_test_inputs, reference,
+                            source="split_lock" if holdout is not None else "internal_split",
+                        )
+                    except Exception as exc:
+                        # Optional inference evidence cannot break a completed
+                        # training run or fall back to fitted/validation labels.
+                        logger.debug("heldout_auc_capture_unavailable", error_type=type(exc).__name__)
             test_reference = strongest_scored_reference(baselines, test_evidence, primary_metric, higher_is_better=is_clf)
             best_bl_score = test_reference[1] if test_reference is not None else None
             comparison = {"status": "unavailable", "reason": "Reference suite incomplete."}
@@ -808,6 +836,7 @@ class AutoMLPipelineSearch:
             max_inference_latency_ms=self.max_inference_latency_ms,
             pareto_frontier=pareto_rows,
             test_indices=te_idx.copy(),
+            auc_holdout=auc_holdout,
             metadata={
                 "fitted_models": all_fitted_models,
                 "equations": equations_map,

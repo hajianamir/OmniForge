@@ -14,8 +14,8 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
@@ -63,8 +63,8 @@ jobs:
   lock-verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Verify hash-pinned runtime lock installs cleanly
@@ -75,6 +75,29 @@ jobs:
       - name: Smoke-import the locked dependency set
         run: |
           python -c "import omniforge, fastapi, pandas, sklearn, numpy, duckdb, cryptography, pydantic; print('requirements.lock installs and imports cleanly')"
+  phase2-optional-backends:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      NUMBA_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install hash-locked dependencies and release wheel
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r requirements.lock -r requirements-build.lock -r locks/dev.lock -r audit/phase2-backends.lock
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/omniforge-phase2 .
+          python -m pip install --no-deps /tmp/omniforge-phase2/*.whl
+          python -m pip check
+      - name: Require every real backend and verify mathematical and data-flow contracts
+        run: |
+          python -I -c 'from causallearn.search.ScoreBased.GES import ges; from econml.grf import CausalForest; from pacmap import PaCMAP; from umap import UMAP'
+          python -I audit/verify_phase2_optional_backends.py
+          python -m pytest -q tests/unit/test_causal_discovery.py tests/unit/test_honest_causal_forest.py tests/unit/test_manifold_projection.py tests/unit/test_fidelity_scheduling.py tests/unit/test_incremental_labeling.py
   redis-integration:
     runs-on: ubuntu-latest
     strategy:
@@ -92,8 +115,8 @@ jobs:
           --health-timeout 2s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install the Redis backend and test dependencies
@@ -103,13 +126,13 @@ jobs:
           python -m pip install --only-binary=:all: redis==8.2.0
       - name: Verify the shared rate limit against Redis
         env:
-          OMNIFORGE_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/0
+          OMNIFORGE_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}/0
         run: python -m pytest -q tests/integration/test_redis_rate_limit.py tests/unit/test_rate_limit_shared.py
   e2e:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: "22"
           cache: npm
@@ -134,7 +157,7 @@ jobs:
       - name: Run browser chart regressions
         working-directory: frontend
         run: npm run test:browser -- tests/browser/studio-charts.spec.ts --workers=2
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install backend
@@ -161,7 +184,7 @@ jobs:
           curl -fsS http://127.0.0.1:8501/health >/dev/null
           export OMNIFORGE_BROWSER_API_KEY="$OMNIFORGE_API_KEY"
           export PLAYWRIGHT_BASE_URL=http://127.0.0.1:8501
-          npm --prefix frontend run test:browser -- tests/browser/live-workspace.spec.ts tests/browser/studio01-percentage-units.spec.ts tests/browser/studio08-forecast-contract.spec.ts --workers=2
+          npm --prefix frontend run test:browser -- tests/browser/live-workspace.spec.ts tests/browser/studio01-percentage-units.spec.ts tests/browser/studio04-experiments.spec.ts tests/browser/studio04-cluster-regression.spec.ts tests/browser/studio04-heldout-auc.spec.ts tests/browser/studio04-mean-comparison.spec.ts tests/browser/studio08-forecast-contract.spec.ts --workers=2
       # tests/e2e also runs inside the main pytest matrix; this job additionally verifies
       # the SPA builds from lock-pinned sources and that the served assets are fresh.
       - name: Run e2e suite (API, CLI, workbench SPA)
@@ -169,8 +192,8 @@ jobs:
   latency-budget:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install backend
@@ -190,7 +213,7 @@ jobs:
             architecture: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build the hash-locked image
         run: docker build -f docker/Dockerfile -t omniforge:ci-registry .
       - name: Verify runtime dependency metadata
@@ -204,7 +227,7 @@ jobs:
         run: python3 scripts/smoke_docker_registry.py omniforge:ci-registry
       - name: Verify the Python lock and inventory Debian packages
         run: python3 scripts/generate_sbom.py --image omniforge:ci-registry --include-os --out docker-sbom.cdx.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: docker-sbom-${{ matrix.architecture }}
           path: docker-sbom.cdx.json

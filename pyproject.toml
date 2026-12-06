@@ -121,6 +121,14 @@ forecasting = [
     "statsmodels>=0.15.0",
     "prophet>=1.1.6",
 ]
+causal-discovery = [
+    "causal-learn>=0.1.4.8,<0.2",
+    "econml>=0.17.1,<0.18",
+]
+manifold = [
+    "umap-learn>=0.6.0,<0.7",
+    "pacmap>=0.9.1,<0.10",
+]
 deep = [
     "torch>=2.15.0",
     "lightning>=2.6.6",
@@ -176,6 +184,7 @@ build = [
 dev = [
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
+    "hypothesis>=6.0,<7",
     "mypy>=2.4.1",
     "ruff>=0.17.5",
     "types-PyYAML>=6.0.12.20261113",
@@ -233,6 +242,45 @@ markers = [
     "integration: cross-module integration tests",
     "e2e: full end-to-end platform workflow tests",
     "slow: computationally intensive tests",
+]
+
+# Targeted mutation CI; mutmut is not installed into normal runtime or installer tiers.
+[tool.mutmut]
+# Bound each mutant, leaving headroom for fork and pytest startup on shared CI runners.
+timeout_constant = 2.0
+source_paths = ["src", "scripts/experiment_ledger_recovery.py"]
+only_mutate = [
+    "scripts/experiment_ledger_recovery.py",
+    "src/omniforge/api/studios/heldout_auc.py",
+    "src/omniforge/api/studios/study_inputs.py",
+    "src/omniforge/evaluation/bayesian_experiment.py",
+    "src/omniforge/evaluation/bootstrap.py",
+    "src/omniforge/evaluation/cluster_inference.py",
+    "src/omniforge/evaluation/holdout_inference.py",
+    "src/omniforge/evaluation/mean_inference.py",
+    "src/omniforge/evaluation/sequential.py",
+    "src/omniforge/experiments/design.py",
+    "src/omniforge/experiments/cuped.py",
+    "src/omniforge/experiments/ledger.py",
+    "src/omniforge/experiments/monitoring.py",
+]
+# CLI isolation tests run uninstrumented: `python -I -S` cannot load mutmut's trampoline.
+pytest_add_cli_args = [
+    "-k",
+    "not test_receipt_cli_is_standalone_and_does_not_inspect_keys and not test_standalone_cuped_verify_preserves_incomplete_cohorts",
+]
+pytest_add_cli_args_test_selection = [
+    "tests/unit/test_cuped_workbench_ledger.py",
+    "tests/unit/test_experiment_inference.py",
+    "tests/unit/test_experiment_ledger_recovery.py",
+    "tests/unit/test_mean_inference.py",
+    "tests/unit/test_resampling_inference.py",
+    "tests/unit/test_phase1_statistical_properties.py",
+    "tests/unit/test_phase1_sequential_contract.py",
+    "tests/unit/test_phase1_bayesian_contract.py",
+    "tests/unit/test_phase1_heldout_provenance.py",
+    "tests/unit/test_phase1_study_cohort.py",
+    "tests/unit/test_phase1_experiment_receipts.py",
 ]
 
 [tool.mypy]
