@@ -99,6 +99,22 @@ See [Phase 2 SDK contracts and verification evidence](PHASE2_CAUSAL_TEMPORAL_LEA
   every other remaining Phase 3 ID (B12/B13/B14/B16/B18/B19/B20). A green slice gate is not a
   Phase 3 sign-off.
 
+- **B19 — reproducibility and replay: SDK slice delivered and locally verified.** New
+  `omniforge.semantics.replay` module. The claim is deliberately narrow: a recorded run
+  re-executes to the same result digest **iff** the replaying process presents the same
+  `ExecutionEnvelope` (interpreter, implementation, platform, seed, and the installed versions
+  of the numeric packages the result depends on). `replay` gates *before* it computes, raising
+  `EnvelopeMismatchError` that names each diverging component, so an out-of-envelope replay
+  cannot silently produce a plausible number. `ResultFingerprint` is a digest over an explicit
+  canonical form rather than `repr()`: NaN/inf are spelled out (so `nan != nan` cannot hide a
+  difference), `-0.0` is distinguished from `0.0`, mapping order is irrelevant, and bool/int/
+  float never collide. Mismatches inside a matching envelope raise `ResultMismatchError` with
+  located divergence paths, and a one-ulp difference is still a mismatch. **Not claimed:**
+  thread-count or BLAS-vendor independence, cross-machine bit-exactness for transcendental
+  functions, or that a matching envelope proves a computation is pure. Verified locally:
+  ruff and mypy clean, 29 slice tests plus the full suite green. **Still open for sign-off:**
+  durable run storage, Workbench replay routes, and envelope capture for GPU code paths.
+
 ## Phase 4 — Copilot, distributed work, and collaboration
 
 | IDs | Delivery | Independent verification gate |
