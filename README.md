@@ -287,3 +287,7 @@ pytest tests/unit/test_phase6.py -v
 ## License
 
 Licensed under the Apache License 2.0. See [`LICENSE`](LICENSE) for details.
+
+### AutoML dependency compatibility
+
+The `automl` extra installs Optuna, FLAML and TPOT where supported. AutoGluon 1.6 requires pandas below 2.4, which conflicts with OmniForge’s pandas 3.1+ requirement, so it is excluded from bundled extras. The AutoGluon adapter remains available for a future compatible backend release. Native stacking and genetic pipeline backends remain available.

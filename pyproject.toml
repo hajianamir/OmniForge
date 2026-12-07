@@ -141,7 +141,7 @@ boosting = [
 automl = [
     "optuna>=5.0.0",
     "flaml>=2.8.0",
-    "autogluon.tabular>=1.6.0; python_version < '3.14'",
+    # AutoGluon 1.6 requires pandas<2.4 and cannot share this pandas>=3.1 runtime.
     "TPOT>=1.1.0; python_version < '3.14'",
 ]
 automl-java = [
