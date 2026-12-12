@@ -1,27 +1,51 @@
-name: Remove old artifacts
+name: Remove old artifacts and workflow runs
 
 on:
   schedule:
-    # Every day at 1am
+    # Every day at 1am UTC
     - cron: '0 1 * * *'
+  workflow_dispatch:
 
 jobs:
-  remove-old-artifacts:
+  cleanup:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-
-    # For private repos
     permissions:
       actions: write
 
     steps:
-    - name: Remove old artifacts
-      uses: c-hive/gha-remove-artifacts@v1
-      with:
-        age: '10 days' # '<number> <unit>', e.g. 5 days, 2 years, 90 seconds, parsed by Moment.js
-        # Optional inputs
-        # skip-tags: true
-        # skip-recent: 5
-        # skip-recent-commits: 3
-        # max-retries: 5
-        # dry-run: true
+      - name: Remove artifacts older than 10 days
+        uses: c-hive/gha-remove-artifacts@v1
+        with:
+          age: '10 days'
+
+      - name: Remove completed workflow runs older than 10 days
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cutoff=$(date -u -d '10 days ago' +%s)
+          runs_file=$(mktemp)
+          trap 'rm -f "$runs_file"' EXIT
+
+          # Fetch the full run list before deleting anything so pagination is stable.
+          gh api --paginate --jq \
+            '.workflow_runs[] | select(.status == "completed") | [.id, .created_at] | @tsv' \
+            "repos/${GH_REPO}/actions/runs?per_page=100" > "$runs_file"
+
+          deleted=0
+          while IFS=$'\t' read -r run_id created_at; do
+            [[ -n "$run_id" ]] || continue
+            created=$(date -u -d "$created_at" +%s)
+            if (( created < cutoff )); then
+              gh api --method DELETE "repos/${GH_REPO}/actions/runs/${run_id}"
+              deleted=$((deleted + 1))
+              echo "Deleted completed workflow run ${run_id} (created ${created_at})"
+            fi
+          done < "$runs_file"
+
+          echo "Deleted ${deleted} completed workflow run(s) older than 10 days."
+          echo "Deleted ${deleted} completed workflow run(s) older than 10 days." >> "$GITHUB_STEP_SUMMARY"
