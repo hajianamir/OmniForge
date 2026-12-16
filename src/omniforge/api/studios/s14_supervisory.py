@@ -54,7 +54,7 @@ def _wb() -> Any:
     return wb
 
 
-@router.get("/s14/models")
+@router.get("/s14/models", dependencies=[Depends(require_permission("model:read"))])
 def s14_list_models(x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = get_session_state(sid)
@@ -71,7 +71,7 @@ def s14_list_models(x_session_id: str | None = Header(default="default")) -> dic
     )
 
 
-@router.get("/s14/equations")
+@router.get("/s14/equations", dependencies=[Depends(require_permission("model:read"))])
 def s14_get_model_equations(
     model_id: str | None = None,
     baseline_model_id: str | None = None,

@@ -200,7 +200,7 @@ def create_app() -> FastAPI:
     def _get_api_copilot(principal: Principal) -> tuple[threading.RLock, OmniForgeCopilotAgent]:
         tenant = str(getattr(principal, "tenant_id", "") or "default-tenant")
         subj = str(getattr(principal, "subject", "") or "anonymous")
-        key = f"{tenant}\x00{subj}"
+        key = repr((tenant, subj, sorted(principal.roles), sorted(principal.scopes)))
         with tenant_lock:
             if key in copilot_sessions:
                 copilot_sessions.move_to_end(key)
@@ -601,7 +601,7 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/copilot/chat", tags=["Copilot"])
     def copilot_chat(
         req: CopilotChatRequest,
-        _principal: Principal = Depends(require_permission("data:read")),
+        _principal: Principal = Depends(require_permission("copilot:use")),
     ) -> dict[str, Any]:
         if req.records:
             authorize_principal(_principal, "data:write")

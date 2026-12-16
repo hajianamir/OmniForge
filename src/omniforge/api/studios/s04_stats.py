@@ -6,8 +6,9 @@ from typing import Any, cast
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 
+from omniforge.api.auth import require_permission
 from omniforge.api.studios.schemas import HypothesisReq, wb_cache_and_respond
 from omniforge.core.exceptions import DataValidationError
 from omniforge.core.performance import smart_sample_df
@@ -23,7 +24,7 @@ def _wb() -> Any:
     return wb
 
 
-@router.post("/s04/eda")
+@router.post("/s04/eda", dependencies=[Depends(require_permission("analysis:execute"))])
 def s04_run_eda(x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
@@ -428,7 +429,7 @@ def _evaluate_stat_test(
     return result
 
 
-@router.post("/s04/hypothesis")
+@router.post("/s04/hypothesis", dependencies=[Depends(require_permission("analysis:execute"))])
 def s04_run_hypothesis(req: HypothesisReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)

@@ -8,8 +8,9 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 
+from omniforge.api.auth import require_permission
 from omniforge.api.studios.schemas import AdvancedMiningReq, wb_cache_and_respond
 from omniforge.core.logging import get_logger
 from omniforge.eda.statistics import distance_correlation
@@ -55,7 +56,7 @@ def resolve_mining_target(targets: list[str], requested: str | None) -> str | No
     return targets[0] if targets else None
 
 
-@router.post("/s02/advanced_mining")
+@router.post("/s02/advanced_mining", dependencies=[Depends(require_permission("analysis:execute"))])
 def s02_advanced_mining(
     target_col: str | None = None,
     n_clusters: int = 3,

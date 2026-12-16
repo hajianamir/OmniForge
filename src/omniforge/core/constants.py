@@ -115,6 +115,11 @@ SENSITIVE_KEY_PATTERNS: Final[tuple[str, ...]] = (
 RBAC_ROLE_PERMISSIONS: Final[dict[str, frozenset[str]]] = {
     "admin": frozenset(
         {
+            "analysis:execute",
+            "forecast:execute",
+            "causal:execute",
+            "optimization:execute",
+            "simulation:execute",
             "data:read",
             "data:write",
             "data:delete",
@@ -139,6 +144,11 @@ RBAC_ROLE_PERMISSIONS: Final[dict[str, frozenset[str]]] = {
     # cross-tenant access requires this role explicitly. Grant sparingly (IdP group mapping).
     "platform_admin": frozenset(
         {
+            "analysis:execute",
+            "forecast:execute",
+            "causal:execute",
+            "optimization:execute",
+            "simulation:execute",
             "data:read",
             "data:write",
             "data:delete",
@@ -160,6 +170,11 @@ RBAC_ROLE_PERMISSIONS: Final[dict[str, frozenset[str]]] = {
     ),
     "data_scientist": frozenset(
         {
+            "analysis:execute",
+            "forecast:execute",
+            "causal:execute",
+            "optimization:execute",
+            "simulation:execute",
             "data:read",
             "data:write",
             "model:read",
@@ -176,6 +191,8 @@ RBAC_ROLE_PERMISSIONS: Final[dict[str, frozenset[str]]] = {
     ),
     "mlops_engineer": frozenset(
         {
+            "analysis:execute",
+            "forecast:execute",
             "data:read",
             "model:read",
             "model:deploy",
@@ -190,6 +207,11 @@ RBAC_ROLE_PERMISSIONS: Final[dict[str, frozenset[str]]] = {
     ),
     "analyst": frozenset(
         {
+            "analysis:execute",
+            "forecast:execute",
+            "causal:execute",
+            "optimization:execute",
+            "simulation:execute",
             "data:read",
             "model:read",
             "pipeline:read",

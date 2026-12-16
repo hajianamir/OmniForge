@@ -110,7 +110,7 @@ def _reject_precomputed_selection(scope: dict[str, Any] | None, ignored: list[st
         )
 
 
-@router.get("/s06/backends")
+@router.get("/s06/backends", dependencies=[Depends(require_permission("model:read"))])
 def s06_list_backends() -> dict[str, Any]:
     return to_json_object({"automl_backends": probe_automl_backends()})
 
@@ -347,7 +347,7 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
     return _execute()
 
 
-@router.get("/s06/export-formula")
+@router.get("/s06/export-formula", dependencies=[Depends(require_permission("model:read"))])
 def s06_export_external_formula(
     model_id: str | None = None,
     x_session_id: str | None = Header(default="default"),

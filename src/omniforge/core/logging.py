@@ -36,7 +36,22 @@ _SECRET_VALUE_REGEXES: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)(sk-[A-Za-z0-9]{16,})"),
     re.compile(r"(?i)(ghp_[A-Za-z0-9]{20,})"),
     re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
-    re.compile(r"\b(?:\d[ -]*?){13,16}\b"),
+    re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+"),
+    re.compile(r"\b(?:sk-(?:ant|proj)-|github_pat_|xoxb-|AKIA)[\w-]+"),
+    re.compile(r"(?<=://)[^/\s@]+@"),
+)
+
+_CARD = re.compile(r"(?<![\w.])\d(?:[ -]?\d){12,18}\b")
+
+
+def _redact_card(match: re.Match[str]) -> str:
+    digits = [int(c) for c in match[0] if c.isdecimal()]
+    total = sum(d if i % 2 == 0 else 2*d - 9*(d >= 5) for i, d in enumerate(reversed(digits)))
+    return "***REDACTED***" if total % 10 == 0 else match[0]
+
+
+_EXTRA_KEYS = (
+    "jwt", "cookie", "csrf", "session_id", "x-api-key", "database_url", "dsn",
 )
 
 _CONFIGURED = False
@@ -86,7 +101,7 @@ def redact_sensitive_value(value: Any, key_name: str = "") -> Any:
         Redacted copy safe for log persistence.
     """
     lowered_key = key_name.lower()
-    if lowered_key and any(pat in lowered_key for pat in SENSITIVE_KEY_PATTERNS):
+    if lowered_key and any(pat in lowered_key for pat in SENSITIVE_KEY_PATTERNS + _EXTRA_KEYS):
         return "***REDACTED***"
 
     if isinstance(value, dict):
@@ -94,11 +109,13 @@ def redact_sensitive_value(value: Any, key_name: str = "") -> Any:
     if isinstance(value, (list, tuple)):
         redacted_items = [redact_sensitive_value(item) for item in value]
         return tuple(redacted_items) if isinstance(value, tuple) else redacted_items
+    if type(value) is int and _CARD.fullmatch(str(value)):
+        return "***REDACTED***" if _CARD.sub(_redact_card, str(value)) != str(value) else value
     if isinstance(value, str):
         sanitized = value
         for regex in _SECRET_VALUE_REGEXES:
             sanitized = regex.sub("***REDACTED***", sanitized)
-        return sanitized
+        return _CARD.sub(_redact_card, sanitized)
     return value
 
 
@@ -132,7 +149,15 @@ class _RedactingTextFormatter(logging.Formatter):
     """Redact the complete formatted text, including any cached traceback."""
 
     def format(self, record: logging.LogRecord) -> str:
-        return str(redact_sensitive_value(super().format(record)))
+        rendered = super().format(record)
+        if rendered.lstrip().startswith("{"):
+            try:
+                payload = json.loads(rendered)
+            except json.JSONDecodeError:
+                pass
+            else:
+                return json.dumps(redact_sensitive_value(payload), ensure_ascii=False)
+        return str(redact_sensitive_value(rendered))
 
 
 def configure_logging(

@@ -108,6 +108,22 @@ class ModelRegistry:
         "encrypted_at_rest, registered_at, updated_at, fairness_evidence_json"
     )
 
+    @classmethod
+    def for_tenant(cls, tenant_id: str, workspace: Path) -> ModelRegistry:
+        """Open one tenant's isolated SDK store using the Workbench directory layout."""
+        if not tenant_id.strip():
+            raise SecurityError("A non-empty tenant identifier is required.")
+        slug = hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:16]
+        base = workspace / "tenants" / slug
+        registry = cls(base / "model_registry.db", base / "artifacts" / "registry")
+        registry._tenant_id = tenant_id
+        registry.import_legacy_registry(base / "api_v1" / "model_registry.db")
+        return registry
+
+    def _check_principal(self, principal: Principal | None) -> None:
+        if self._tenant_id is not None and principal is not None and principal.tenant_id != self._tenant_id:
+            raise SecurityError("Principal does not belong to this registry tenant.")
+
     def __init__(
         self,
         db_path: str | Path | None = None,
@@ -117,6 +133,7 @@ class ModelRegistry:
     ) -> None:
         from omniforge.config.settings import get_settings
 
+        self._tenant_id: str | None = None
         paths = get_settings().paths
         self.db_path = Path(db_path) if db_path is not None else paths.registry_db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -295,6 +312,9 @@ class ModelRegistry:
 
         Stage names are accepted case-insensitively and validated before saving.
         """
+        self._check_principal(principal)
+        if override_reason is not None and len(override_reason.split()) < 2:
+            raise MLOpsError("A fairness override requires a documented reason with at least two words.")
         stage = _normalize_stage(stage)
         for metric_name, metric_value in (metrics or {}).items():
             if isinstance(metric_value, bool) or not isinstance(metric_value, (int, float)) or not math.isfinite(metric_value):
@@ -354,13 +374,17 @@ class ModelRegistry:
             dest = (self.artifact_dir / model_name / f"v{next_ver}" / "model.joblib").resolve()
             if not dest.is_relative_to(root_resolved):
                 raise SecurityError(f"Artifact path escapes registry root for model {model_name!r}.")
-            saved_path = model.save(dest, encrypt=encrypt)
-            now = datetime.now(UTC).isoformat()
+            for source in (model.metadata_.metrics, extra_fair_metrics):
+                for name, value in source.items():
+                    if isinstance(value, bool) or (isinstance(value, (int, float)) and not math.isfinite(value)):
+                        raise MLOpsError("Registry metrics must be finite numeric values.", context={"metric": name})
             merged_metrics = {
                 **{k: float(v) for k, v in model.metadata_.metrics.items() if isinstance(v, (int, float))},
                 **extra_fair_metrics,
                 **{k: float(v) for k, v in (metrics or {}).items() if isinstance(v, (int, float))},
             }
+            saved_path = model.save(dest, encrypt=encrypt)
+            now = datetime.now(UTC).isoformat()
             rec = RegisteredModelVersion(
                 model_name=model_name,
                 version=next_ver,
@@ -446,6 +470,9 @@ class ModelRegistry:
         principal: Principal | None = None,
     ) -> RegisteredModelVersion:
         """Promote or transition a registered model version across lifecycle stages with Responsible AI gate."""
+        self._check_principal(principal)
+        if override_reason is not None and len(override_reason.split()) < 2:
+            raise MLOpsError("A fairness override requires a documented reason with at least two words.")
         target_stage = _normalize_stage(target_stage)
         with _sqlite_conn(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -531,6 +558,7 @@ class ModelRegistry:
         principal: Principal | None = None,
     ) -> RegisteredModelVersion:
         """Atomically demote failing PRODUCTION version and restore the prior healthy version (NIST AI RMF MANAGE 2.4)."""
+        self._check_principal(principal)
         with _sqlite_conn(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(

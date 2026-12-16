@@ -28,7 +28,7 @@ def _wb() -> Any:
     return wb
 
 
-@router.post("/s08/forecast", dependencies=[Depends(require_permission("model:train"))])
+@router.post("/s08/forecast", dependencies=[Depends(require_permission("forecast:execute"))])
 def s08_forecast(req: ForecastReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
@@ -95,7 +95,7 @@ def s08_forecast(req: ForecastReq, x_session_id: str | None = Header(default="de
         )
 
 
-@router.post("/s08/causal", dependencies=[Depends(require_permission("model:train"))])
+@router.post("/s08/causal", dependencies=[Depends(require_permission("causal:execute"))])
 def s08_causal(req: CausalReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
@@ -163,7 +163,7 @@ def s08_causal(req: CausalReq, x_session_id: str | None = Header(default="defaul
     return wb_cache_and_respond(state, sid, "s08_causal", {"causal": out})
 
 
-@router.post("/s08/optimize", dependencies=[Depends(require_permission("model:train"))])
+@router.post("/s08/optimize", dependencies=[Depends(require_permission("optimization:execute"))])
 def s08_optimize(req: OptimizeReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
@@ -183,7 +183,7 @@ def s08_optimize(req: OptimizeReq, x_session_id: str | None = Header(default="de
     return wb_cache_and_respond(state, sid, "s08_optimize", {"optimization": out})
 
 
-@router.post("/s08/simulate", dependencies=[Depends(require_permission("model:train"))])
+@router.post("/s08/simulate", dependencies=[Depends(require_permission("simulation:execute"))])
 def s08_simulate(req: SimulateReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)

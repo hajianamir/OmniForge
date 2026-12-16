@@ -6,8 +6,9 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 
+from omniforge.api.auth import require_permission
 from omniforge.core.utils import to_json_object
 from omniforge.data.cleaning import benford_digit_test, cleaning_distortion_audit, robust_mahalanobis_outliers
 from omniforge.ui.state import get_analysis_dataframe, get_session_state
@@ -21,7 +22,7 @@ def _wb() -> Any:
 router = APIRouter(tags=["workbench-s01"])
 
 
-@router.post("/s01/advanced_audit")
+@router.post("/s01/advanced_audit", dependencies=[Depends(require_permission("analysis:execute"))])
 def s01_advanced_audit(x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     """Run Benford's Law, MCD Robust Mahalanobis outliers, and Cleaning Distortion Audit."""
     sid = _wb()._sid(x_session_id)

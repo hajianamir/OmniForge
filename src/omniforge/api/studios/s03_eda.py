@@ -29,7 +29,7 @@ def _wb() -> Any:
     return wb
 
 
-@router.get("/s03/catalog")
+@router.get("/s03/catalog", dependencies=[Depends(require_permission("data:read"))])
 def s03_catalog() -> dict[str, Any]:
     return to_json_object(
         {

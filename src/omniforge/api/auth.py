@@ -288,6 +288,9 @@ async def get_current_principal(
     ownership binding without route-signature changes.
     """
     principal = _resolve_current_principal(request, authorization=authorization, x_api_key=x_api_key, x_workbench_token=x_workbench_token)
+    from omniforge.core.logging import set_tenant_context
+
+    set_tenant_context(principal.tenant_id)
     _request_principal_ctx.set(principal)
     return principal
 
