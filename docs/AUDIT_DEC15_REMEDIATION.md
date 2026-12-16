@@ -29,3 +29,13 @@ Both HTTP Copilot routes now derive an explicit tool allow-list from the authent
 API keys now mint tokens with the same default-tenant administrator scope used by ordinary API-key authentication. Six cases previously returned success for platform-admin or foreign-tenant issuance. All now return 403. Same-tenant administrator issuance and authenticated platform-admin cross-tenant issuance still succeed. Both header and existing body-key paths enforce the scope. Multi-tenant test setup now uses a platform-admin JWT issued by the test signing authority.
 
 This closes the tested HTTP allow-list wiring and static-key escalation subfindings. The additional F-04 provider, memory, loop and concurrency observations remain queued. F-05 route permission classification and F-06 registry storage/concurrency remain open. Full-suite and browser release qualification are still pending.
+
+## F-05 Studio 08 and F-06 registry follow-up
+
+Studio 08's four computation routes lacked explicit modeling permission checks. Each viewer probe reached schema validation or the handler on the baseline. All four now require model:train, matching REST forecasting, causal estimation and portfolio optimization. Positive modeling workflows continue to pass. The remaining alleged route omissions require per-route classification, including read-only profiling and owner-scoped cancellation.
+
+F-06's blanket HTTP registry-isolation claim is contradicted by get_tenant_registry, which selects separate SQLite databases and artifact directories for non-default tenants. The existing HTTP multi-tenant regression selection passes. The standalone registry is a caller-selected store, so shared SDK instances still require an explicit application isolation contract.
+
+The stage-transition and rollback methods previously read decision state before the write transaction. Both now acquire BEGIN IMMEDIATE before reading, then retain that connection through governance checks and updates. SQL trace regressions verify reservation precedes decision reads and the correct production version results. Supplied metrics now reject booleans, strings and nonfinite numbers before artifact creation. Existing model metadata and generated fairness metrics require separate validation review. Fairness override policy and serving/canary concurrency remain open.
+
+Eight registry regressions fail on the baseline and pass after repair. The existing registry/fairness/tenant selection passed 28 tests. The Studio 08 selection passed 28 with one local Torch dependency skip. Four viewer route regressions fail before the change. Ruff, registry mypy and whitespace checks passed. These targeted runs overlap and are not a whole-suite release qualification.
