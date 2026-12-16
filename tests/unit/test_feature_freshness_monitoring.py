@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from omniforge.api import workbench as wb
-from omniforge.api.auth import get_api_key
+from omniforge.api.auth import jwt_manager
 from omniforge.api.main import create_app
 from omniforge.config.settings import get_settings
 from omniforge.core.exceptions import FeatureEngineeringError
@@ -77,7 +77,8 @@ def test_freshness_endpoint_is_tenant_scoped(monkeypatch: pytest.MonkeyPatch, tm
     def token(subject: str, tenant: str) -> str:
         response = client.post(
             "/api/v1/auth/token", json={"username": subject, "role": "admin", "tenant_id": tenant},
-            headers={"X-API-Key": get_api_key()},
+            headers={"Authorization": "Bearer " + jwt_manager.create_token(
+                Principal(subject="test-bootstrap", roles=["platform_admin"], tenant_id="ops"))},
         )
         assert response.status_code == 200, response.text
         return response.json()["access_token"]

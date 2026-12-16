@@ -8,8 +8,10 @@ import pandas as pd
 from fastapi import APIRouter, Depends, Header
 
 from omniforge.api.auth import require_permission
+from omniforge.api.copilot_scope import chat_for_principal
 from omniforge.api.studios.schemas import CopilotReq
 from omniforge.copilot import OmniForgeCopilotAgent
+from omniforge.core.types import Principal
 from omniforge.core.utils import to_json_object
 
 router = APIRouter(tags=["workbench-s13"])
@@ -22,7 +24,8 @@ def _wb() -> Any:
 
 
 @router.post("/s13/chat", dependencies=[Depends(require_permission("copilot:use"))])
-def s13_chat(req: CopilotReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
+def s13_chat(req: CopilotReq, x_session_id: str | None = Header(default="default"),
+             principal: Principal = Depends(require_permission("copilot:use"))) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
     copilot = state.get("uap_copilot")
@@ -33,7 +36,7 @@ def s13_chat(req: CopilotReq, x_session_id: str | None = Header(default="default
     if isinstance(raw_df, pd.DataFrame) and not raw_df.empty:
         analysis_df = _wb().get_analysis_dataframe(state, raw_df)
         copilot.load_dataframe(analysis_df, name=str(state.get("uap_dataset_name") or "active_dataset"))
-    reply = copilot.chat(req.message)
+    reply = chat_for_principal(copilot, req.message, principal)
     dump: dict[str, Any] = reply.model_dump() if hasattr(reply, "model_dump") else {"reply": str(reply)}
     ans = str(dump.get("reply") or dump.get("answer") or dump.get("content") or str(reply))
     suggested_actions = list(dump.get("suggested_next_steps") or dump.get("suggested_actions") or [])

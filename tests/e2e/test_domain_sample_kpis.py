@@ -6,8 +6,9 @@ import math
 
 from fastapi.testclient import TestClient
 
-from omniforge.api.auth import get_api_key
+from omniforge.api.auth import jwt_manager
 from omniforge.api.main import create_app
+from omniforge.core.types import Principal
 
 
 def test_all_catalog_samples_report_kpi_availability() -> None:
@@ -15,7 +16,8 @@ def test_all_catalog_samples_report_kpi_availability() -> None:
         token = client.post(
             "/api/v1/auth/token",
             json={"username": "sample-auditor", "role": "admin", "tenant_id": "sample-audit"},
-            headers={"X-API-Key": get_api_key()},
+            headers={"Authorization": "Bearer " + jwt_manager.create_token(
+                Principal(subject="test-bootstrap", roles=["platform_admin"], tenant_id="ops"))},
         )
         assert token.status_code == 200
         headers = {"Authorization": f"Bearer {token.json()['access_token']}"}

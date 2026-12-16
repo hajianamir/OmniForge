@@ -31,6 +31,7 @@ from omniforge.api.auth import (
     should_auto_bootstrap_local_ui,
     verify_api_key,
 )
+from omniforge.api.copilot_scope import chat_for_principal
 from omniforge.api.jobs import job_manager
 from omniforge.api.schemas import (
     AutoMLRequest,
@@ -302,11 +303,12 @@ def create_app() -> FastAPI:
     ) -> TokenResponse:
         # Require valid API key (header or body) or existing admin Bearer JWT before minting any token.
         authenticated = False
-        auth_via_api_key = False
         caller: Principal | None = None
         if verify_api_key(x_api_key) or verify_api_key(req.api_key):
             authenticated = True
-            auth_via_api_key = True
+            caller = Principal(
+                subject="api_key_principal", roles=["admin"], tenant_id=settings.default_tenant_id,
+            )
         elif authorization and authorization.lower().startswith("bearer "):
             try:
                 candidate_caller = jwt_manager.verify_token(authorization.split(None, 1)[1])
@@ -328,7 +330,7 @@ def create_app() -> FastAPI:
                 detail=f"Unknown role '{req.role}'. Valid roles: {sorted(RBAC_ROLE_PERMISSIONS.keys())}",
             )
         # Enforce P1-12 tenant isolation & prevent CWE-269 privilege escalation for tenant-scoped admins
-        if not auth_via_api_key and caller is not None and "platform_admin" not in set(caller.roles):
+        if caller is not None and "platform_admin" not in set(caller.roles):
             if req.role == "platform_admin":
                 raise HTTPException(
                     status_code=403,
@@ -608,7 +610,7 @@ def create_app() -> FastAPI:
             if req.records:
                 cop_agent.load_dataframe(pd.DataFrame(req.records), name="api_chat_dataset")
             cop_agent.provider = str(req.provider or "local").lower()
-            resp = cop_agent.chat(req.message)
+            resp = chat_for_principal(cop_agent, req.message, _principal)
         return to_json_object(resp.model_dump())
 
     @app.post("/api/v1/pipelines/execute", tags=["Pipelines"])

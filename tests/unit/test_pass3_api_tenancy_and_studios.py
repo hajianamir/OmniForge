@@ -11,11 +11,12 @@ import pytest
 from fastapi import HTTPException, UploadFile
 from fastapi.testclient import TestClient
 
-from omniforge.api.auth import get_api_key
+from omniforge.api.auth import jwt_manager
 from omniforge.api.jobs import BackgroundJobManager
 from omniforge.api.main import create_app
 from omniforge.api.workbench import read_upload_bounded
 from omniforge.core.exceptions import SecurityError
+from omniforge.core.types import Principal
 from omniforge.mlops.registry import ModelRegistry
 from omniforge.models.baselines import LogisticBaseline
 
@@ -24,7 +25,8 @@ def _mint(client: TestClient, *, username: str, role: str, tenant_id: str) -> di
     resp = client.post(
         "/api/v1/auth/token",
         json={"username": username, "role": role, "tenant_id": tenant_id},
-        headers={"X-API-Key": get_api_key()},
+        headers={"Authorization": "Bearer " + jwt_manager.create_token(
+            Principal(subject="test-bootstrap", roles=["platform_admin"], tenant_id="ops"))},
     )
     assert resp.status_code == 200, resp.text
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
