@@ -1,0 +1,25 @@
+# December audit P2 remediation record
+
+This change follows P0 ddadc85 and P1 c13379a. The original audit targeted 8dab3d9. The observations in section 5 of that audit were static leads and require individual verification.
+
+## F-21 and operating changes
+
+- The numeric `missforest` option now fits successive random forest regressions in ascending order of missingness, starting with median imputation. It replays fitted rounds on new rows. Configure `random_seed` and `imputation_max_iter` on CleaningConfig. This uses scikit-learn's iterative stopping rule and supports numeric features. It does not implement the original mixed-type MissForest convergence criterion.
+- Regenerate exported notebooks. AutoML receives raw predictors and a separate target. Descriptive cleaning and profiling run after evaluation on development rows only. Previously generated notebooks retain their old behavior.
+- Regenerate inference bundles in empty directories using a signed, unencrypted artifact with its metadata. The bundle includes SDK source and hash-locked Linux dependencies. Inject the original OMNIFORGE_ARTIFACT_SIGNING_KEY and a distinct OMNIFORGE_INFERENCE_API_KEY at runtime, each at least 32 bytes. Send the latter as X-API-Key over TLS. Terminate TLS at the deployment boundary. Keep both secrets out of build contexts. Verify optional model dependencies before deployment.
+- Continuous training requires explicit promotion opt-in through OMNIFORGE_CT_AUTO_PROMOTE or the constructor. Promotion requires improvement. Review existing deployment settings before rollout.
+- Browser credentials move to per-tab session storage. Scripts in the same origin still have access. The UI exposes group splits, training budgets, explanation controls and an explicit fairness target.
+
+## Integrity checks
+
+Copilot binds training and Pareto search to the locked dataset fingerprint, split controls and reserved rows. Fairness and explanation require matching holdout evidence. A changed champion clears dependent reports and predictions. Causal requests require explicit adjustment choices. Numeric grounding recognizes scientific notation and no longer certifies empty evidence.
+
+Feature registry updates use a lock and atomic replacement. Quality cache entries are tenant scoped. Sampling uses proportional quotas and chart downsampling accounts for horizontal spacing. SQL query readers cap materialized results. That cap does not bound server computation. Workspace export takes the study lock.
+
+## Evidence and remaining work
+
+- 99 selected Python checks passed across test_december_p2_integrity, test_grounding, test_ct_kill_switch, test_phase6, test_phase2_statistical_and_pipeline_hardening and test_pass4_reporting_cli_docker_spa. The Copilot tests intercept search at fit to inspect the exact partitions. Eleven repository-path checks also passed from /tmp.
+- The generated notebook executed against a CSV with missing data, with 96 development and 24 reserved rows. The exported container ran offline as UID 10001 and returned HTTP 401 for absent and incorrect keys and 200 for authenticated prediction. The wheel contained both architecture locks. Native ARM64 service execution remains unverified.
+- TypeScript and Vite built successfully. All 47 local Chromium chart tests passed with mocked responses. This does not establish the cause of the historical hosted failure or verify live API integration.
+- Ruff and mypy passed. Run the full Python suite, hosted browser workflow, optional backend matrix and Windows installer on the final revision before release.
+- Remaining section 5 reviews include MongoDB DNS and TLS handling, SQL dialect coverage, model metadata authentication, audit log scaling, concurrent studio state updates, unused API controls and optional dependency compatibility. Resolve hosted artifact storage availability separately.

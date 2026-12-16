@@ -86,9 +86,10 @@ def test_auto_promotion_withheld_registers_staging_only(ct_args, tmp_path) -> No
     assert res["assigned_stage"] == ModelStage.STAGING.value
 
 
-def test_auto_promotion_default_promotes_on_empty_registry(ct_args, tmp_path) -> None:
+def test_default_stages_on_empty_registry(ct_args, tmp_path) -> None:
     reg, trk, ref, new = ct_args
-    ct = ContinuousTrainingOrchestrator(reg, trk)  # defaults: kill_switch off, auto_promote on
+    ct = ContinuousTrainingOrchestrator(reg, trk)
+    assert not ct.auto_promote
     res = ct.evaluate_and_retrain(
         model_name="demo_promote", reference_df=ref, new_labeled_df=new,
         target_col="target", trainer_fn=_trainer, force_retrain=True,

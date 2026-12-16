@@ -41,7 +41,18 @@ def s13_chat(req: CopilotReq, x_session_id: str | None = Header(default="default
         raw_df = state.get("uap_df")
         if isinstance(raw_df, pd.DataFrame) and not raw_df.empty:
             analysis_df = _wb().get_analysis_dataframe(state, raw_df)
-            copilot.load_dataframe(analysis_df, name=str(state.get("uap_dataset_name") or "active_dataset"))
+            from omniforge.core.performance import compute_df_fingerprint
+
+            name = str(state.get("uap_dataset_name") or "active_dataset")
+            copilot.load_dataframe(analysis_df, name=name)
+            bindings = copilot.memory.working_state.setdefault("split_locks", {})
+            lock = state.get("uap_split_lock")
+            if lock and lock.get("active"):
+                bindings[name] = {
+                    "lock": lock, "fingerprint": compute_df_fingerprint(analysis_df), "workbench": True,
+                }
+            elif bindings.get(name, {}).get("workbench"):
+                bindings.pop(name)
         reply = chat_for_principal(copilot, req.message, principal)
         dump: dict[str, Any] = reply.model_dump() if hasattr(reply, "model_dump") else {"reply": str(reply)}
         ans = str(dump.get("reply") or dump.get("answer") or dump.get("content") or str(reply))

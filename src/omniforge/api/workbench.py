@@ -1493,6 +1493,8 @@ def s01_export_clean_dataset(fmt: str, x_session_id: str | None = Header(default
     stem = str(state.get("uap_dataset_name") or "omniforge_cleaned")
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")[:120] or "omniforge_cleaned"
     fmt_l = fmt.lower()
+    if fmt_l not in {"csv", "xlsx"}:
+        raise HTTPException(status_code=422, detail="Choose CSV or XLSX for a cleaned dataset.")
     if fmt_l == "xlsx":
         buf = io.BytesIO()
         df.to_excel(buf, index=False)

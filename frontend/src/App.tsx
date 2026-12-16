@@ -165,6 +165,9 @@ export const App: React.FC = () => {
   const [splitStrat, setSplitStrat] = useState('auto');
   const [splitTestSize, setSplitTestSize] = useState(0.2);
   const [splitCvFolds, setSplitCvFolds] = useState(5);
+  const [splitGroupColumn, setSplitGroupColumn] = useState('');
+  const [targetError, setTargetError] = useState('');
+  const [savingTarget, setSavingTarget] = useState(false);
   const [splitTimeColumn, setSplitTimeColumn] = useState('');
   const [splitGap, setSplitGap] = useState(0);
   const [savingSplit, setSavingSplit] = useState(false);
@@ -269,6 +272,7 @@ export const App: React.FC = () => {
       const result = action === 'lock'
         ? await apiPost<{ state: WorkspaceState }>(path, {
           strategy: splitStrat, test_size: splitTestSize, cv_folds: splitCvFolds,
+          ...(splitStrat === 'group' && {group_col: splitGroupColumn}),
           ...(splitStrat === 'time_series' && {time_col: splitTimeColumn || null, gap: splitGap}),
         })
         : await apiDelete<{ state: WorkspaceState }>(path);
@@ -291,9 +295,18 @@ export const App: React.FC = () => {
 
   const toggleTarget = useCallback(async (col: string) => {
     const next = ws.targets.includes(col) ? ws.targets.filter((c) => c !== col) : [...ws.targets, col];
-    if (!next.length) return;
-    const r = await apiPost<{ state: WorkspaceState }>('/api/workbench/targets', { targets: next });
-    syncState(r.state); bumpGrid();
+    if (!next.length) { setTargetError('Select another target before removing the last one.'); return; }
+    setTargetError('');
+    setSavingTarget(true);
+    try {
+      const r = await apiPost<{ state: WorkspaceState }>('/api/workbench/targets', { targets: next });
+      syncState(r.state);
+      bumpGrid();
+    } catch (err) {
+      setTargetError(toErrorMessage(err));
+    } finally {
+      setSavingTarget(false);
+    }
   }, [ws.targets, syncState, bumpGrid]);
 
   const saveExclusions = useCallback(async (next: string[]) => {
@@ -428,7 +441,7 @@ export const App: React.FC = () => {
             className="btn btn-sm topbar-help-btn"
             data-global-help="true"
             onClick={() => openHelp('workflow')}
-            title="Open Complete OmniForge Comprehensive Reference Handbook (Formulas, Thresholds, Tests & All 14 Studios)"
+            title="Open Complete OmniForge Comprehensive Reference Handbook (Formulas, Thresholds, Tests & All 15 Studios)"
           >
             <HelpCircle size={15} /> Help
           </button>
@@ -544,7 +557,7 @@ export const App: React.FC = () => {
             <div className="card-title">
               <span>
                 {modal === 'targets' && 'Global Multi-Target Selector'}
-                {modal === 'exclusions' && 'Reversible Column Exclusions (All 14 Studios)'}
+                {modal === 'exclusions' && 'Reversible Column Exclusions (All 15 Studios)'}
                 {modal === 'split' && 'Anti-Leakage Train/Test Split Lock'}
                 {modal === 'project' && 'Portable .omniforge Workspace Save & Restore'}
                 {modal === 'auth' && 'Workbench Session Authentication'}
@@ -570,10 +583,11 @@ export const App: React.FC = () => {
 
             {modal === 'targets' && (
               <div>
+                {targetError && <div className="alert alert-error" role="alert">{targetError}</div>}
                 <p style={{ color: 'var(--text-muted)', marginTop: 0 }}>Click columns to toggle target selection across Diagnostics, Feature Selection, AutoML, Supervisory Monitor &amp; Reporting.</p>
                 <div className="chip-grid">
                   {ws.columns.filter((c) => !ws.audit_only_columns?.includes(c)).map((c) => (
-                    <button key={c} className={`chip ${ws.targets.includes(c) ? 'selected' : ''}`} onClick={() => toggleTarget(c)}>{c}</button>
+                    <button key={c} className={`chip ${ws.targets.includes(c) ? 'selected' : ''}`} disabled={savingTarget} onClick={() => toggleTarget(c)}>{c}</button>
                   ))}
                 </div>
               </div>
@@ -581,7 +595,7 @@ export const App: React.FC = () => {
 
             {modal === 'exclusions' && (
               <div>
-                <p style={{ color: 'var(--text-muted)', marginTop: 0 }}>Excluded columns are masked reversibly across all 14 studios without mutating raw data.</p>
+                <p style={{ color: 'var(--text-muted)', marginTop: 0 }}>Excluded columns are masked reversibly across all 15 studios without mutating raw data.</p>
                 <div className="chip-grid" style={{ marginBottom: 14 }}>
                   {ws.columns.filter((c) => !ws.audit_only_columns?.includes(c)).map((c) => (
                     <button key={c} disabled={savingExclusions} aria-pressed={ws.excluded_columns.includes(c)} className={`chip ${ws.excluded_columns.includes(c) ? 'excluded' : ''}`} onClick={() => toggleExclude(c)}>{c}</button>
@@ -606,6 +620,7 @@ export const App: React.FC = () => {
                       <option value="auto">Auto (Stratified / Random)</option>
                       <option value="stratified">Stratified</option>
                       <option value="random">Random</option>
+                      <option value="group">Group holdout</option>
                       <option value="time_series">Chronological Time-Series</option>
                     </select>
                   </label>
@@ -616,6 +631,14 @@ export const App: React.FC = () => {
                     <input type="number" min={2} max={10} value={splitCvFolds} onChange={(e) => setSplitCvFolds(Number(e.target.value))} />
                   </label>
                 </div>
+                {splitStrat === 'group' && (
+                  <label className="field">Group column
+                    <select value={splitGroupColumn} onChange={(e) => setSplitGroupColumn(e.target.value)}>
+                      <option value="">Select a grouping column</option>
+                      {ws.columns.filter(c => !ws.targets.includes(c)).map(c => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                  </label>
+                )}
                 {splitStrat === 'time_series' && (
                   <div className="grid-3" style={{ marginBottom: 14 }}>
                     <label className="field">Time column
@@ -634,7 +657,7 @@ export const App: React.FC = () => {
                 )}
                 {splitError && <div className="alert alert-error" role="alert">{splitError}</div>}
                 <div className="row">
-                  <button className="btn btn-primary" disabled={savingSplit} onClick={() => void saveSplit('lock')}>Lock Train/Test Split</button>
+                  <button className="btn btn-primary" disabled={savingSplit || (splitStrat === 'group' && (!ws.columns.includes(splitGroupColumn) || ws.targets.includes(splitGroupColumn)))} onClick={() => void saveSplit('lock')}>Lock Train/Test Split</button>
                   {ws.split_lock?.active && (
                     <button className="btn btn-danger" disabled={savingSplit} onClick={() => void saveSplit('unlock')}>Unlock Split</button>
                   )}

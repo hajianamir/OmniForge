@@ -225,6 +225,9 @@ media = "omniforge.domains.media:MediaDomainPlugin"
 [tool.setuptools]
 package-dir = { "" = "src" }
 
+[tool.setuptools.data-files]
+"share/omniforge/docker" = ["docker/requirements-amd64.lock", "docker/requirements-arm64.lock"]
+
 [tool.setuptools.package-data]
 omniforge = ["py.typed", "config/domain_defaults/*.yaml", "ui/static_app/*", "ui/static_app/assets/*"]
 

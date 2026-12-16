@@ -1,5 +1,7 @@
 # OmniForge Computational Audit — Master Report
 
+> **Historical snapshot.** Later audits found mathematical defects, including off-policy uncertainty and privacy calibration errors. The original zero-defect conclusion is superseded. Synthetic control and Hyperband are present in `causal/synthetic_panel.py` and `automl/fidelity.py` under `src/omniforge`. See the [December remediation record](../docs/DECEMBER_P2_REMEDIATION.md) for current verification limits.
+
 **Scope:** Audit every calculation and formula in the computational core of `src/omniforge/`, verify each against authoritative references (scikit-learn / scipy / statsmodels definitions, primary papers, NIST Engineering Statistics Handbook, GHG/IPCC, regulatory conventions), verify the ORDER of calculations, verify module relations and code integrity, and research whether methods/algorithms are current. **No source code was modified.**
 
 **Lead auditor:** the root agent. Detailed per-module findings live in the `audit/LEAD_findings_*.md` files; this file synthesizes them.

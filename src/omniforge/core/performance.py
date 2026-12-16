@@ -115,21 +115,24 @@ def smart_sample_df(
 
     rng = np.random.default_rng(seed)
     if stratify_col and stratify_col in df.columns:
-        vc = df[stratify_col].value_counts(dropna=False)
-        if 2 <= len(vc) <= 50:
-            parts: list[pd.DataFrame] = []
-            for val, cnt in vc.items():
-                take = max(1, int(round((cnt / n) * max_rows)))
-                sub = df[df[stratify_col].isna()] if pd.isna(val) else df[df[stratify_col] == val]
-                if len(sub) <= take:
-                    parts.append(sub)
-                else:
-                    idx = rng.choice(len(sub), size=take, replace=False)
-                    parts.append(sub.iloc[np.sort(idx)])
-            sampled = pd.concat(parts, axis=0)
-            if len(sampled) > max_rows:
-                sampled = sampled.iloc[:max_rows]
-            return sampled, True
+        labels, unique = pd.factorize(df[stratify_col], use_na_sentinel=False)
+        if 2 <= len(unique) <= 50:
+            counts = np.bincount(labels)
+            ideal = counts * (max_rows / n)
+            minimum = int(max_rows >= len(unique))
+            quotas = np.maximum(minimum, np.floor(ideal).astype(int))
+            # Allocate residual seats by largest deficit, breaking ties with
+            # seeded randomness. Keep each group when the budget permits it.
+            while quotas.sum() != max_rows:
+                step = 1 if quotas.sum() < max_rows else -1
+                eligible = quotas < counts if step == 1 else quotas > minimum
+                priority = np.where(eligible, (ideal - quotas) * step, -np.inf)
+                quotas[rng.choice(np.flatnonzero(priority == priority.max()))] += step
+            positions = [
+                rng.choice(np.flatnonzero(labels == group), size=take, replace=False)
+                for group, take in enumerate(quotas) if take
+            ]
+            return df.iloc[np.sort(np.concatenate(positions))], True
 
     idx = np.sort(rng.choice(n, size=max_rows, replace=False))
     return df.iloc[idx], True
@@ -147,7 +150,13 @@ def lttb_downsample(
     if threshold >= n or threshold < 3 or n <= 2:
         return x_arr, y_arr
 
-    x_num = np.arange(n, dtype=float)
+    if np.issubdtype(x_arr.dtype, np.datetime64) and not np.isnat(x_arr).any():
+        x_num = (x_arr - x_arr[0]).astype(float)
+    elif x_arr.dtype.kind in "iuf" and np.isfinite(x_arr).all():
+        x_num = np.asarray(x_arr, dtype=np.longdouble)
+        x_num = np.asarray(x_num - x_num[0], dtype=float)
+    else:
+        x_num = np.arange(n, dtype=float)
     out_idx = np.empty(threshold, dtype=int)
     out_idx[0] = 0
     out_idx[-1] = n - 1

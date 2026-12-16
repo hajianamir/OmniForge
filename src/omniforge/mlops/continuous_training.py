@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable
 from typing import Any
 
 import pandas as pd
 
+from omniforge.core.exceptions import MLOpsError
 from omniforge.core.logging import get_logger
 from omniforge.core.types import DriftStatus, ModelStage
 from omniforge.data.splitting import LeakageSafeSplitter, SplitConfig
@@ -78,7 +80,7 @@ class ContinuousTrainingOrchestrator:
         #                                      promotion then requires a human decision.
         # ``None`` reads the environment; explicit constructor args override it.
         self.kill_switch = _env_bool("OMNIFORGE_CT_DISABLED", False) if kill_switch is None else bool(kill_switch)
-        self.auto_promote = _env_bool("OMNIFORGE_CT_AUTO_PROMOTE", True) if auto_promote is None else bool(auto_promote)
+        self.auto_promote = _env_bool("OMNIFORGE_CT_AUTO_PROMOTE", False) if auto_promote is None else bool(auto_promote)
 
     def evaluate_and_retrain(
         self,
@@ -158,12 +160,14 @@ class ContinuousTrainingOrchestrator:
         # Evaluate current production champion on strictly unseen holdout
         champion_score: float | None = None
         champion_version_num: int | None = None
-        try:
+        if not math.isfinite(min_improvement) or min_improvement < 0:
+            raise MLOpsError("Minimum score improvement must be finite and nonnegative.")
+        if any(version.stage == ModelStage.PRODUCTION for version in self.registry.list_versions(model_name)):
             champ_model, champ_ver = self.registry.load_model(model_name, stage=ModelStage.PRODUCTION)
             champion_score = float(champ_model.score(X_hold, y_hold))
             champion_version_num = champ_ver.version
-        except Exception as exc:
-            logger.debug("no_existing_production_champion", model=model_name, error=str(exc))
+            if not math.isfinite(champion_score):
+                raise MLOpsError("Production champion returned a nonfinite score.")
 
         # Train challenger strictly on reference + new_train (ZERO overlap with new_holdout!)
         train_parts = [reference_df[[*feature_cols, target_col]]]
@@ -174,6 +178,8 @@ class ContinuousTrainingOrchestrator:
         with self.tracker.start_run(experiment_name=f"ct_{model_name}", run_name="challenger_retrain") as run_id:
             challenger = trainer_fn(train_combined[feature_cols], train_combined[target_col])
             challenger_score = float(challenger.score(X_hold, y_hold))
+            if not math.isfinite(challenger_score):
+                raise MLOpsError("Challenger returned a nonfinite score.")
             self.tracker.log_metrics(
                 {
                     "challenger_holdout_score": challenger_score,
@@ -186,6 +192,7 @@ class ContinuousTrainingOrchestrator:
             # in STAGING for human review — do NOT auto-promote to PRODUCTION.
             would_have_promoted = (
                 champion_score is not None
+                and challenger_score > champion_score
                 and challenger_score >= champion_score + min_improvement
             )
             promoted = would_have_promoted and self.auto_promote and not self.registry.require_fairness_gate

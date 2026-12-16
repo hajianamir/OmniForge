@@ -753,7 +753,7 @@ class DataIngestionEngine:
                 raise DependencyMissingError(
                     f"Install 'sqlalchemy' and the database driver for '{scheme}'."
                 )
-            from sqlalchemy import inspect
+            from sqlalchemy import inspect, text
 
             from omniforge.data.connectors import _create_readonly_sql_engine
 
@@ -762,7 +762,7 @@ class DataIngestionEngine:
                 if query:
                     from omniforge.data.connectors import validate_readonly_sql
 
-                    return pd.read_sql_query(validate_readonly_sql(query), engine, **kwargs), scheme
+                    return pd.read_sql_query(text(validate_readonly_sql(query)), engine, **kwargs), scheme
                 if table_name:
                     return pd.read_sql_table(table_name, engine, **kwargs), scheme
                 sa_tables = inspect(engine).get_table_names()
@@ -1017,6 +1017,16 @@ class DataIngestionEngine:
             raise DataIngestionError(
                 f"Invalid Kafka URI '{kafka_uri}'. Expected 'kafka://host:port/topic'."
             )
+        from omniforge.data.connectors import _validate_remote_db_host
+
+        validated_servers: list[str] = []
+        for endpoint in bootstrap_servers.split(","):
+            address = urlparse("//" + endpoint)
+            if address.username is not None or not address.hostname:
+                raise DataIngestionError("Expected Kafka broker host and port without embedded credentials.")
+            port = address.port or 9092
+            for ip in _validate_remote_db_host(address.hostname, port):
+                validated_servers.append(f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}")
         if not is_package_available("kafka"):
             raise DependencyMissingError(
                 "Install 'kafka-python' to consume live Kafka topics.",
@@ -1026,7 +1036,7 @@ class DataIngestionEngine:
 
         consumer = KafkaConsumer(
             topic,
-            bootstrap_servers=bootstrap_servers.split(","),
+            bootstrap_servers=validated_servers,
             group_id=group_id,
             auto_offset_reset=kwargs.get("auto_offset_reset", "earliest"),
             consumer_timeout_ms=timeout_ms,
@@ -1065,16 +1075,10 @@ class DataIngestionEngine:
         """Open a SQLite file read-only at the OS/file-URI level (falls back for ':memory:')."""
         if db_path == ":memory:":
             return sqlite3.connect(":memory:")
-        from urllib.parse import quote as _urlquote
-
         try:
-            uri = f"file:{_urlquote(str(Path(db_path).expanduser().resolve()), safe='/')}?mode=ro"
-            return sqlite3.connect(uri, uri=True)
-        except sqlite3.OperationalError:
-            # Fallback: open normally — the C-level authorizer installed by the caller still
-            # enforces read-only semantics even if the URI form is unavailable on this platform.
-            logger.warning("sqlite_readonly_uri_open_failed", path=db_path)
-            return sqlite3.connect(db_path)
+            return sqlite3.connect(Path(db_path).expanduser().resolve().as_uri() + "?mode=ro", uri=True)
+        except sqlite3.OperationalError as exc:
+            raise DataIngestionError("Unable to open the SQLite database in read-only mode.") from exc
 
     @staticmethod
     def _first_sqlite_table_query(conn: sqlite3.Connection) -> str:

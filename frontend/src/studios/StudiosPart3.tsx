@@ -225,7 +225,7 @@ export const Studio09Specialized: React.FC<StudioProps> = ({ ws, studioCache, se
               <div>
                 <h4>Zero-Shot Classification ({visRes.zero_shot?.backend})</h4>
                 {visRes.zero_shot?.error && <p className="alert alert-error" role="alert">Analysis unavailable: {visRes.zero_shot.error}</p>}
-                {!visRes.zero_shot?.error && visRes.zero_shot?.top_label === null && <p>No supported top label was produced.</p>}
+                {!visRes.zero_shot?.error && visRes.zero_shot?.top_label === null && <p>No supported top label.</p>}
                 {visRes.zero_shot?.note && <p>{visRes.zero_shot.note}</p>}
                 <SimpleTable
                   title={visRes.zero_shot?.score_kind === 'cosine_similarity' ? 'Cosine similarity' : 'Uncalibrated visual scores'}
@@ -474,7 +474,7 @@ export const Studio10DAG: React.FC<StudioProps> = ({ ws, gridVersion, studioCach
   const runDag = async () => {
     setBusy(true); setErr(null);
     try {
-      const res = await apiPost<DAGResponse>('/api/workbench/s10/run', { stages });
+      const res = await apiPost<DAGResponse>('/api/workbench/s10/run', { stages, target: ws.targets[0] ?? null });
       // DAG runs in isolation. Its response must never replace Studio 06 or
       // other Workbench state, especially if another studio finished meanwhile.
       if (studyScope === currentStudyScope.current) setStudioResult('s10_dag', res);

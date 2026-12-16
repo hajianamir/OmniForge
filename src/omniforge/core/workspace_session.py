@@ -42,6 +42,7 @@ _EXCLUDED_EXACT_KEYS: frozenset[str] = frozenset(
     {
         "uap_copilot",
         "uap_copilot_key",
+        "uap_copilot_scope",
         "uap_serving_engine",
         "uap_upload_sig",
         "uap_uploader_nonce",
@@ -214,23 +215,37 @@ class WorkspaceSessionManager:
         notes: str = "",
     ) -> tuple[bytes, WorkspaceManifest]:
         """Serialize the entire workspace state into an integrity-verified ``.uap`` byte archive."""
-        serializable: dict[str, Any] = {}
+        from omniforge.ui.state import study_lock
+
+        state = session_state if isinstance(session_state, dict) else dict(session_state)
+        with study_lock(state):
+            return cls._export_locked(state, project_name=project_name, notes=notes)
+
+    @classmethod
+    def _export_locked(
+        cls, session_state: Mapping[str, Any], *, project_name: str, notes: str,
+    ) -> tuple[bytes, WorkspaceManifest]:
+        serializable = {
+            key: session_state[key] for key in sorted(session_state)
+            if _should_persist_key(key, session_state[key])
+        }
         skipped: list[dict[str, str]] = []
-
-        for key in sorted(session_state.keys()):
-            val = session_state[key]
-            if not _should_persist_key(key, val):
-                continue
-            try:
-                probe = io.BytesIO()
-                joblib.dump(val, probe, compress=0)
-                serializable[key] = val
-            except Exception as exc:
-                logger.warning("workspace_session_key_skipped", key=key, error_type=type(exc).__name__)
-                skipped.append({"key": key, "reason": "The workspace value could not be serialized."})
-
         payload_buf = io.BytesIO()
-        joblib.dump(serializable, payload_buf, compress=("zlib", 3))
+        try:
+            joblib.dump(serializable, payload_buf, compress=("zlib", 3))
+        except Exception:
+            # Only diagnose individual fields when the complete snapshot fails.
+            for key, value in list(serializable.items()):
+                try:
+                    joblib.dump(value, io.BytesIO(), compress=0)
+                except Exception as exc:
+                    logger.warning("workspace_session_key_skipped", key=key, error_type=type(exc).__name__)
+                    skipped.append({"key": key, "reason": "The workspace value could not be serialized."})
+                    del serializable[key]
+            if not skipped:
+                raise
+            payload_buf = io.BytesIO()
+            joblib.dump(serializable, payload_buf, compress=("zlib", 3))
         payload_bytes = payload_buf.getvalue()
         payload_sha = hashlib.sha256(payload_bytes).hexdigest()
         payload_hmac = ArtifactSigner().sign_bytes(payload_bytes, context=_WORKSPACE_HMAC_CONTEXT)

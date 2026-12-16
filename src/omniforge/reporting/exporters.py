@@ -1361,29 +1361,44 @@ class ReportExporters:
             ),
             nbformat.v4.new_code_cell(
                 "import omniforge\n"
-                "from omniforge.data import DataIngestionEngine, DataCleaner, DataQualityProfiler\n"
+                "from omniforge.data import CleaningConfig, DataIngestionEngine, DataCleaner, DataQualityProfiler\n"
                 "from omniforge.eda import AutomatedEDA\n"
                 "from omniforge.automl import AutoMLPipelineSearch\n"
-                "from omniforge.evaluation import InterpretabilityEngine, ModelCardGenerator\n"
+                "from omniforge.evaluation import ModelCardGenerator\n"
             ),
             nbformat.v4.new_code_cell(
                 f"ingested = DataIngestionEngine().ingest({source_path!r})\n"
-                "df_raw = ingested.data\n"
-                "quality = DataQualityProfiler().profile(df_raw)\n"
-                "print('Quality Score:', quality.overall_score, quality.grade)\n"
-                "df_clean, clean_report = DataCleaner().fit_transform(df_raw)\n"
-                "df_clean.head()\n"
+                "df_raw = ingested.data.reset_index(drop=True)\n"
+                f"target = {target_column!r}\n"
+                "X, y = df_raw.drop(columns=[target]), df_raw[target]\n"
+                "if y.isna().any():\n"
+                "    raise ValueError('Missing outcomes require an explicit exclusion policy.')\n"
+            ),
+            nbformat.v4.new_markdown_cell(
+                "## Model selection and holdout evaluation\n"
+                "AutoML receives raw inputs and fits preprocessing within its splits. "
+                "This example assumes independent rows. Configure group or time controls for dependent observations."
             ),
             nbformat.v4.new_code_cell(
-                f"eda_report = AutomatedEDA().run(df_clean, target_column={target_column!r})\n"
-                "print(eda_report.narrative)\n"
-            ),
-            nbformat.v4.new_code_cell(
-                f"X = df_clean.drop(columns=[{target_column!r}])\n"
-                f"y = df_clean[{target_column!r}]\n"
-                "automl_res = AutoMLPipelineSearch(time_budget_seconds=60).fit(X, y)\n"
+                "automl_res = AutoMLPipelineSearch(time_budget_seconds=60, strict_duplicates=True).fit(X, y)\n"
                 "print('Champion:', automl_res.best_model_name, automl_res.primary_metric, automl_res.best_score)\n"
                 "print('Lift over best baseline:', automl_res.lift_over_best_baseline)\n"
+            ),
+            nbformat.v4.new_markdown_cell(
+                "## Development data diagnostics\n"
+                "The following cleaning report and exploratory plots exclude reserved rows. "
+                "These descriptive transformations do not feed model selection."
+            ),
+            nbformat.v4.new_code_cell(
+                "if automl_res.test_indices is None or not len(automl_res.test_indices):\n"
+                "    raise RuntimeError('No reserved partition was recorded.')\n"
+                "development = df_raw.drop(index=automl_res.test_indices)\n"
+                "quality = DataQualityProfiler().profile(development)\n"
+                "print('Quality Score:', quality.overall_score, quality.grade)\n"
+                "cleaner = DataCleaner(CleaningConfig(exclude_columns=[target]))\n"
+                "df_clean, clean_report = cleaner.fit_transform(development)\n"
+                "eda_report = AutomatedEDA().run(df_clean, target_column=target)\n"
+                "print(eda_report.narrative)\n"
             ),
             nbformat.v4.new_code_cell(
                 "card = ModelCardGenerator.build_model_card(automl_res.best_model.metadata_)\n"
@@ -1400,49 +1415,121 @@ class ReportExporters:
         model_artifact_path: str | Path,
         service_name: str = "uap-model-service",
     ) -> Path:
-        """Export a self-contained Docker + FastAPI microservice bundle for one-click deployment."""
-        bundle_dir = Path(output_dir)
-        bundle_dir.mkdir(parents=True, exist_ok=True)
-        src_art = Path(model_artifact_path)
-        art_name = src_art.name
-        if not art_name or art_name in (".", "..") or "/" in art_name or "\\" in art_name:
-            raise ReportingError(f"Invalid model artifact filename: {model_artifact_path!r}")
+        """Export a non-root inference service with the current SDK and locked dependencies."""
+        import hashlib
+        import shutil
+        import sysconfig
 
-        safe_doc_title = service_name.replace('"""', "'''").replace("\r", " ").replace("\n", " ")
-        app_code = (
-            f'"""Auto-exported OmniForge FastAPI Inference Microservice: {safe_doc_title}."""\n'
-            "from typing import Any\n\n"
-            "from fastapi import FastAPI\n"
-            "from pydantic import BaseModel\n\n"
-            "from omniforge.models.base import BaseOmniForgeModel\n\n"
-            f"app = FastAPI(title={service_name!r}, version='4.0.0')\n"
-            f"MODEL = BaseOmniForgeModel.load({art_name!r})\n\n\n"
-            "class PredictRequest(BaseModel):\n"
-            "    records: list[dict[str, Any]]\n\n\n"
-            "@app.get('/health')\n"
-            "def health() -> dict[str, str]:\n"
-            "    return {'status': 'ok', 'model': MODEL.name}\n\n\n"
-            "@app.post('/predict')\n"
-            "def predict(req: PredictRequest) -> dict[str, Any]:\n"
-            "    import pandas as pd\n\n"
-            "    df = pd.DataFrame(req.records)\n"
-            "    preds = MODEL.predict(df).tolist()\n"
-            "    return {'model': MODEL.name, 'predictions': preds}\n"
-        )
-        dockerfile = """FROM python:3.12-slim
+        src_art = Path(model_artifact_path)
+        meta = Path(f"{src_art}.meta.json")
+        if not src_art.is_file() or not meta.is_file():
+            raise ReportingError("Export requires a model artifact and its signing metadata.")
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", src_art.name) or src_art.suffix.lower() in {
+            ".py", ".pyc", ".pth", ".so", ".lock", ".zip",
+        } or src_art.name.lower() in {"dockerfile", "readme.md"}:
+            raise ReportingError("Use a simple model filename such as champion.joblib.")
+        package = Path(__file__).resolve().parents[1]
+        locks = package.parents[1] / "docker"
+        if not (locks / "requirements-amd64.lock").is_file():
+            locks = Path(sysconfig.get_path("data")) / "share/omniforge/docker"
+        bundle_dir = Path(output_dir)
+        if bundle_dir.exists() and any(bundle_dir.iterdir()):
+            raise ReportingError("Choose an empty service directory to avoid mixing artifacts or credentials.")
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        for arch in ("amd64", "arm64"):
+            lock = locks / f"requirements-{arch}.lock"
+            if not lock.is_file():
+                raise ReportingError("OmniForge Docker dependency locks are missing from this installation.")
+            shutil.copyfile(lock, bundle_dir / lock.name)
+
+        # Ship the actual SDK revision instead of resolving a similarly named
+        # public package. Exclude caches, workspace data and frontend bundles.
+        with zipfile.ZipFile(bundle_dir / "sdk.zip", "w", zipfile.ZIP_DEFLATED) as sdk:
+            for source in sorted(package.rglob("*.py")):
+                sdk.write(source, source.relative_to(package.parent))
+        shutil.copyfile(src_art, bundle_dir / src_art.name)
+        shutil.copyfile(meta, bundle_dir / meta.name)
+        with (bundle_dir / src_art.name).open("rb") as stream:
+            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+        app_code = f'''from __future__ import annotations
+
+from hmac import compare_digest
+from os import environ
+from pathlib import Path
+from typing import Annotated, Any
+
+import pandas as pd
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+
+from omniforge.core.utils import to_json_safe
+from omniforge.models.base import BaseOmniForgeModel
+
+
+def required_secret(name: str) -> bytes:
+    value = environ.get(name, "").strip().encode()
+    if len(value) < 32:
+        raise RuntimeError(f"Set {{name}} to a secret of at least 32 bytes.")
+    return value
+
+
+API_KEY = required_secret("OMNIFORGE_INFERENCE_API_KEY")
+if compare_digest(API_KEY, required_secret("OMNIFORGE_ARTIFACT_SIGNING_KEY")):
+    raise RuntimeError("Inference and artifact signing require distinct secrets.")
+MODEL = BaseOmniForgeModel.load(
+    Path(__file__).with_name({src_art.name!r}),
+    require_signature=True,
+    expected_artifact_checksum={checksum!r},
+)
+app = FastAPI(title={service_name!r}, version='4.0.0')
+
+
+def authorize(x_api_key: Annotated[str | None, Header()] = None) -> None:
+    if not compare_digest((x_api_key or "").encode(), API_KEY):
+        raise HTTPException(401, "Invalid inference credentials.")
+
+
+class PredictRequest(BaseModel):
+    records: list[dict[str, Any]] = Field(min_length=1, max_length=10000)
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {{"status": "ok"}}
+
+
+@app.post("/predict", dependencies=[Depends(authorize)])
+def predict(req: PredictRequest) -> dict[str, Any]:
+    features = list(getattr(MODEL, "feature_names_", None) or [])
+    if features and any(set(row) != set(features) for row in req.records):
+        raise HTTPException(422, "Each record must match the fitted feature schema.")
+    frame = pd.DataFrame(req.records, columns=features or None)
+    return {{"model": MODEL.name, "predictions": to_json_safe(MODEL.predict(frame))}}
+'''
+        dockerfile = f"""FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
+ARG TARGETARCH
 WORKDIR /service
-COPY . /service
-RUN pip install --no-cache-dir fastapi uvicorn pandas scikit-learn joblib pydantic omniforge
+COPY requirements-amd64.lock requirements-arm64.lock ./
+RUN --mount=type=secret,id=build_ca if [ -f /run/secrets/build_ca ]; then export PIP_CERT=/run/secrets/build_ca; fi && python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r "requirements-${{TARGETARCH}}.lock" && python -m pip check
+COPY sdk.zip ./
+RUN python -m zipfile -e sdk.zip . && mkdir /workspace && chown 10001:10001 /workspace
+COPY --chmod=0444 app.py {src_art.name} {meta.name} ./
+ENV PYTHONDONTWRITEBYTECODE=1 OMNIFORGE_ENVIRONMENT=production HOME=/workspace OMNIFORGE_WORKSPACE_DIR=/workspace OMNIFORGE_PATHS__WORKSPACE_DIR=/workspace
+USER 10001:10001
 EXPOSE 8080
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]
 """
         (bundle_dir / "app.py").write_text(app_code, encoding="utf-8")
         (bundle_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-        if src_art.is_file():
-            import shutil
-
-            shutil.copy2(src_art, bundle_dir / src_art.name)
-            meta_sidecar = Path(f"{src_art}.meta.json")
-            if meta_sidecar.is_file():
-                shutil.copy2(meta_sidecar, bundle_dir / meta_sidecar.name)
+        (bundle_dir / ".dockerignore").write_text(
+            f"*\n!app.py\n!sdk.zip\n!requirements-*.lock\n!{src_art.name}\n!{meta.name}\n", encoding="utf-8",
+        )
+        (bundle_dir / "README.md").write_text(
+            "# Inference service\n\nBuild with `docker build -t inference .`. "
+            "Inject the original OMNIFORGE_ARTIFACT_SIGNING_KEY and a separate random "
+            "OMNIFORGE_INFERENCE_API_KEY at runtime. Use at least 32 bytes each. "
+            "Keep both outside this directory. Use TLS and send the inference key in X-API-Key "
+            "on POST /predict. Only signed, unencrypted models using the included dependencies are supported.\n",
+            encoding="utf-8",
+        )
         return bundle_dir

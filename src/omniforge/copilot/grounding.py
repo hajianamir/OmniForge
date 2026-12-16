@@ -167,9 +167,8 @@ _PLACEHOLDER_RE = re.compile(r"\{([a-z_]+):([A-Za-z0-9_.\-]+)\}")
 #: identifiers is a losing game: ``doc-7`` looks exactly like a subtraction.
 #: A word, optionally led by a sign so that ``-0.25`` is one token and not a minus sign followed by
 #: a quantity. The sign only attaches when a digit follows, which keeps hyphenated prose intact.
-_WORD_RE = re.compile(r"[+-]?[A-Za-z0-9_][A-Za-z0-9_.\-]*|[+-]\d[\d.]*")
-#: A whole word that is nothing but a number.
-_NUMBER_RE = re.compile(r"[+-]?\d+(?:\.\d+)?")
+_NUMBER_RE = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
+_WORD_RE = re.compile(rf"(?:{_NUMBER_RE.pattern})(?![\w-])|[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 
 class AnalysisContext:
@@ -303,7 +302,7 @@ class GroundedNarrative:
 
     @property
     def fully_grounded(self) -> bool:
-        return all(assertion.grounded for assertion in self.assertions)
+        return bool(self.assertions) and all(assertion.grounded for assertion in self.assertions)
 
     @property
     def citation_count(self) -> int:

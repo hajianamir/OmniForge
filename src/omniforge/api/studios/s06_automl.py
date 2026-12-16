@@ -861,6 +861,8 @@ async def s06_predict_batch(
     feat_cols = state.get("uap_active_feature_cols") or []
     if model is None or not feat_cols:
         raise HTTPException(status_code=400, detail="Train a model in Studio 06 before batch scoring.")
+    if not (file.filename or "").lower().endswith(".csv"):
+        raise HTTPException(status_code=422, detail="Batch scoring requires a CSV file.")
     raw = await _wb().read_upload_bounded(file)
     try:
         # Preserve raw category strings (e.g. "NA" or "001") exactly as single-record
@@ -874,8 +876,17 @@ async def s06_predict_batch(
     target = state.get("uap_active_model_target") or (_wb().get_selected_targets(state, ref_df) or ["target"])[0]
     aligned = _prediction_frame(state, inc_df)
     try:
-        preds = model.predict(aligned)
-    except (TypeError, ValueError) as exc:
+        raw_predictions = model.predict(aligned)
+        if is_classification_model(model):
+            preds = validate_predicted_labels(
+                raw_predictions, expected_rows=len(aligned), classes=getattr(model, "classes_", None),
+                expected_index=aligned.index,
+            )
+        else:
+            preds = validate_numeric_predictions(
+                raw_predictions, expected_rows=len(aligned), expected_index=aligned.index,
+            )
+    except (EvaluationError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="Unable to score the provided features.") from exc
     scored = inc_df.copy()
     scored[f"predicted_{target}"] = preds

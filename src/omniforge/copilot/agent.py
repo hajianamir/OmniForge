@@ -436,14 +436,23 @@ class OmniForgeCopilotAgent:
 
             elif _contains_word(msg, ("causal", "treatment", "uplift")):
                 _require_dataset()
-                res = tools.invoke("run_causal", {"method": "aipw"})
-                executed.append({"tool": "run_causal", "arguments": {"method": "aipw"}, "result": res})
-                reply_parts.append(
-                    f"Doubly Robust (AIPW) causal estimate: **ATE = {res['ate']}** "
-                    f"(95% CI: [{res['ci_lower']}, {res['ci_upper']}], p={res['p_value']}). "
-                    f"Refutation checks: `{res['refutations']}`."
-                )
-                next_steps = ["Compare against Double Machine Learning (DML)", "Inspect heterogeneous CATE subgroups"]
+                adjustment = re.search(r"confounders\s*=\s*\[([^\]]*)\]", user_message, re.I)
+                if adjustment is None:
+                    reply_parts.append(
+                        "Specify pre-treatment controls using confounders=[age, income]. "
+                        "Use confounders=[] only when your design justifies no adjustment."
+                    )
+                else:
+                    controls = [c.strip() for c in adjustment[1].split(",") if c.strip()]
+                    arguments = {"method": "aipw", "confounders": controls}
+                    res = tools.invoke("run_causal", arguments)
+                    executed.append({"tool": "run_causal", "arguments": arguments, "result": res})
+                    reply_parts.append(
+                        f"Doubly Robust (AIPW) causal estimate: **ATE = {res['ate']}** "
+                        f"(95% CI: [{res['ci_lower']}, {res['ci_upper']}], p={res['p_value']}). "
+                        f"Refutation checks: `{res['refutations']}`."
+                    )
+                    next_steps = ["Compare against Double Machine Learning (DML)", "Inspect heterogeneous CATE subgroups"]
 
             elif _contains_word(msg, ("clean", "impute", "outlier", "dedup")):
                 _require_dataset()
@@ -561,8 +570,9 @@ class OmniForgeCopilotAgent:
                 next_steps = ["Inspect trajectory chart", "Tighten state safety bounds", "Export control log"]
 
             elif _contains_word(msg, ("split lock", "split_lock", "leakage guard", "train/test integrity")):
-                res = tools.invoke("split_lock", {})
-                executed.append({"tool": "split_lock", "arguments": {}, "result": res})
+                split_args = {"target_col": target_col} if target_match else {}
+                res = tools.invoke("split_lock", split_args)
+                executed.append({"tool": "split_lock", "arguments": split_args, "result": res})
                 passed = res.get("passed", False)
                 reply_parts.append(
                     f"Split Lock: {'PASSED' if passed else 'FAILED'} — "

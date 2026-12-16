@@ -920,14 +920,16 @@ def record_active_holdout(state: dict[str, Any]) -> None:
         state.get("uap_active_model") if state["uap_active_holdout_fingerprint"] is not None else None
     )
     clear_supervisory_evaluation(state)
+    state["uap_model_equations"] = {}
     for key in (
         "uap_fairness_result", "uap_fairness_evidence", "uap_model_card", "uap_shap_result",
-        "uap_future_prediction_result",
+        "uap_future_prediction_result", "uap_future_scores", "uap_report_payload",
+        "uap_automl", "uap_active_model_equation",
     ):
         state[key] = None
     results = state.get("uap_studio_results")
     if isinstance(results, dict):
-        for key in ("s07_fairness", "s07_explain", "s06_predict_single", "s06_predict_batch"):
+        for key in ("s06_automl", "s12_report", "s07_fairness", "s07_explain", "s06_predict_single", "s06_predict_batch"):
             results.pop(key, None)
 
 

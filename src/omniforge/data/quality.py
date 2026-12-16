@@ -10,7 +10,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from omniforge.core.exceptions import DataValidationError
-from omniforge.core.logging import get_logger
+from omniforge.core.logging import get_logger, get_tenant_context
 from omniforge.core.performance import GLOBAL_DF_CACHE, compute_df_fingerprint
 
 logger = get_logger(__name__)
@@ -121,7 +121,10 @@ class DataQualityProfiler:
                 "Reference accuracy requires unique row identifiers and column labels.",
                 suggestions=["Index both frames by the same unique row identifier."],
             )
+        # Freshness changes even when the DataFrame and parameters do not.
+        cacheable = timestamp_column is None and not any(pd.api.types.is_datetime64_any_dtype(t) for t in df.dtypes)
         cache_params = json.dumps({
+            "tenant": get_tenant_context(),
             "timestamp_column": timestamp_column,
             "max_freshness_days": max_freshness_days,
             "rules": reference_rules,
@@ -130,9 +133,10 @@ class DataQualityProfiler:
             "reference_keys": reference_key_columns,
             "weights": self.weights,
         }, sort_keys=True)
-        hit, cached = GLOBAL_DF_CACHE.get("data_quality", df, cache_params)
-        if hit and isinstance(cached, DataQualityReport):
-            return cached
+        if cacheable:
+            hit, cached = GLOBAL_DF_CACHE.get("data_quality", df, cache_params)
+            if hit and isinstance(cached, DataQualityReport):
+                return cached.model_copy(deep=True)
 
         n_rows, n_cols = int(df.shape[0]), int(df.shape[1])
         if n_rows == 0 or n_cols == 0:
@@ -338,7 +342,8 @@ class DataQualityProfiler:
             recommendations=recommendations,
         )
         logger.info("data_quality_profiled", overall_score=overall, grade=grade)
-        GLOBAL_DF_CACHE.set("data_quality", df, report, cache_params)
+        if cacheable:
+            GLOBAL_DF_CACHE.set("data_quality", df, report.model_copy(deep=True), cache_params)
         return report
 
     @staticmethod
