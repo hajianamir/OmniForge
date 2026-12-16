@@ -23,3 +23,11 @@ Feature registry updates use a lock and atomic replacement. Quality cache entrie
 - TypeScript and Vite built successfully. All 47 local Chromium chart tests passed with mocked responses. This does not establish the cause of the historical hosted failure or verify live API integration.
 - Ruff and mypy passed. Run the full Python suite, hosted browser workflow, optional backend matrix and Windows installer on the final revision before release.
 - Remaining section 5 reviews include MongoDB DNS and TLS handling, SQL dialect coverage, model metadata authentication, audit log scaling, concurrent studio state updates, unused API controls and optional dependency compatibility. Resolve hosted artifact storage availability separately.
+
+## Full regression follow-up
+
+The full Python suite on c9c9357 completed with 2,927 passed, 11 skipped and one failure in 782.90 seconds. The failure concerned drawdown duration after ruin. Return statistics continue to stop at bankruptcy, while elapsed drawdown duration now includes the complete observed horizon. The P1 padding test now checks that duration grows with elapsed time and that all other reported metrics remain unchanged. All 63 tests across test_audit_numerical_evidence, test_december_p1_integrity and test_audit_phase3_followup passed after this correction. Ruff, mypy and whitespace checks passed. The full suite has not been rerun after this localized change.
+
+The skipped checks require torch, causal-learn, econml, umap, pacmap, live Redis configuration or a staged installer payload. These are outstanding verification targets.
+
+Model loading restores descriptive metadata from the signed serialized model. The sidecar supplies the artifact signature and checksum but does not overwrite those restored descriptive fields. Unsigned descriptive sidecar content should not be treated as authoritative by external consumers.

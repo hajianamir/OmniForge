@@ -218,9 +218,10 @@ class BacktestingEngine:
 
         end_period = len(strat_returns) if ruined_at is None else ruined_at + 1
         active_returns = strat_returns[:end_period]
-        log_equity = log_equity[:end_period + 1]
+        # Return statistics stop at ruin. Drawdown duration retains the observed horizon.
+        active_log_equity = log_equity[:end_period + 1]
         fin = MetricsEvaluator.financial_metrics(
-            active_returns, periods_per_year=periods_per_year, mar=rf_per_period, _log_equity=log_equity,
+            active_returns, periods_per_year=periods_per_year, mar=rf_per_period, _log_equity=active_log_equity,
         )
         dsr_info = MetricsEvaluator.deflated_sharpe_ratio(
             active_returns, benchmark_sr=0.0, n_trials=max(1, int(n_trials)), mar=rf_per_period

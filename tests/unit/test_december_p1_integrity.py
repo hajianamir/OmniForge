@@ -116,7 +116,10 @@ def test_post_ruin_padding_does_not_change_metrics():
     def score(n):
         return BacktestingEngine.backtest_trading_signals(np.r_[100.0, np.full(n, 300.0)], -np.ones(n + 1))
 
-    assert score(2) == score(200)
+    short, long = score(2), score(200)
+    assert short.pop("max_drawdown_duration_periods") == 2
+    assert long.pop("max_drawdown_duration_periods") == 200
+    assert short == long
 
 
 def test_invalid_pbo_inputs():
