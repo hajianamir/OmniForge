@@ -38,7 +38,7 @@ def _observation(
         labeled=labeled,
         selected=selected,
         true_positives=true_positives,
-        positives=positives if positives is not None else labeled,
+        positives=positives,
         unlabeled=unlabeled,
     )
 

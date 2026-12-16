@@ -98,8 +98,9 @@ _PSEUDONYMIZATION_PROD_MIN_SALT_BYTES = 32
 
 
 def _sanitize_tenant_for_env(tenant_id: str) -> str:
-    out = re.sub(r"[^A-Za-z0-9]+", "_", (tenant_id or "default")).strip("_").upper()
-    return out or "DEFAULT"
+    if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", tenant_id):
+        return tenant_id.replace("-", "_").upper()
+    return "ID__" + hashlib.sha256(tenant_id.encode()).hexdigest().upper()
 
 
 def _default_tenant() -> str:
@@ -343,7 +344,7 @@ class DataFramePIIGuard:
         detected; never return raw PII.
       * ``"off"`` — no-op (backward compatibility); PII is reported but not altered.
 
-    Detection is regex-based over object/string columns (SSN, email, phone,
+    Detection checks mixed, categorical, integer and text columns (SSN, email, phone,
     credit-card, IPv4). Audit events record only column names and cell counts —
     never raw PII values — so logs, cache, and memory never leak PII.
     """
@@ -378,28 +379,35 @@ class DataFramePIIGuard:
         if value is None or (isinstance(value, float) and value != value):  # NaN
             return False
         s = str(value)
-        return any(pattern.search(s) for pattern in self.PII_PATTERNS.values())
+        return any(self._matches(name, s) for name in self.PII_PATTERNS)
+
+    def _matches(self, name: str, text: str) -> bool:
+        category = "ipv4" if name == "ip_address" else name
+        return any(PIIRedactor._valid_match(category, m[0]) for m in self.PII_PATTERNS[name].finditer(text))
 
     def detect(self, df: pd.DataFrame) -> dict[str, dict[str, Any]]:
-        """Scan object/string columns for PII; return {column: {pii_cells, pattern_hits}}.
+        """Scan non-floating columns for PII; return {column: {pii_cells, pattern_hits}}.
 
         No raw PII values appear in the report — only counts per column/pattern.
         """
         report: dict[str, dict[str, Any]] = {}
         for col in df.columns:
             series = df[col]
-            if not pd.api.types.is_string_dtype(series):
+            dtype = series.dtype
+            if not (
+                pd.api.types.is_object_dtype(dtype)
+                or pd.api.types.is_string_dtype(dtype)
+                or isinstance(dtype, pd.CategoricalDtype)
+                or pd.api.types.is_integer_dtype(dtype)
+            ):
                 continue
             pii_cells = 0
             pattern_hits: dict[str, int] = {}
             for val in series.dropna():
-                if not self._cell_has_pii(val):
-                    continue
-                pii_cells += 1
-                s = str(val)
-                for name, pattern in self.PII_PATTERNS.items():
-                    if pattern.search(s):
-                        pattern_hits[name] = pattern_hits.get(name, 0) + 1
+                hits = [name for name in self.PII_PATTERNS if self._matches(name, str(val))]
+                pii_cells += int(bool(hits))
+                for name in hits:
+                    pattern_hits[name] = pattern_hits.get(name, 0) + 1
             if pii_cells:
                 report[str(col)] = {"pii_cells": int(pii_cells), "pattern_hits": pattern_hits}
         return report
@@ -446,7 +454,8 @@ class DataFramePIIGuard:
         if self.pii_policy == "pseudonymize":
             redacted_columns: dict[str, int] = {}
             for col, _info in report.items():
-                mask = redacted[col].apply(self._cell_has_pii)
+                redacted[col] = redacted[col].astype(object)
+                mask = redacted[col].map(self._cell_has_pii)
                 n = int(mask.sum())
                 if n:
                     redacted.loc[mask, col] = redacted.loc[mask, col].apply(
@@ -1505,7 +1514,7 @@ class SlidingWindowRateLimitMiddleware:
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope.get("type") != "http" or self.max_rpm <= 0:
+        if scope.get("type") != "http" or scope.get("method") == "OPTIONS" or self.max_rpm <= 0:
             await self.app(scope, receive, send)
             return
         if scope.get("path", "") in self.exclude_paths:
@@ -2096,6 +2105,8 @@ class AuditLogger:
 
     def read_events(self, limit: int = 100) -> list[AuditEvent]:
         """Read the most recent ``limit`` audit events."""
+        if limit <= 0:
+            return []
         if not self._path.exists():
             return []
         with _maybe_locked_read_path(self._path):

@@ -12,7 +12,6 @@ from scipy.stats import t as student_t
 from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.model_selection import KFold, StratifiedKFold
-from sklearn.neighbors import NearestNeighbors
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -296,6 +295,9 @@ class CausalInferenceEngine:
         for c in (group_col, post_col, outcome_col):
             if c not in df.columns:
                 raise CausalInferenceError(f"Column '{c}' missing for DiD estimation.")
+        for column in (group_col, post_col):
+            if not df[column].isin([0, 1]).all():
+                raise CausalInferenceError("DiD group and period indicators must contain only zero and one.")
         y11 = df.loc[(df[group_col] == 1) & (df[post_col] == 1), outcome_col].dropna().to_numpy(dtype=float)
         y10 = df.loc[(df[group_col] == 1) & (df[post_col] == 0), outcome_col].dropna().to_numpy(dtype=float)
         y01 = df.loc[(df[group_col] == 0) & (df[post_col] == 1), outcome_col].dropna().to_numpy(dtype=float)
@@ -382,6 +384,8 @@ class CausalInferenceEngine:
             "treated_pre": float(means[2]), "treated_post": float(means[3]),
             "control_change": float(means[1] - means[0]), "treated_change": float(means[3] - means[2]),
             "inference_method": "cluster_sandwich_conservative_t",
+            "cluster_correction": "CR1",
+            "std_error_cr1s": None,
             "control_clusters": arm_clusters[0], "treated_clusters": arm_clusters[1], "degrees_of_freedom": degrees,
             "inference_status": "insufficient_clusters" if degrees < 1 else "degenerate_cluster_variance",
             "sample_accounting": {
@@ -396,6 +400,9 @@ class CausalInferenceEngine:
         }
         if degrees >= 1 and float(effects @ effects) > 0:
             se = float(np.sqrt(len(clusters) / (len(clusters) - 1) * (effects @ effects)))
+            # CR1S additionally corrects for the four fitted cell means.
+            if len(work) > 4:
+                report["std_error_cr1s"] = se * float(np.sqrt((len(work) - 1) / (len(work) - 4)))
             half_width = float(student_t.ppf(0.975, degrees)) * se
             report.update(
                 std_error=se, ci_lower=estimate - half_width, ci_upper=estimate + half_width,
@@ -450,63 +457,73 @@ class CausalInferenceEngine:
 
         if method == "psm":
             ps_raw, ps_clipped = self._fit_propensity_with_raw(X, T)
-            ps = ps_clipped.reshape(-1, 1)
+            # Matching uses untrimmed propensity distances. Pool repeated scores
+            # once, then split mass equally across all nearest donors.
+            ps = ps_raw.ravel()
             n = len(Y)
-            t_idx = np.where(T == 1)[0]
-            c_idx = np.where(T == 0)[0]
-            if len(t_idx) < 2 or len(c_idx) < 2:
+            t_idx = np.flatnonzero(T == 1)
+            c_idx = np.flatnonzero(T == 0)
+            if min(len(t_idx), len(c_idx)) < 2:
                 raise CausalInferenceError("PSM requires at least 2 treated and 2 control observations.")
+            k_m = np.zeros(n)
+            weight_squares = np.zeros(n)
 
-            nn_c = NearestNeighbors(n_neighbors=1).fit(ps[c_idx])
-            _, m_c = nn_c.kneighbors(ps[t_idx])
-            matched_c_global = c_idx[m_c.ravel()]
-            tau_treated = Y[t_idx] - Y[matched_c_global]
+            def matched_outcomes(recipients: np.ndarray, donors: np.ndarray) -> np.ndarray:
+                levels, inverse, counts = np.unique(ps[donors], return_inverse=True, return_counts=True)
+                sums = np.bincount(inverse, weights=Y[donors])
+                scores = ps[recipients]
+                pos = np.searchsorted(levels, scores)
+                left = np.maximum(pos - 1, 0)
+                right = np.minimum(pos, len(levels) - 1)
+                dl = np.abs(scores - levels[left])
+                dr = np.abs(scores - levels[right])
+                use_left = dl <= dr
+                use_right = (dr <= dl) & (left != right)
+                mass = 1.0 / (counts[left] * use_left + counts[right] * use_right)
+                for power, target in ((1, k_m), (2, weight_squares)):
+                    by_level = np.zeros(len(levels))
+                    np.add.at(by_level, left, use_left * mass**power)
+                    np.add.at(by_level, right, use_right * mass**power)
+                    target[donors] = by_level[inverse]
+                return np.asarray((sums[left] * use_left + sums[right] * use_right) * mass)
+
+            tau_treated = Y[t_idx] - matched_outcomes(t_idx, c_idx)
+            tau_control = matched_outcomes(c_idx, t_idx) - Y[c_idx]
             att = float(np.mean(tau_treated))
-
-            nn_t = NearestNeighbors(n_neighbors=1).fit(ps[t_idx])
-            _, m_t = nn_t.kneighbors(ps[c_idx])
-            matched_t_global = t_idx[m_t.ravel()]
-            tau_control = Y[matched_t_global] - Y[c_idx]
             atc = float(np.mean(tau_control))
-
-            tau_i = np.empty(n, dtype=float)
+            tau_i = np.empty(n)
             tau_i[t_idx] = tau_treated
             tau_i[c_idx] = tau_control
             ate = float(np.mean(tau_i))
 
-            # Abadie & Imbens (2006, Econometrica 74:235-267) analytical variance for M=1 matching with replacement
-            # Match multiplicity K_M(i): number of times unit i serves as a match for opposite-arm units
-            k_m = np.zeros(n, dtype=float)
-            np.add.at(k_m, matched_c_global, 1.0)
-            np.add.at(k_m, matched_t_global, 1.0)
+            # Include all same-arm ties at the second-neighbour radius. Prefix
+            # sums avoid quadratic materialization for large repeated-score groups.
+            sigma2_hat = np.zeros(n)
+            for arm in (t_idx, c_idx):
+                order = arm[np.argsort(ps[arm], kind="stable")]
+                scores = ps[order]
+                positions = np.arange(len(order))
+                distances = np.full((len(order), 4), np.inf)
+                for col, offset in enumerate((-2, -1, 1, 2)):
+                    neighbor = positions + offset
+                    valid = (neighbor >= 0) & (neighbor < len(order))
+                    distances[valid, col] = np.abs(scores[valid] - scores[neighbor[valid]])
+                radius = np.sort(distances, axis=1)[:, min(2, len(order) - 1) - 1]
+                lo = np.searchsorted(scores, np.nextafter(scores - radius, -np.inf))
+                hi = np.searchsorted(scores, np.nextafter(scores + radius, np.inf), side="right")
+                count = hi - lo - 1
+                prefix = np.r_[0.0, np.cumsum(Y[order])]
+                other_mean = (prefix[hi] - prefix[lo] - Y[order]) / count
+                sigma2_hat[order] = count / (count + 1) * (Y[order] - other_mean)**2
 
-            # Conditional outcome variance sigma^2(X_i, W_i) via J same-arm nearest neighbors (Eq. 14)
-            sigma2_hat = np.zeros(n, dtype=float)
-            for arm_idx in (t_idx, c_idx):
-                j_nn = min(2, len(arm_idx) - 1)
-                if j_nn >= 1:
-                    nn_same = NearestNeighbors(n_neighbors=j_nn + 1).fit(ps[arm_idx])
-                    _, idx_same = nn_same.kneighbors(ps[arm_idx])
-                    # Exclude self (column 0 is usually self, but guard against exact propensity ties)
-                    for pos, global_i in enumerate(arm_idx):
-                        nbrs = [arm_idx[k] for k in idx_same[pos] if arm_idx[k] != global_i][:j_nn]
-                        if nbrs:
-                            y_bar_nbr = float(np.mean(Y[nbrs]))
-                            j_eff = float(len(nbrs))
-                            sigma2_hat[global_i] = (j_eff / (j_eff + 1.0)) * ((Y[global_i] - y_bar_nbr) ** 2)
-
-            # Population ATE variance (Abadie & Imbens 2006, M=1):
-            # V_PATE = (1/N^2) sum [ (tau_i - ate)^2 + (K_1(i)^2 + K_1(i)) * sigma^2_i ]
-            # Floor at conditional SATE variance (1/N^2) sum (1 + K_1(i))^2 * sigma^2_i when small-sample heterogeneity cancels
-            var_pate = float(np.sum((tau_i - ate) ** 2 + (k_m * k_m + k_m) * sigma2_hat) / (n * n))
+            # Remove donor noise already counted by the empirical contrasts.
+            # For single matches weight_squares == k_m, recovering K^2 + K.
+            correction = k_m**2 + 2 * k_m - weight_squares
+            var_pate = float(np.sum((tau_i - ate)**2 + correction * sigma2_hat) / n**2)
             var_sate = float(np.sum(((1.0 + k_m) ** 2) * sigma2_hat) / (n * n))
             ai_se = float(np.sqrt(max(var_pate, var_sate, 0.0)))
-            # Matched sample balance: each treated unit i matched to matched_c_global[i]
             bal_psm = self._compute_covariate_balance_smd(
-                X,
-                T,
-                matched_treated_X=X[t_idx],
-                matched_control_X=X[matched_c_global],
+                X, T, w_treated=np.ones(len(t_idx)), w_control=k_m[c_idx],
             )
             return (
                 ate,
@@ -522,7 +539,8 @@ class CausalInferenceEngine:
                     ),
                     **self._propensity_clip_details(ps_raw, ps_clipped),
                     "variance_rule": "maximum_of_pate_and_conditional_sate_variance",
-                    "max_match_multiplicity": int(np.max(k_m)),
+                    "max_match_multiplicity": float(np.max(k_m)),
+                    "matching_rule": "equal_weight_nearest_raw_propensity",
                     "sate_std_error": round(float(np.sqrt(max(var_sate, 0.0))), 6),
                     **bal_psm,
                 },
@@ -891,8 +909,9 @@ class CausalInferenceEngine:
         f_q = q_eff * f_y
         rv_q = float(0.5 * (np.sqrt(f_q**4 + 4.0 * (f_q**2)) - (f_q**2)))
 
-        t_crit = float(student_t.ppf(1.0 - alpha / 2.0, df=df_eff))
-        f_qa = max(f_q - (t_crit / float(np.sqrt(df_eff))), 0.0)
+        adjusted_df = df_eff - 1
+        t_crit = float(student_t.ppf(1.0 - alpha / 2.0, df=adjusted_df)) if adjusted_df else float("inf")
+        f_qa = max(f_q - (t_crit / float(np.sqrt(max(adjusted_df, 1)))), 0.0)
         rv_qa = float(0.5 * (np.sqrt(f_qa**4 + 4.0 * (f_qa**2)) - (f_qa**2))) if f_qa > 0.0 else 0.0
         return {
             "method": "cinelli_hazlett_2020_ovb",

@@ -103,15 +103,11 @@ class GroupObservation:
     def __post_init__(self) -> None:
         if not isinstance(self.group, str) or not self.group.strip():
             raise FairnessDriftError("A group observation needs a non-empty group name.")
-        if self.positives is None:
-            # A caller tracking only selection rates need not supply the positive count; the
-            # most conservative reading is "every labeled row could be positive".
-            object.__setattr__(self, "positives", self.labeled)
         counts = {
             "labeled": self.labeled,
             "selected": self.selected,
             "true_positives": self.true_positives,
-            "positives": self.positives,
+            **({"positives": self.positives} if self.positives is not None else {}),
             "unlabeled": self.unlabeled,
         }
         for name, value in counts.items():
@@ -120,6 +116,8 @@ class GroupObservation:
                     f"Group {self.group!r} has an invalid {name} count.",
                     context={"group": self.group, "field": name, "value": repr(value)},
                 )
+        if self.positives is not None and self.selected + self.positives - self.true_positives > self.labeled:
+            raise FairnessDriftError("The supplied counts imply a negative number of true negatives.")
         if self.selected > self.labeled:
             raise FairnessDriftError(
                 f"Group {self.group!r} selects more rows ({self.selected}) than it has labeled ({self.labeled})."
@@ -196,7 +194,7 @@ class FairnessWindow:
 
     @property
     def status(self) -> WindowStatus:
-        return WindowStatus.MATURE if self.label_coverage >= 0.0 else WindowStatus.PARTIAL
+        return self.status_for(0.95)
 
     def status_for(self, min_label_coverage: float) -> WindowStatus:
         return WindowStatus.MATURE if self.label_coverage >= min_label_coverage else WindowStatus.PARTIAL

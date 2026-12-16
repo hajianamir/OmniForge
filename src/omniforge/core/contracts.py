@@ -87,15 +87,19 @@ class LeakageGuard:
                 warnings.append(f"Group leakage detected on '{group_col}': {group_overlap} shared groups.")
 
         temporal_valid = True
-        if time_col and time_col in train_df.columns and time_col in test_df.columns:
-            tr_t = pd.to_datetime(train_df[time_col], errors="coerce").dropna()
-            te_t = pd.to_datetime(test_df[time_col], errors="coerce").dropna()
-            if not tr_t.empty and not te_t.empty:
-                if tr_t.max() > te_t.min():
+        if time_col:
+            from omniforge.core.exceptions import DataValidationError
+            from omniforge.data.splitting import _temporal_clock
+
+            temporal_valid = False
+            if time_col in train_df and time_col in test_df and len(train_df) and len(test_df):
+                try:
+                    clock = _temporal_clock(pd.concat([train_df[[time_col]], test_df[[time_col]]]), time_col)
+                    temporal_valid = bool(clock[:len(train_df)].max() < clock[len(train_df):].min())
+                except DataValidationError:
                     temporal_valid = False
-                    warnings.append(
-                        f"Temporal leakage on '{time_col}': max(train)={tr_t.max()} > min(test)={te_t.min()}."
-                    )
+            if not temporal_valid:
+                warnings.append(f"Temporal leakage or invalid clock on '{time_col}': training must strictly precede testing.")
 
         # Target-leakage detection: flag features that are copies of, or near-perfect
         # predictors of, the target column. A feature identical to the target gives

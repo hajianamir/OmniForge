@@ -110,6 +110,17 @@ def create_app() -> FastAPI:
     allowed_origins = [o.strip() for o in settings.api.cors_origins if o and o.strip()]
     allow_credentials = bool(settings.api.cors_allow_credentials) and ("*" not in allowed_origins)
 
+    app.add_middleware(GZipMiddleware, minimum_size=500)
+    # Hard request-body cap (413) — prevents memory-exhaustion via huge uploads.
+    app.add_middleware(RequestBodySizeLimitMiddleware, max_body_bytes=settings.api.max_request_body_bytes)
+    # Enforce the declared `api.rate_limit_per_minute` policy (429 + Retry-After).
+    # 0 disables (used by the test-suite to avoid cross-test throttling).
+    app.add_middleware(
+        SlidingWindowRateLimitMiddleware,
+        max_requests_per_minute=settings.api.rate_limit_per_minute,
+        limiter=limiter,
+    )
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
@@ -124,17 +135,6 @@ def create_app() -> FastAPI:
             "X-CSRF-Token",
         ],
     )
-    app.add_middleware(GZipMiddleware, minimum_size=500)
-    # Hard request-body cap (413) — prevents memory-exhaustion via huge uploads.
-    app.add_middleware(RequestBodySizeLimitMiddleware, max_body_bytes=settings.api.max_request_body_bytes)
-    # Enforce the declared `api.rate_limit_per_minute` policy (429 + Retry-After).
-    # 0 disables (used by the test-suite to avoid cross-test throttling).
-    app.add_middleware(
-        SlidingWindowRateLimitMiddleware,
-        max_requests_per_minute=settings.api.rate_limit_per_minute,
-        limiter=limiter,
-    )
-
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Any) -> Any:
         response = await call_next(request)

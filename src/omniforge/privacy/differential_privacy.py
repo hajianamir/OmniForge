@@ -43,6 +43,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from fractions import Fraction
 
 import numpy as np
 from numpy.typing import NDArray
@@ -221,7 +222,7 @@ def analytic_gaussian_delta(epsilon: float, t: float) -> float:
     increasing on ``t > 0``, tends to ``0`` as ``t -> 0`` (unbounded noise) and to ``1`` as
     ``t`` grows (vanishing noise). Calibration inverts it.
     """
-    return float(norm.cdf(t / 2.0 - epsilon / t) - math.exp(epsilon) * norm.cdf(-t / 2.0 - epsilon / t))
+    return float(norm.cdf(t / 2.0 - epsilon / t) - math.exp(epsilon + float(norm.logcdf(-t / 2.0 - epsilon / t))))
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,18 +250,18 @@ class GaussianMechanism:
         eps, delta = float(self.epsilon), float(self.delta)
         if eps <= 0:  # pragma: no cover - guarded by __post_init__
             raise DataValidationError("epsilon must be strictly positive.")
-        low, high = 1e-12, max(1.0, math.sqrt(eps))
+        low, high = 0.0, max(1.0, math.sqrt(eps))
         while analytic_gaussian_delta(eps, high) < delta:
             low, high = high, high * 2.0
             if high > 1e12:  # pragma: no cover - profile tends to 1, so a finite root exists
                 raise DataValidationError("The Gaussian mechanism could not be calibrated for this delta.")
-        while high - low > self._tolerance * max(1.0, high):
+        while high - low > self._tolerance * high:
             mid = 0.5 * (low + high)
             if analytic_gaussian_delta(eps, mid) < delta:
                 low = mid
             else:
                 high = mid
-        return high
+        return low
 
     def noise_sigma(self, spec: SensitivitySpec) -> float:
         _require_spec(spec)
@@ -319,8 +320,8 @@ class PrivacyBudgetLedger:
 
     epsilon_total: float
     delta_total: float
-    _spent_epsilon: float = field(default=0.0, init=False)
-    _spent_delta: float = field(default=0.0, init=False)
+    _spent_epsilon: Fraction = field(default_factory=Fraction, init=False)
+    _spent_delta: Fraction = field(default_factory=Fraction, init=False)
     _records: list[PrivacySpendRecord] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
@@ -335,19 +336,19 @@ class PrivacyBudgetLedger:
 
     @property
     def spent_epsilon(self) -> float:
-        return self._spent_epsilon
+        return float(self._spent_epsilon)
 
     @property
     def spent_delta(self) -> float:
-        return self._spent_delta
+        return float(self._spent_delta)
 
     @property
     def remaining_epsilon(self) -> float:
-        return float(self.epsilon_total) - self._spent_epsilon
+        return float(Fraction(str(self.epsilon_total)) - self._spent_epsilon)
 
     @property
     def remaining_delta(self) -> float:
-        return float(self.delta_total) - self._spent_delta
+        return float(Fraction(str(self.delta_total)) - self._spent_delta)
 
     @property
     def records(self) -> tuple[PrivacySpendRecord, ...]:
@@ -358,8 +359,12 @@ class PrivacyBudgetLedger:
         eps = _positive("epsilon", epsilon)
         if isinstance(delta, bool) or not isinstance(delta, (int, float)) or not math.isfinite(delta) or delta < 0:
             raise DataValidationError("delta must be a finite non-negative number.")
-        tolerance = 1e-12 * max(1.0, abs(float(self.epsilon_total)), abs(float(self.delta_total)))
-        return eps <= self.remaining_epsilon + tolerance and float(delta) <= self.remaining_delta + tolerance
+        # Exact rational arithmetic on the declared decimal amounts prevents
+        # accumulated rounding and keeps epsilon and delta budgets independent.
+        return (
+            self._spent_epsilon + Fraction(str(eps)) <= Fraction(str(self.epsilon_total))
+            and self._spent_delta + Fraction(str(delta)) <= Fraction(str(self.delta_total))
+        )
 
     def spend(self, *, mechanism: str, epsilon: float, delta: float = 0.0, query: str = "") -> PrivacySpendRecord:
         """Commit one spend, or raise :class:`BudgetExhaustedError` without committing."""
@@ -387,7 +392,7 @@ class PrivacyBudgetLedger:
             query=query,
             digest=hashlib.sha256(payload.encode("utf-8")).hexdigest(),
         )
-        self._spent_epsilon += float(epsilon)
-        self._spent_delta += float(delta)
+        self._spent_epsilon += Fraction(str(epsilon))
+        self._spent_delta += Fraction(str(delta))
         self._records.append(record)
         return record

@@ -119,6 +119,7 @@ _FORBIDDEN_TOKENS = frozenset(
 #: these by name is therefore load-bearing, not belt-and-braces.
 _FORBIDDEN_FUNCTIONS = frozenset(
     {
+        "query", "query_table", "current_setting", "getvariable",
         "read_csv", "read_csv_auto", "read_parquet", "read_json", "read_json_auto", "read_text",
         "read_blob", "read_ndjson", "read_ndjson_auto", "parquet_scan", "csv_scan",
         "glob", "sniff_csv", "read_xlsx", "read_arrow", "read_ipc", "delta_scan", "iceberg_scan",
@@ -126,30 +127,76 @@ _FORBIDDEN_FUNCTIONS = frozenset(
     }
 )
 
-_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*|\"[^\"]*\"|'[^']*'")
-_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+_DOLLAR = re.compile(r"\$(?:[a-zA-Z_][a-zA-Z_0-9]*)?\$")
 
 
-def _strip_comments(sql: str) -> str:
-    return _COMMENT_RE.sub(" ", sql)
+def _scan_sql(sql: str) -> tuple[str, str]:
+    """Produce executable SQL and its validation skeleton in the same lexical pass."""
+    code: list[str] = []
+    skeleton: list[str] = []
+    i = 0
+    while i < len(sql):
+        start = i
+        if sql.startswith("--", i):
+            i = sql.find("\n", i + 2)
+            if i < 0:
+                break
+            code.append(" ")
+            skeleton.append(" ")
+            continue
+        if sql.startswith("/*", i):
+            depth = 1
+            i += 2
+            while depth and i < len(sql):
+                if sql.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif sql.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth:
+                raise UnsafeCellError("Unterminated SQL comment.")
+            code.append(" ")
+            skeleton.append(" ")
+            continue
+        char = sql[i]
+        if char in ("'", '"'):
+            i += 1
+            while i < len(sql):
+                if sql[i] != char:
+                    i += 1
+                elif sql.startswith(char * 2, i):
+                    i += 2
+                else:
+                    i += 1
+                    break
+            else:
+                raise UnsafeCellError("Unterminated quoted SQL token.")
+            body = sql[start + 1:i - 1].lower()
+            if char == '"' and (body in _FORBIDDEN_FUNCTIONS or body.startswith(("duckdb_", "pragma_"))):
+                raise UnsafeCellError("Restricted quoted SQL identifier.")
+            token = "«str»" if char == "'" else "«ident»"
+        elif char == "$" and (tag := _DOLLAR.match(sql, i)):
+            if i and (sql[i-1].isalnum() or sql[i-1] in "_$"):
+                raise UnsafeCellError("Dollar quoting requires a token boundary.")
+            end = sql.find(tag[0], tag.end())
+            if end < 0:
+                raise UnsafeCellError("Unterminated SQL dollar string.")
+            i = end + len(tag[0])
+            token = "«str»"
+        else:
+            token = char
+            i += 1
+        code.append(sql[start:i])
+        skeleton.append(token)
+    return "".join(code).strip(), "".join(skeleton).strip()
 
 
 def skeletonize(sql: str) -> str:
-    """Replace every quoted literal and identifier with a placeholder.
-
-    Statement classification must never look inside a string. ``select 'drop table t'`` is a select,
-    and a substring search would either reject it (annoying) or, worse, accept
-    ``select 1 -- drop`` style smuggling if the search ran before comment removal.
-    """
-    def replace(match: re.Match[str]) -> str:
-        token = match.group(0)
-        if token.startswith("'"):
-            return "«str»"
-        if token.startswith('"'):
-            return "«ident»"
-        return token
-
-    return _IDENTIFIER_RE.sub(replace, sql)
+    """Mask quoted tokens and comments for statement classification."""
+    return _scan_sql(sql)[1]
 
 
 def validate_cell_sql(sql: str) -> str:
@@ -162,10 +209,9 @@ def validate_cell_sql(sql: str) -> str:
     if not sql or not sql.strip():
         raise UnsafeCellError("A cell needs a statement.")
 
-    code = _strip_comments(sql).strip()
+    code, skeleton = _scan_sql(sql)
     if not code:
         raise UnsafeCellError("A cell needs a statement.")
-    skeleton = skeletonize(code)
 
     # Semicolons inside string literals became placeholders, so any remaining ';' is a real
     # statement separator. A trailing semicolon is harmless; a second statement is not.
@@ -194,7 +240,7 @@ def validate_cell_sql(sql: str) -> str:
             suggestions=["Notebook cells are read-only; mutate data through a governed job."],
             context={"forbidden": forbidden},
         )
-    unsafe_functions = sorted(tokens & _FORBIDDEN_FUNCTIONS)
+    unsafe_functions = sorted((tokens & _FORBIDDEN_FUNCTIONS) | {t for t in tokens if t.startswith(("duckdb_", "pragma_"))})
     if unsafe_functions:
         raise UnsafeCellError(
             f"The cell calls filesystem or network function(s): {unsafe_functions}.",
@@ -358,11 +404,15 @@ class CellSession:
         import time  # noqa: PLC0415 - local to keep module import surface small
 
         started = time.monotonic()
-        cursor = conn.execute(statement)
-        description = cursor.description or ()
-        columns = tuple(str(column[0]) for column in description)
-        # Fetch one row more than the cap so truncation is *known*, not guessed from a full page.
-        raw = cursor.fetchmany(self.max_rows + 1)
+        import duckdb
+
+        try:
+            cursor = conn.execute(statement)
+            description = cursor.description or ()
+            columns = tuple(str(column[0]) for column in description)
+            raw = cursor.fetchmany(self.max_rows + 1)
+        except duckdb.Error:
+            raise NotebookError("The read-only cell could not be executed.") from None
         truncated = len(raw) > self.max_rows
         rows = tuple(tuple(row) for row in raw[: self.max_rows])
         return CellResult(
