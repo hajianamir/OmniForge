@@ -37,3 +37,13 @@ Model loading restores descriptive metadata from the signed serialized model. Th
 Audit verification now streams records under the read lock and rejects non-object JSON records without raising an attribute error. On malformed records it returns the number of preceding verified events. Recent-event reads retain only the requested tail in memory. Six new regressions and the existing anchor, browser-header and remediation-loop tests passed, totaling 43 checks. Ruff and mypy passed.
 
 Append-time synchronization still rehashes historical bytes to detect edits to previously verified records. Its cumulative I/O cost remains an open scaling issue. This change does not remove that integrity check or claim to resolve append scalability.
+
+## Interrupted-run recovery verification
+
+The completed full-suite run reported 2,934 passed and 11 skipped. Pending edits were verified separately because the run overlapped development. Audit append synchronization now streams the historical prefix in chunks up to 1 MiB and validates the tail record by record, retaining historical tamper detection. Total cumulative append I/O remains quadratic in log size. Studios 06 and 14 capture study scope under its lock and check freshness while holding the lock through model publication.
+
+The automl extra no longer requests AutoGluon Tabular, whose available 1.6 releases require pandas below 2.4. Core pandas remains at 3.1.1 or newer. The AutoGluon adapter remains in source, but a compatible upstream release is needed before adding it back to this environment. AutoML resolution succeeded for Python 3.12 and 3.13 with pandas 3.1.2. This is dependency resolution evidence, not backend runtime verification.
+
+The all extra still fails resolution because Feast requires pandas below 3. MongoDB DNS/TLS protection, remaining SQL dialect verification, broader Studio concurrency, optional backend execution and native installer checks remain open.
+
+Pending-change verification passed 38 tests covering audit streaming and anchors, AutoML partitions and preprocessing, and Studio 14 exports. Ruff, mypy and whitespace checks passed. The complete suite must still run on the final combined revision.

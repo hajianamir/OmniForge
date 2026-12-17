@@ -1908,78 +1908,64 @@ class AuditLogger:
             self._verified_hasher = hashlib.sha256()
             return
 
+        expected_prev = self._last_hash if self._verified_offset else "0" * 64
+        count = self._record_count if self._verified_offset else 0
+        hasher = self._verified_hasher.copy()
+        signer: ArtifactSigner | None = None
+
         with self._path.open("rb") as handle:
-            raw_bytes = handle.read()
-
-        if not raw_bytes:
-            if self._verified_offset > 0:
-                raise SecurityError(
-                    "Audit log was unexpectedly truncated; refusing to extend a tampered chain.",
-                    suggestions=["Restore the audit log from an external checkpoint/backup before continuing."],
-                )
-            self._last_hash = "0" * 64
-            self._record_count = 0
-            self._verified_offset = 0
-            self._verified_hasher = hashlib.sha256()
-            return
-
-        if len(raw_bytes) < self._verified_offset:
-            raise SecurityError(
-                "Audit log shrunk below verified offset; refusing to extend a truncated chain.",
-                suggestions=["Restore the audit log from an external checkpoint/backup before continuing."],
-            )
-
-        signer = self._signer()
-        if self._verified_offset > 0:
-            prefix_digest = hashlib.sha256(raw_bytes[: self._verified_offset]).digest()
-            if not hmac.compare_digest(prefix_digest, self._verified_hasher.digest()):
+            # Rehash the complete verified prefix on every append, without
+            # holding either the prefix or the unverified tail in memory.
+            previous = hashlib.sha256()
+            remaining = self._verified_offset
+            while remaining:
+                chunk = handle.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise SecurityError(
+                        "Audit log shrunk below verified offset; refusing to extend a truncated chain.",
+                        suggestions=["Restore the audit log from an external checkpoint/backup before continuing."],
+                    )
+                previous.update(chunk)
+                remaining -= len(chunk)
+            if not hmac.compare_digest(previous.digest(), hasher.digest()):
                 raise SecurityError(
                     "Audit log historical prefix was modified; refusing to extend a tampered chain.",
                     suggestions=["Treat the audit log as tampered. Restore from an external checkpoint/backup."],
                 )
-            tail_bytes = raw_bytes[self._verified_offset :]
-            expected_prev = self._last_hash
-            count = self._record_count
-            hasher = self._verified_hasher.copy()
-        else:
-            tail_bytes = raw_bytes
-            expected_prev = "0" * 64
-            count = 0
-            hasher = hashlib.sha256()
 
-        if not tail_bytes:
-            return
-
-        for raw_line in tail_bytes.splitlines(keepends=True):
-            hasher.update(raw_line)
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                record = json.loads(stripped.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                raise SecurityError(
-                    "Audit log contains an invalid JSON record; refusing to extend an unverifiable chain.",
-                    suggestions=["Restore the audit log from a trusted backup or archive it before continuing."],
-                ) from None
-            if not isinstance(record, dict) or record.get("previous_hash") != expected_prev:
-                raise SecurityError(
-                    "Audit log hash-chain continuity failed (previous_hash mismatch); refusing to extend a forked chain.",
-                    suggestions=["Treat the audit log as tampered. Restore from an external checkpoint/backup."],
-                )
-            if not AuditLogger._verify_record(record, signer):
-                raise SecurityError(
-                    "Audit log record fails integrity verification (hash/MAC mismatch).",
-                    suggestions=[
-                        "Treat the audit log as tampered. Investigate, then restore from an external checkpoint/backup."
-                    ],
-                )
-            expected_prev = str(record.get("event_hash") or "")
-            count += 1
+            for raw_line in handle:
+                hasher.update(raw_line)
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    record = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    raise SecurityError(
+                        "Audit log contains an invalid JSON record; refusing to extend an unverifiable chain.",
+                        suggestions=["Restore the audit log from a trusted backup or archive it before continuing."],
+                    ) from None
+                if not isinstance(record, dict) or record.get("previous_hash") != expected_prev:
+                    raise SecurityError(
+                        "Audit log hash-chain continuity failed (previous_hash mismatch); refusing to extend a forked chain.",
+                        suggestions=["Treat the audit log as tampered. Restore from an external checkpoint/backup."],
+                    )
+                if signer is None:
+                    signer = self._signer()
+                if not AuditLogger._verify_record(record, signer):
+                    raise SecurityError(
+                        "Audit log record fails integrity verification (hash/MAC mismatch).",
+                        suggestions=[
+                            "Treat the audit log as tampered. Investigate, then restore from an external checkpoint/backup."
+                        ],
+                    )
+                expected_prev = str(record.get("event_hash") or "")
+                count += 1
+            verified_offset = handle.tell()
 
         self._last_hash = expected_prev
         self._record_count = count
-        self._verified_offset = len(raw_bytes)
+        self._verified_offset = verified_offset
         self._verified_hasher = hasher
 
     def _load_last_hash(self) -> str:

@@ -122,24 +122,21 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
     with study_lock(state):
         active_df = _wb()._require_df(state)
         study = StudySnapshot.capture(state, active_df)
-    df, targets = study.frame, list(study.targets)
-    target, columns = _modeling_scope(df, targets, req.target, req.ignored_columns)
-    prepared = _prepared_selection_scope(state, target)
-    _reject_precomputed_selection(prepared, req.ignored_columns)
-    recipe = None
-    if req.prepared_selection_id is not None:
-        if (
-            not prepared or prepared.get("id") != req.prepared_selection_id
-            or not isinstance(prepared.get("fold_recipe"), dict) or not state.get("uap_split_lock")
-        ):
-            raise HTTPException(status_code=409, detail="Prepare a new Studio 05 scope for this target and Split Lock.")
-        if req.backend.strip().lower() != "multi_layer_stacker":
-            raise HTTPException(status_code=400, detail="Only the Multi-Layer Stacker can refit a Studio 05 recipe inside every fold.")
-        recipe = PreparedSelectionRecipe.model_validate(prepared["fold_recipe"])
-    scope_lock = state.get("uap_split_lock")
-    scope_targets = tuple(targets)
-    scope_exclusions = tuple(_wb().get_excluded_columns(state, active_df))
-    train_df, test_df, lock = _wb().get_active_split_frames(state, active_df)
+        df, targets = study.frame, list(study.targets)
+        target, columns = _modeling_scope(df, targets, req.target, req.ignored_columns)
+        prepared = _prepared_selection_scope(state, target)
+        _reject_precomputed_selection(prepared, req.ignored_columns)
+        recipe = None
+        if req.prepared_selection_id is not None:
+            if (
+                not prepared or prepared.get("id") != req.prepared_selection_id
+                or not isinstance(prepared.get("fold_recipe"), dict) or not state.get("uap_split_lock")
+            ):
+                raise HTTPException(status_code=409, detail="Prepare a new Studio 05 scope for this target and Split Lock.")
+            if req.backend.strip().lower() != "multi_layer_stacker":
+                raise HTTPException(status_code=400, detail="Only the Multi-Layer Stacker can refit a Studio 05 recipe inside every fold.")
+            recipe = PreparedSelectionRecipe.model_validate(prepared["fold_recipe"])
+        train_df, test_df, lock = _wb().get_active_split_frames(state, active_df)
     if lock:
         controls = {lock.get(key) for key in ("row_id_col", "group_col", "time_col")}
         if target in controls:
@@ -263,79 +260,75 @@ def s06_run_automl(req: AutoMLRunReq, x_session_id: str | None = Header(default=
                 r_copy["rationale"] = f"Validation {res.primary_metric}={r_score:.4f}."
             ranked_lb.append(r_copy)
 
-        if (
-            state.get("uap_df") is not active_df
-            or state.get("uap_split_lock") is not scope_lock
-            or tuple(_wb().get_selected_targets(state, active_df)) != scope_targets
-            or tuple(_wb().get_excluded_columns(state, active_df)) != scope_exclusions
-        ):
-            raise HTTPException(status_code=409, detail="The workspace changed during training. Start a new AutoML run.")
+        with study_lock(state):
+            if not study.is_current(state):
+                raise HTTPException(status_code=409, detail="The workspace changed during training. Start a new AutoML run.")
 
-        # Once model publication begins, cancellation is no longer accepted.
-        if cancellation_token is not None:
-            cancellation_token.begin_commit()
-        state["uap_active_model"] = res.best_model
-        state["uap_active_model_target"] = target
-        state["uap_active_model_name"] = f"{res.best_model_name} ({res.executed_backend})"
-        state["uap_active_model_metrics"] = {
-            res.primary_metric: res.best_score,
-            "baseline_score": baseline_score,
-            "lift_over_baseline": res.lift_over_best_baseline,
-        }
-        active_columns = evaluation.get("input_columns", list(X.columns))
-        input_preprocessor.fit(fit_source.loc[:, active_columns])  # Raw normalization only; no statistics are estimated.
-        state["uap_active_feature_cols"] = active_columns
-        state["uap_active_input_preprocessor"] = input_preprocessor
-        evaluation_indices = getattr(res, "evaluation_indices", None)
-        if holdout is not None:
-            state["uap_active_X_test"], state["uap_active_y_test"] = holdout[0].loc[:, active_columns], holdout[1]
-        elif evaluation_indices is not None and evaluation.get("best_score_partition") == "test":
-            state["uap_active_X_test"] = X.loc[:, active_columns].iloc[evaluation_indices]
-            state["uap_active_y_test"] = y.iloc[evaluation_indices]
-        else:
-            state["uap_active_X_test"] = None
-            state["uap_active_y_test"] = None
-        record_active_holdout(state)
-        capture = getattr(res, "auc_holdout", None)
-        if capture is not None:
-            # The saved tournament result must never serialize row-level AUC
-            # evidence into a workspace archive. Keep it only in the runtime binding.
-            res.auc_holdout = None
-            if native_backend and res.executed_backend == "omniforge_native":
-                bind_native_auc(state, capture, model=res.best_model, model_name=res.best_model_name, target=target, study=study)
-        state["uap_automl"] = res
-        state["uap_active_model_equation"] = eq_dict
-        state["uap_model_equations"] = {target: {res.best_model_name: eq_dict}} if eq_dict else {}
-        _wb().record_lineage(
-            state,
-            "AutoML",
-            f"Trained {res.executed_backend} ({res.best_model_name})",
-            f"{res.primary_metric}={res.best_score:.4f} (Lift {lift_label})",
-        )
-        return wb_cache_and_respond(
-            state,
-            sid,
-            "s06_automl",
-            {
-                "target": target,
-                "backend_requested": res.requested_backend,
-                "backend_used": res.executed_backend,
-                "fallback_reason": res.fallback_reason,
-                "task_type": res.task_type.value,
-                "primary_metric": res.primary_metric,
-                "best_model_name": res.best_model_name,
-                "best_score": res.best_score,
+            # Once model publication begins, cancellation is no longer accepted.
+            if cancellation_token is not None:
+                cancellation_token.begin_commit()
+            state["uap_active_model"] = res.best_model
+            state["uap_active_model_target"] = target
+            state["uap_active_model_name"] = f"{res.best_model_name} ({res.executed_backend})"
+            state["uap_active_model_metrics"] = {
+                res.primary_metric: res.best_score,
                 "baseline_score": baseline_score,
-                "baseline_name": evaluation.get(f"{partition}_baseline_name"),
-                "baseline_comparison_status": "available" if lift is not None else "unavailable",
-                "lift_comparison": comparison,
                 "lift_over_baseline": res.lift_over_best_baseline,
-                "elapsed_seconds": res.elapsed_seconds,
-                "leaderboard": ranked_lb,
-                "equation": eq_dict,
-                "metadata": res.extra,
-            },
-        )
+            }
+            active_columns = evaluation.get("input_columns", list(X.columns))
+            input_preprocessor.fit(fit_source.loc[:, active_columns])  # Raw normalization only; no statistics are estimated.
+            state["uap_active_feature_cols"] = active_columns
+            state["uap_active_input_preprocessor"] = input_preprocessor
+            evaluation_indices = getattr(res, "evaluation_indices", None)
+            if holdout is not None:
+                state["uap_active_X_test"], state["uap_active_y_test"] = holdout[0].loc[:, active_columns], holdout[1]
+            elif evaluation_indices is not None and evaluation.get("best_score_partition") == "test":
+                state["uap_active_X_test"] = X.loc[:, active_columns].iloc[evaluation_indices]
+                state["uap_active_y_test"] = y.iloc[evaluation_indices]
+            else:
+                state["uap_active_X_test"] = None
+                state["uap_active_y_test"] = None
+            record_active_holdout(state)
+            capture = getattr(res, "auc_holdout", None)
+            if capture is not None:
+                # The saved tournament result must never serialize row-level AUC
+                # evidence into a workspace archive. Keep it only in the runtime binding.
+                res.auc_holdout = None
+                if native_backend and res.executed_backend == "omniforge_native":
+                    bind_native_auc(state, capture, model=res.best_model, model_name=res.best_model_name, target=target, study=study)
+            state["uap_automl"] = res
+            state["uap_active_model_equation"] = eq_dict
+            state["uap_model_equations"] = {target: {res.best_model_name: eq_dict}} if eq_dict else {}
+            _wb().record_lineage(
+                state,
+                "AutoML",
+                f"Trained {res.executed_backend} ({res.best_model_name})",
+                f"{res.primary_metric}={res.best_score:.4f} (Lift {lift_label})",
+            )
+            return wb_cache_and_respond(
+                state,
+                sid,
+                "s06_automl",
+                {
+                    "target": target,
+                    "backend_requested": res.requested_backend,
+                    "backend_used": res.executed_backend,
+                    "fallback_reason": res.fallback_reason,
+                    "task_type": res.task_type.value,
+                    "primary_metric": res.primary_metric,
+                    "best_model_name": res.best_model_name,
+                    "best_score": res.best_score,
+                    "baseline_score": baseline_score,
+                    "baseline_name": evaluation.get(f"{partition}_baseline_name"),
+                    "baseline_comparison_status": "available" if lift is not None else "unavailable",
+                    "lift_comparison": comparison,
+                    "lift_over_baseline": res.lift_over_best_baseline,
+                    "elapsed_seconds": res.elapsed_seconds,
+                    "leaderboard": ranked_lb,
+                    "equation": eq_dict,
+                    "metadata": res.extra,
+                },
+            )
 
     if req.async_job:
         owner = _wb().current_job_owner_key() or "default"
@@ -437,12 +430,13 @@ def s06_run_nonparametric_analytical(
     """Benchmark analytical candidates; do not promote a champion without a scored reference."""
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
-    active_df = _wb()._require_df(state)
-    df = _wb().get_analysis_dataframe(state, active_df)
-    targets = _wb().get_selected_targets(state, df)
-    target, columns = _modeling_scope(df, targets, req.target, req.ignored_columns)
-    _reject_precomputed_selection(_prepared_selection_scope(state, target), req.ignored_columns)
-    train_df, test_df, lock = _wb().get_active_split_frames(state, active_df)
+    with study_lock(state):
+        active_df = _wb()._require_df(state)
+        study = StudySnapshot.capture(state, active_df)
+        df, targets = study.frame, list(study.targets)
+        target, columns = _modeling_scope(df, targets, req.target, req.ignored_columns)
+        _reject_precomputed_selection(_prepared_selection_scope(state, target), req.ignored_columns)
+        train_df, test_df, lock = _wb().get_active_split_frames(state, active_df)
     if lock:
         controls = {lock.get(key) for key in ("row_id_col", "group_col", "time_col")}
         columns = [column for column in columns if column == target or column not in controls]
@@ -487,60 +481,63 @@ def s06_run_nonparametric_analytical(
     for row in res.get("leaderboard", []):
         row["n_features"] = len(feat_cols)
 
-    clear_supervisory_evaluation(state)
-    np_store = state.setdefault("uap_nonparametric_models", {})
-    tgt_map: dict[str, Any] = {}
-    lb_lookup = {r["model_name"]: r for r in (res.get("leaderboard") or [])}
-    for m_name, m_obj in fitted_map.items():
-        if m_name.startswith("Parametric_"):
-            continue
-        row_m = lb_lookup.get(m_name, {})
-        tgt_map[m_name] = {
-            "model": m_obj,
-            "feature_cols": feat_cols,
-            "input_preprocessor": input_preprocessor,
-            "metrics": {
-                str(row_m.get("primary_metric", "score")): row_m.get("primary_score"),
-                "lift_vs_parametric": row_m.get("lift_vs_parametric"),
-                "holdout_score": row_m.get("holdout_primary_score"),
-            },
-        }
-    np_store[target] = tgt_map
+    with study_lock(state):
+        if not study.is_current(state):
+            raise HTTPException(status_code=409, detail="The study changed during non-parametric training. Run again on the current scope.")
+        clear_supervisory_evaluation(state)
+        np_store = state.setdefault("uap_nonparametric_models", {})
+        tgt_map: dict[str, Any] = {}
+        lb_lookup = {r["model_name"]: r for r in (res.get("leaderboard") or [])}
+        for m_name, m_obj in fitted_map.items():
+            if m_name.startswith("Parametric_"):
+                continue
+            row_m = lb_lookup.get(m_name, {})
+            tgt_map[m_name] = {
+                "model": m_obj,
+                "feature_cols": feat_cols,
+                "input_preprocessor": input_preprocessor,
+                "metrics": {
+                    str(row_m.get("primary_metric", "score")): row_m.get("primary_score"),
+                    "lift_vs_parametric": row_m.get("lift_vs_parametric"),
+                    "holdout_score": row_m.get("holdout_primary_score"),
+                },
+            }
+        np_store[target] = tgt_map
 
-    # Promote champion non-parametric model as active if no champion model exists yet
-    champ_name = str(res.get("champion_model") or "")
-    champ_obj = fitted_map.get(champ_name)
-    champion_score = res.get("champion_score")
-    reference_score = res.get("parametric_reference_score")
-    comparable = res.get("comparison_status") == "available" and reference_score is not None
-    if comparable and champ_obj is not None and champion_score is not None and state.get("uap_active_model") is None:
-        state["uap_active_model"] = champ_obj
-        state["uap_active_model_target"] = target
-        state["uap_active_model_name"] = champ_name
-        state["uap_active_model_metrics"] = {
-            "score": champion_score,
-            "parametric_reference": reference_score,
-            "holdout_score": lb_lookup[champ_name].get("holdout_primary_score"),
-        }
-        state["uap_active_feature_cols"] = feat_cols
-        state["uap_active_input_preprocessor"] = input_preprocessor
-        if holdout is not None and prepared_holdout is not None and "holdout_primary_score" in lb_lookup[champ_name]:
-            state["uap_active_X_test"], state["uap_active_y_test"] = prepared_holdout, holdout[target]
-        else:
-            state["uap_active_X_test"], state["uap_active_y_test"] = None, None
-        record_active_holdout(state)
+        # Promote champion non-parametric model as active if no champion model exists yet
+        champ_name = str(res.get("champion_model") or "")
+        champ_obj = fitted_map.get(champ_name)
+        champion_score = res.get("champion_score")
+        reference_score = res.get("parametric_reference_score")
+        comparable = res.get("comparison_status") == "available" and reference_score is not None
+        if comparable and champ_obj is not None and champion_score is not None and state.get("uap_active_model") is None:
+            state["uap_active_model"] = champ_obj
+            state["uap_active_model_target"] = target
+            state["uap_active_model_name"] = champ_name
+            state["uap_active_model_metrics"] = {
+                "score": champion_score,
+                "parametric_reference": reference_score,
+                "holdout_score": lb_lookup[champ_name].get("holdout_primary_score"),
+            }
+            state["uap_active_feature_cols"] = feat_cols
+            state["uap_active_input_preprocessor"] = input_preprocessor
+            if holdout is not None and prepared_holdout is not None and "holdout_primary_score" in lb_lookup[champ_name]:
+                state["uap_active_X_test"], state["uap_active_y_test"] = prepared_holdout, holdout[target]
+            else:
+                state["uap_active_X_test"], state["uap_active_y_test"] = None, None
+            record_active_holdout(state)
 
-    _wb().record_lineage(
-        state,
-        "Non-Parametric Modeling",
-        (
-            f"Evaluated {len(tgt_map)} Non-Parametric Analytical Models vs. Parametric Linear"
-            if comparable
-            else f"Non-parametric candidates scored: {len(tgt_map)}"
-        ),
-        f"Champion={champ_name} ({champion_score:.4f})" if comparable and champion_score is not None else res["verdict"],
-    )
-    return wb_cache_and_respond(state, sid, "s06_nonparametric", dict(res))
+        _wb().record_lineage(
+            state,
+            "Non-Parametric Modeling",
+            (
+                f"Evaluated {len(tgt_map)} Non-Parametric Analytical Models vs. Parametric Linear"
+                if comparable
+                else f"Non-parametric candidates scored: {len(tgt_map)}"
+            ),
+            f"Champion={champ_name} ({champion_score:.4f})" if comparable and champion_score is not None else res["verdict"],
+        )
+        return wb_cache_and_respond(state, sid, "s06_nonparametric", dict(res))
 
 
 @router.post("/s06/deep-learning", dependencies=[Depends(require_permission("model:train"))])
@@ -548,14 +545,13 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
     """Benchmark Paper-Grade Deep Learning Architectures (FT-Transformer, TabNet, ResNet-Tabular, MLP, 1D-CNN, GNN) vs. Baselines."""
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
-    active_df = _wb()._require_df(state)
-    df = _wb().get_analysis_dataframe(state, active_df)
-    targets = _wb().get_selected_targets(state, active_df)
-    target, columns = _modeling_scope(df, targets, req.target, req.ignored_columns)
-    _reject_precomputed_selection(_prepared_selection_scope(state, target), req.ignored_columns)
-    scope_lock = state.get("uap_split_lock")
-    scope_exclusions = tuple(_wb().get_excluded_columns(state, active_df))
-    train, test, lock = _wb().get_active_split_frames(state, active_df)
+    with study_lock(state):
+        active_df = _wb()._require_df(state)
+        study = StudySnapshot.capture(state, active_df)
+        df, targets = study.frame, list(study.targets)
+        target, columns = _modeling_scope(df, targets, req.target, req.ignored_columns)
+        _reject_precomputed_selection(_prepared_selection_scope(state, target), req.ignored_columns)
+        train, test, lock = _wb().get_active_split_frames(state, active_df)
     if lock:
         keys = {lock.get(key) for key in ("time_col", "group_col", "row_id_col")}
         columns = [col for col in columns if col not in keys or col == target]
@@ -734,46 +730,43 @@ def s06_run_deep_benchmark(req: DeepBenchReq, x_session_id: str | None = Header(
             holdout_scores[finalist["model"]] = None
     winner_test = holdout_scores.get(winner["model"]) if winner else None
     reference_test = holdout_scores.get(reference["model"]) if reference else None
-    if (
-        state.get("uap_df") is not active_df or state.get("uap_split_lock") is not scope_lock
-        or _wb().get_selected_targets(state, active_df) != targets
-        or tuple(_wb().get_excluded_columns(state, active_df)) != scope_exclusions
-    ):
-        raise HTTPException(status_code=409, detail="The study or split changed during benchmarking. Run again on the current scope.")
-    state["uap_dl_benchmark_df"] = pd.DataFrame([{k: v for k, v in r.items() if k != "loss_curve"} for r in rows])
-    clear_supervisory_evaluation(state)
-    state["uap_dl_models"] = fitted_dl
-    outcome = f"Top={winner['model']} ({winner['score']:.4f})" if winner is not None else "No candidate or baseline produced a score."
-    _wb().record_lineage(state, "Deep Learning", f"Benchmarked {len(fitted_dl)} architectures", outcome)
-    return wb_cache_and_respond(
-        state,
-        sid,
-        "s06_dl",
-        {
-            "target": target,
-            "metric": "f1_weighted" if is_clf else "r2",
-            "results": rows,
-            "evaluation": {
-                "source": split_source, "strategy": split_strategy,
-                "n_train": len(train), "n_test": len(X_te),
-                "available_train_rows": training_rows, "available_test_rows": heldout_rows,
-                "holdout_sampling": holdout_sampling,
-                "available_holdout_class_counts": available_holdout_counts,
-                "holdout_class_counts": class_counts(test),
-                "input_columns": preprocessor.input_columns, "encoded_columns": preprocessor.output_columns,
+    with study_lock(state):
+        if not study.is_current(state):
+            raise HTTPException(status_code=409, detail="The study or split changed during benchmarking. Run again on the current scope.")
+        state["uap_dl_benchmark_df"] = pd.DataFrame([{k: v for k, v in r.items() if k != "loss_curve"} for r in rows])
+        clear_supervisory_evaluation(state)
+        state["uap_dl_models"] = fitted_dl
+        outcome = f"Top={winner['model']} ({winner['score']:.4f})" if winner is not None else "No candidate or baseline produced a score."
+        _wb().record_lineage(state, "Deep Learning", f"Benchmarked {len(fitted_dl)} architectures", outcome)
+        return wb_cache_and_respond(
+            state,
+            sid,
+            "s06_dl",
+            {
+                "target": target,
+                "metric": "f1_weighted" if is_clf else "r2",
+                "results": rows,
+                "evaluation": {
+                    "source": split_source, "strategy": split_strategy,
+                    "n_train": len(train), "n_test": len(X_te),
+                    "available_train_rows": training_rows, "available_test_rows": heldout_rows,
+                    "holdout_sampling": holdout_sampling,
+                    "available_holdout_class_counts": available_holdout_counts,
+                    "holdout_class_counts": class_counts(test),
+                    "input_columns": preprocessor.input_columns, "encoded_columns": preprocessor.output_columns,
+                },
+                "selection": {
+                    "leaderboard_partition": "development_validation", "strategy": selection.strategy_used,
+                    "n_fit": len(X_tr), "n_validation": len(X_va), "n_gap": len(train) - len(fit) - len(validation),
+                    "baseline_hyperparameters": "configured_defaults_without_inner_tuning", "selected_model": winner["model"] if winner else None,
+                    "reference_model": reference["model"] if reference else None,
+                    "holdout_score": winner_test, "reference_holdout_score": reference_test,
+                    "holdout_lift": winner_test - reference_test if winner_test is not None and reference_test is not None else None,
+                },
+                "feature_importances": feature_importances,
+                "baseline_evidence": baseline_evidence,
             },
-            "selection": {
-                "leaderboard_partition": "development_validation", "strategy": selection.strategy_used,
-                "n_fit": len(X_tr), "n_validation": len(X_va), "n_gap": len(train) - len(fit) - len(validation),
-                "baseline_hyperparameters": "configured_defaults_without_inner_tuning", "selected_model": winner["model"] if winner else None,
-                "reference_model": reference["model"] if reference else None,
-                "holdout_score": winner_test, "reference_holdout_score": reference_test,
-                "holdout_lift": winner_test - reference_test if winner_test is not None and reference_test is not None else None,
-            },
-            "feature_importances": feature_importances,
-            "baseline_evidence": baseline_evidence,
-        },
-    )
+        )
 
 
 def _prediction_frame(state: dict[str, Any], frame: pd.DataFrame) -> pd.DataFrame:
