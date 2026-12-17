@@ -13,6 +13,7 @@ import stat
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -2049,24 +2050,23 @@ class AuditLogger:
         path = Path(log_path)
         if not path.exists():
             return True, 0
-        records: list[dict[str, Any]] = []
-        try:
-            with _maybe_locked_read_path(path), path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    if line.strip():
-                        records.append(json.loads(line))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return False, 0
         signer = ArtifactSigner()
         expected_prev = "0" * 64
         count = 0
-        for record in records:
-            if record.get("previous_hash") != expected_prev:
-                return False, count
-            if not AuditLogger._verify_record(record, signer):
-                return False, count
-            expected_prev = str(record.get("event_hash") or "")
-            count += 1
+        try:
+            with _maybe_locked_read_path(path), path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    if not line.strip():
+                        continue
+                    record = json.loads(line)
+                    if not isinstance(record, dict) or record.get("previous_hash") != expected_prev:
+                        return False, count
+                    if not cls._verify_record(record, signer):
+                        return False, count
+                    expected_prev = str(record.get("event_hash") or "")
+                    count += 1
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return False, count
         return True, count
 
     def verify_chain(self) -> tuple[bool, int]:
@@ -2109,9 +2109,9 @@ class AuditLogger:
             return []
         if not self._path.exists():
             return []
-        with _maybe_locked_read_path(self._path):
-            lines = [ln for ln in self._path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        return [AuditEvent.model_validate_json(ln) for ln in lines[-limit:]]
+        with _maybe_locked_read_path(self._path), self._path.open("r", encoding="utf-8") as handle:
+            lines = deque((line for line in handle if line.strip()), maxlen=limit)
+        return [AuditEvent.model_validate_json(line) for line in lines]
 
 
 class ComplianceValidator:

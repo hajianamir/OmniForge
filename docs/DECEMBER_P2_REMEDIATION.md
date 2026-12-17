@@ -31,3 +31,9 @@ The full Python suite on c9c9357 completed with 2,927 passed, 11 skipped and one
 The skipped checks require torch, causal-learn, econml, umap, pacmap, live Redis configuration or a staged installer payload. These are outstanding verification targets.
 
 Model loading restores descriptive metadata from the signed serialized model. The sidecar supplies the artifact signature and checksum but does not overwrite those restored descriptive fields. Unsigned descriptive sidecar content should not be treated as authoritative by external consumers.
+
+## Audit reader hardening
+
+Audit verification now streams records under the read lock and rejects non-object JSON records without raising an attribute error. On malformed records it returns the number of preceding verified events. Recent-event reads retain only the requested tail in memory. Six new regressions and the existing anchor, browser-header and remediation-loop tests passed, totaling 43 checks. Ruff and mypy passed.
+
+Append-time synchronization still rehashes historical bytes to detect edits to previously verified records. Its cumulative I/O cost remains an open scaling issue. This change does not remove that integrity check or claim to resolve append scalability.
