@@ -47,3 +47,7 @@ The automl extra no longer requests AutoGluon Tabular, whose available 1.6 relea
 The all extra still fails resolution because Feast requires pandas below 3. MongoDB DNS/TLS protection, remaining SQL dialect verification, broader Studio concurrency, optional backend execution and native installer checks remain open.
 
 Pending-change verification passed 38 tests covering audit streaming and anchors, AutoML partitions and preprocessing, and Studio 14 exports. Ruff, mypy and whitespace checks passed. The complete suite must still run on the final combined revision.
+
+## MLOps dependency compatibility
+
+Feast's pandas upper bound excludes the core pandas range. The mlops extra now installs MLflow and skl2onnx. The local feature store remains available and the separately imported Feast adapter remains in source. Linux dependency resolution of the all extra succeeded for Python 3.12 and 3.13 with pandas 3.1.2. The rebuilt wheel lists the two expected MLOps requirements. The feature freshness and data layer test modules passed all six tests. Runtime execution of the entire optional dependency set remains unverified.

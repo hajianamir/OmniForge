@@ -115,7 +115,6 @@ connectors = [
 mlops = [
     "mlflow>=2.18.0",
     "skl2onnx>=1.17.0",
-    "feast>=0.40.0",
 ]
 forecasting = [
     "statsmodels>=0.15.0",
