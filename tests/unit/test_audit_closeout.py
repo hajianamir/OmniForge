@@ -29,6 +29,8 @@ def test_clustered_did_matches_regression_sandwich_without_row_independence() ->
     oracle = OLS(df["y"], design).fit(cov_type="cluster", cov_kwds={"groups": df["site"], "use_correction": False})
     assert report["did_estimate"] == pytest.approx(oracle.params.iloc[-1])
     assert report["std_error"] == pytest.approx(oracle.bse.iloc[-1] * np.sqrt(8 / 7))
+    corrected = OLS(df["y"], design).fit(cov_type="cluster", cov_kwds={"groups": df["site"], "use_correction": True})
+    assert report["std_error_cr1s"] == pytest.approx(corrected.bse.iloc[-1])
     assert report["degrees_of_freedom"] == 3
 
     few = df[(df["group"] == 0) | (df["site"] == 1)]

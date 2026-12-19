@@ -1035,11 +1035,11 @@ def sql_load_dataframe(
                 with duckdb.connect(
                     str(duck_path), read_only=True, config={"enable_external_access": False}
                 ) as dconn:
-                    return dconn.execute(sql_q).df().head(row_limit)
+                    return dconn.sql(sql_q).limit(row_limit).df()
             except (SecurityError, DataIngestionError):
                 raise
             except Exception as exc:
-                raise DataIngestionError(f"DuckDB query execution failed: {exc}") from exc
+                raise DataIngestionError("DuckDB query execution failed.") from exc
         if not table_name or not table_name.strip():
             raise DataIngestionError("Provide either a table name or a read-only SQL SELECT query.")
         req_tbl = table_name.strip()
@@ -1056,7 +1056,7 @@ def sql_load_dataframe(
         except (SecurityError, DataIngestionError):
             raise
         except Exception as exc:
-            raise DataIngestionError(f"DuckDB query execution failed: {exc}") from exc
+            raise DataIngestionError("DuckDB query execution failed.") from exc
 
     from sqlalchemy import inspect, text
 
@@ -1079,7 +1079,9 @@ def sql_load_dataframe(
                         )
                 elif dialect_name == "postgresql":
                     conn = conn.execution_options(postgresql_readonly=True)
-                df = pd.read_sql_query(text(sql), conn)
+                limit_rows = int(max(1, min(limit, 500_000)))
+                with conn.execution_options(stream_results=True).execute(text(sql)) as result:
+                    df = pd.DataFrame.from_records(result.fetchmany(limit_rows), columns=list(result.keys()))
             logger.info("sql_data_loaded", dialect=dialect_name, rows=len(df), cols=df.shape[1])
             return df
         except (SecurityError, DataIngestionError):
@@ -1132,6 +1134,8 @@ def access_inspect_database(file_path: str | Path) -> dict[str, Any]:
         allowed_suffixes=_ALLOWED_ACCESS_SUFFIXES,
         verify_sqlite_magic=False,
     )
+    if ";" in str(p):
+        raise SecurityError("Microsoft Access paths cannot contain ODBC field separators.")
 
     try:
         import pyodbc
@@ -1191,6 +1195,8 @@ def access_load_table(
         allowed_suffixes=_ALLOWED_ACCESS_SUFFIXES,
         verify_sqlite_magic=False,
     )
+    if ";" in str(p):
+        raise SecurityError("Microsoft Access paths cannot contain ODBC field separators.")
     requested_table = table_name.strip()
     if not requested_table or requested_table.startswith("-") or "\x00" in requested_table:
         raise SecurityError("Invalid Microsoft Access table name.")

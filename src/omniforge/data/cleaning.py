@@ -36,7 +36,7 @@ _CURRENCY_RE = re.compile(r"^[\s$€£¥+-]*\d+(?:\.\d+)?%?[\s]*$")
 FRACTION_COLUMNS_ATTR = "omniforge.fraction_columns"
 
 
-def _fit_elliptic_envelope(values: np.ndarray, contamination: float) -> EllipticEnvelope:
+def _fit_elliptic_envelope(values: np.ndarray, contamination: float, random_seed: int = 42) -> EllipticEnvelope:
     """Fit an envelope only when the training block supports invertible covariance."""
     rows, columns = values.shape
     suggestions = ["Exclude constant or redundant predictors, add more training rows, or select isolation forest."]
@@ -53,7 +53,7 @@ def _fit_elliptic_envelope(values: np.ndarray, contamination: float) -> Elliptic
                 suggestions=suggestions,
             )
 
-        detector = EllipticEnvelope(contamination=contamination, random_state=42).fit(values)
+        detector = EllipticEnvelope(contamination=contamination, random_state=random_seed).fit(values)
         covariance = detector.covariance_
         variances = np.diag(covariance)
         if (
@@ -126,6 +126,8 @@ class CleaningConfig(BaseModel):
     percentage_units: dict[str, Literal["fraction", "percentage_points"]] = Field(default_factory=dict)
     drop_high_missing_cols: bool = True
     missing_col_threshold: float = Field(default=0.95, ge=0.0, le=1.0)
+    random_seed: int = Field(default=42, ge=0, le=2**32 - 1)
+    imputation_max_iter: int = Field(default=10, ge=1, le=100)
     numeric_imputation: str = "median"  # mean, median, constant, knn, iterative, missforest, ffill, bfill, interpolate, none
     categorical_imputation: str = "most_frequent"  # most_frequent, mode, constant, none
     constant_fill_numeric: float = 0.0
@@ -241,7 +243,6 @@ class _FittedCleanerState:
     knn_columns: list[str] = field(default_factory=list)
     iterative_imputer: IterativeImputer | None = None
     iterative_columns: list[str] = field(default_factory=list)
-    missforest_models: dict[str, tuple[Any, list[str]]] = field(default_factory=dict)
     missing_indicator_cols: list[str] = field(default_factory=list)
     missing_indicator_names: dict[str, str] = field(default_factory=dict)
     outlier_bounds: dict[str, tuple[float, float]] = field(default_factory=dict)
@@ -433,12 +434,12 @@ class DataCleaner:
             if self.config.outlier_method == "isolation_forest":
                 det: Any = IsolationForest(
                     contamination=self.config.contamination,
-                    random_state=42,
+                    random_state=self.config.random_seed,
                     n_estimators=120,
                     n_jobs=parallel_n_jobs(),
                 ).fit(arr)
             elif self.config.outlier_method in ("elliptic", "elliptic_envelope"):
-                det = _fit_elliptic_envelope(arr, self.config.contamination)
+                det = _fit_elliptic_envelope(arr, self.config.contamination, self.config.random_seed)
             else:
                 n_neighbors = min(20, max(2, len(work) - 1))
                 det = LocalOutlierFactor(
@@ -498,29 +499,27 @@ class DataCleaner:
                 imputer.fit(work[usable])
                 self._state.knn_imputer = imputer
                 self._state.knn_columns = usable
-        elif self.config.numeric_imputation == "iterative" and num_cols and len(work) >= 5:
-            usable = [c for c in num_cols if not work[c].isna().all()]
-            if usable:
-                iter_imp = IterativeImputer(max_iter=10, random_state=42)
-                iter_imp.fit(work[usable])
-                self._state.iterative_imputer = iter_imp
-                self._state.iterative_columns = usable
-        elif self.config.numeric_imputation == "missforest" and num_cols and len(work) >= 5:
+        elif self.config.numeric_imputation in ("iterative", "missforest") and num_cols and len(work) >= 5:
             from sklearn.ensemble import RandomForestRegressor
 
             usable = [c for c in num_cols if not work[c].isna().all()]
-            if len(usable) >= 2:
-                mf_work = work[usable].copy()
-                for c in usable:
-                    mf_work[c] = mf_work[c].fillna(self._state.numeric_fill_values.get(c, 0.0))
-                for c in usable:
-                    obs_mask = work[c].notna().to_numpy()
-                    if obs_mask.sum() < 2:
-                        continue
-                    pred_cols = [oc for oc in usable if oc != c]
-                    rf = RandomForestRegressor(n_estimators=50, random_state=42, n_jobs=-1)
-                    rf.fit(mf_work.loc[obs_mask, pred_cols], work.loc[obs_mask, c].to_numpy(dtype=float))
-                    self._state.missforest_models[c] = (rf, pred_cols)
+            forest = self.config.numeric_imputation == "missforest"
+            if len(usable) >= (2 if forest else 1):
+                # Fit on training observations only. IterativeImputer retains every
+                # round's estimators and replays their order on unseen rows.
+                estimator = RandomForestRegressor(
+                    n_estimators=50, random_state=self.config.random_seed, n_jobs=parallel_n_jobs(),
+                ) if forest else None
+                imputer_chain = IterativeImputer(
+                    estimator=estimator,
+                    initial_strategy="median" if forest else "mean",
+                    imputation_order="ascending",
+                    max_iter=self.config.imputation_max_iter,
+                    random_state=self.config.random_seed,
+                )
+                imputer_chain.fit(work[usable])
+                self._state.iterative_imputer = imputer_chain
+                self._state.iterative_columns = usable
         elif self.config.numeric_imputation in ("knn", "iterative", "missforest") and len(work) < 5:
             logger.warning(
                 "imputation_fallback_to_median",
@@ -1059,7 +1058,7 @@ class DataCleaner:
                 for c, cnt in before_nulls.items():
                     record_numeric(c, self.config.numeric_imputation, cnt - int(df[c].isna().sum()))
         elif (
-            self.config.numeric_imputation == "iterative"
+            self.config.numeric_imputation in ("iterative", "missforest")
             and self._state.iterative_imputer is not None
             and self._state.iterative_columns
         ):
@@ -1070,17 +1069,6 @@ class DataCleaner:
                 df[cols] = transformed
                 for c, cnt in before_nulls.items():
                     record_numeric(c, self.config.numeric_imputation, cnt - int(df[c].isna().sum()))
-        elif self.config.numeric_imputation == "missforest" and self._state.missforest_models:
-            num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c not in excluded]
-            mf_in = df[num_cols].copy()
-            for c in num_cols:
-                mf_in[c] = mf_in[c].fillna(self._state.numeric_fill_values.get(c, 0.0))
-            for c, (rf, pred_cols) in self._state.missforest_models.items():
-                if c in df.columns and c not in excluded and all(pc in mf_in.columns for pc in pred_cols):
-                    na_mask = df[c].isna().to_numpy()
-                    if na_mask.any():
-                        df.loc[na_mask, c] = rf.predict(mf_in.loc[na_mask, pred_cols])
-                        record_numeric(c, "missforest", int(na_mask.sum()) - int(df[c].isna().sum()))
         elif self.config.numeric_imputation in ("ffill", "bfill", "interpolate"):
             time = self._time_values(df)
             if self.config.time_column and time is None:
@@ -1285,7 +1273,7 @@ class DataCleaner:
                     rf = RandomForestRegressor(
                         n_estimators=n_estimators,
                         random_state=random_state,
-                        n_jobs=-1,
+                        n_jobs=parallel_n_jobs(),
                     )
                     rf.fit(X_obs, y_obs.to_numpy(dtype=float))
                     work.loc[mask, c] = rf.predict(X_mis)
@@ -1293,7 +1281,7 @@ class DataCleaner:
                     rf_c = RandomForestClassifier(
                         n_estimators=n_estimators,
                         random_state=random_state,
-                        n_jobs=-1,
+                        n_jobs=parallel_n_jobs(),
                     )
                     rf_c.fit(X_obs, y_obs.astype(str))
                     work.loc[mask, c] = rf_c.predict(X_mis)

@@ -191,7 +191,7 @@ class AutoMLPipelineSearch:
             return []
 
         def objective(r: dict[str, Any]) -> tuple[float, float, float]:
-            metric = float(r.get(primary_metric, float("-inf")))
+            metric = float(r[primary_metric])
             if not higher_is_better:
                 metric = -metric
             latency = float(r.get("inference_latency_ms_per_1k", float("inf")))
@@ -199,7 +199,16 @@ class AutoMLPipelineSearch:
             return (metric, -latency, -carbon)  # negate so all-maximize = non-dominated sort
 
         # Sort descending by primary objective for efficient sweep; then filter dominated.
-        ordered = sorted(rows, key=objective, reverse=True)
+        def valid_metric(row: dict[str, Any]) -> bool:
+            value = row.get(primary_metric)
+            if value is None or isinstance(value, bool):
+                return False
+            try:
+                return bool(np.isfinite(float(value)))
+            except (TypeError, ValueError, OverflowError):
+                return False
+
+        ordered = sorted(filter(valid_metric, rows), key=objective, reverse=True)
         frontier: list[dict[str, Any]] = []
         # Non-dominated in 3D: track the Pareto-optimal set via pairwise comparison.
         for r in ordered:

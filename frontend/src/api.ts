@@ -110,6 +110,18 @@ function getCookieValue(name: string): string {
   return '';
 }
 
+// Migrate old persistent credentials once. The workspace identifier stays
+// stable across tabs, while authentication expires with the tab session.
+if (typeof window !== 'undefined') {
+  const keys = [API_KEY_STORAGE, BEARER_STORAGE];
+  const hasSession = keys.some(key => sessionStorage.getItem(key));
+  for (const key of keys) {
+    const legacy = localStorage.getItem(key);
+    if (legacy && !hasSession) sessionStorage.setItem(key, legacy);
+    localStorage.removeItem(key);
+  }
+}
+
 function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = {
     'X-Session-ID': getSessionId(),
@@ -119,11 +131,11 @@ function buildAuthHeaders(extra?: Record<string, string>): Record<string, string
   if (csrfToken) {
     headers['X-CSRF-Token'] = csrfToken;
   }
-  const apiKey = localStorage.getItem(API_KEY_STORAGE);
+  const apiKey = sessionStorage.getItem(API_KEY_STORAGE);
   if (apiKey) {
     headers['X-API-Key'] = apiKey;
   }
-  const bearer = localStorage.getItem(BEARER_STORAGE);
+  const bearer = sessionStorage.getItem(BEARER_STORAGE);
   if (bearer) {
     headers['Authorization'] = `Bearer ${bearer}`;
   }
@@ -131,22 +143,22 @@ function buildAuthHeaders(extra?: Record<string, string>): Record<string, string
 }
 
 export function hasStoredCredentials(): boolean {
-  if (typeof localStorage === 'undefined') return false;
-  return Boolean(localStorage.getItem(API_KEY_STORAGE) || localStorage.getItem(BEARER_STORAGE));
+  if (typeof sessionStorage === 'undefined') return false;
+  return Boolean(sessionStorage.getItem(API_KEY_STORAGE) || sessionStorage.getItem(BEARER_STORAGE));
 }
 
 export function setStoredCredentials(creds: { apiKey?: string; bearerToken?: string }): void {
   const apiKey = (creds.apiKey ?? '').trim();
   const bearer = (creds.bearerToken ?? '').trim();
-  if (apiKey) localStorage.setItem(API_KEY_STORAGE, apiKey);
-  else localStorage.removeItem(API_KEY_STORAGE);
-  if (bearer) localStorage.setItem(BEARER_STORAGE, bearer);
-  else localStorage.removeItem(BEARER_STORAGE);
+  if (apiKey) sessionStorage.setItem(API_KEY_STORAGE, apiKey);
+  else sessionStorage.removeItem(API_KEY_STORAGE);
+  if (bearer) sessionStorage.setItem(BEARER_STORAGE, bearer);
+  else sessionStorage.removeItem(BEARER_STORAGE);
 }
 
 export function clearStoredCredentials(): void {
-  localStorage.removeItem(API_KEY_STORAGE);
-  localStorage.removeItem(BEARER_STORAGE);
+  sessionStorage.removeItem(API_KEY_STORAGE);
+  sessionStorage.removeItem(BEARER_STORAGE);
 }
 
 let inFlightCookieRefresh: Promise<boolean> | null = null;
@@ -446,7 +458,7 @@ export async function apiDownload(
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
 export async function apiDownloadJson(
@@ -479,5 +491,5 @@ export async function apiDownloadJson(
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }

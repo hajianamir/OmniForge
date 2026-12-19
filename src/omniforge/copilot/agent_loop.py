@@ -37,7 +37,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from omniforge.core.exceptions import CopilotError, ErrorSeverity, OmniForgeError
+from omniforge.core.exceptions import CopilotError, ErrorSeverity, OmniForgeError, SecurityError
 from omniforge.core.types import SerializableStrEnum
 from omniforge.core.utils import to_json_safe
 
@@ -451,7 +451,7 @@ class AgentLoop:
 
     def run(self, objective: str, *, principal: Any = None) -> AgentRunResult:
         """Execute the loop until the planner finishes or a budget is exhausted."""
-        principal_label = getattr(principal, "user_id", None) or str(principal or "anonymous")
+        principal_label = getattr(principal, "subject", None) or getattr(principal, "user_id", None) or str(principal or "anonymous")
         trace = AgentTrace(objective=objective, principal=str(principal_label))
         started = self._clock()
         tool_calls = 0
@@ -509,6 +509,8 @@ class AgentLoop:
                     truncated=truncated,
                     elapsed_seconds=self._clock() - call_started,
                 )
+            except SecurityError:
+                raise
             except Exception as exc:
                 # A failing tool is an observation, not a crash: the planner may validly recover
                 # by choosing a different tool. The trace keeps the error text so the recovery is

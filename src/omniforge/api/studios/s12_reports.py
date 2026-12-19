@@ -28,7 +28,7 @@ def _wb() -> Any:
     return wb
 
 
-@router.get("/s12/catalog")
+@router.get("/s12/catalog", dependencies=[Depends(require_permission("data:read"))])
 def s12_report_catalog(x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     state = _wb().get_session_state(_wb()._sid(x_session_id))
     has_df = isinstance(state.get("uap_df"), pd.DataFrame)

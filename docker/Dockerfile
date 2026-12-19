@@ -11,6 +11,7 @@ RUN --mount=type=secret,id=build_ca \
     python -m pip install --require-hashes --only-binary=:all: -r requirements-build.lock && \
     /opt/venv/bin/python -m pip install --require-hashes --only-binary=:all: -r "requirements-${TARGETARCH}.lock"
 
+COPY docker/requirements-amd64.lock docker/requirements-arm64.lock ./docker/
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 COPY configs ./configs

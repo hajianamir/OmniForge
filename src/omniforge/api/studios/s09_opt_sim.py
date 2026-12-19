@@ -171,7 +171,7 @@ def _decode_image_upload(file_bytes: bytes, filename: str | None) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # Backends probe
 # ---------------------------------------------------------------------------
-@router.get("/s09/backends")
+@router.get("/s09/backends", dependencies=[Depends(require_permission("data:read"))])
 def s09_backends() -> dict[str, Any]:
     """Probe optional deep NLP / Vision backends plus always-on native engines."""
     nlp = _nlp_backends()
@@ -182,7 +182,7 @@ def s09_backends() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Extended NLP
 # ---------------------------------------------------------------------------
-@router.post("/s09/nlp")
+@router.post("/s09/nlp", dependencies=[Depends(require_permission("analysis:execute"))])
 def s09_nlp(req: NLPReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     wb = _wb()
     sid = wb._sid(x_session_id)
@@ -292,7 +292,7 @@ def s09_nlp(req: NLPReq, x_session_id: str | None = Header(default="default")) -
 # ---------------------------------------------------------------------------
 # Vision Foundation Hub
 # ---------------------------------------------------------------------------
-@router.post("/s09/vision")
+@router.post("/s09/vision", dependencies=[Depends(require_permission("analysis:execute"))])
 async def s09_vision(
     candidate_labels: str = Form(default="sky, forest, building, industrial, document, dark"),
     n_segments: int = Form(default=4),
@@ -503,7 +503,7 @@ def _graph_visualization(g: nx.Graph, communities: list[set[Any]], *, max_nodes:
     return {"nodes": vis_nodes, "edges": vis_edges}
 
 
-@router.post("/s09/graph")
+@router.post("/s09/graph", dependencies=[Depends(require_permission("analysis:execute"))])
 def s09_graph(req: GraphReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     wb = _wb()
     sid = wb._sid(x_session_id)
@@ -713,7 +713,7 @@ def _feature_signals(df: pd.DataFrame, target: str | None, limit: int = 5) -> li
     return out[:limit]
 
 
-@router.post("/s09/recommend")
+@router.post("/s09/recommend", dependencies=[Depends(require_permission("analysis:execute"))])
 def s09_recommend(req: RecommendReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     wb = _wb()
     sid = wb._sid(x_session_id)
@@ -815,7 +815,7 @@ def s09_recommend(req: RecommendReq, x_session_id: str | None = Header(default="
 # ---------------------------------------------------------------------------
 # Survival analysis (Kaplan-Meier + Cox PH)
 # ---------------------------------------------------------------------------
-@router.post("/s09/survival")
+@router.post("/s09/survival", dependencies=[Depends(require_permission("analysis:execute"))])
 def s09_survival(req: SurvivalReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     from omniforge.core.exceptions import ModelError
     from omniforge.models.survival.survival import CoxPHModel, KaplanMeierEstimator

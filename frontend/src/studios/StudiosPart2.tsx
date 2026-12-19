@@ -30,6 +30,8 @@ export const Studio06Modeling: React.FC<StudioProps> = ({ ws, onSync, studioCach
   const [tab, setTab] = useState<'automl' | 'nonparametric' | 'deep' | 'predict'>('automl');
   const [backends, setBackends] = useState<BackendInfo[]>([]);
   const [selectedBackend, setSelectedBackend] = useState('omniforge_native');
+  const [carbonLimit, setCarbonLimit] = useState('');
+  const [latencyLimit, setLatencyLimit] = useState('');
   const [budget, setBudget] = useState(25);
   const [cvFolds, setCvFolds] = useState(3);
   const [selectedTarget, setSelectedTarget] = useState('');
@@ -79,7 +81,9 @@ export const Studio06Modeling: React.FC<StudioProps> = ({ ws, onSync, studioCach
         backend: selectedBackend,
         time_budget_seconds: budget,
         cv_folds: cvFolds,
-      });
+        ...(selectedBackend === 'omniforge_native' && carbonLimit && {max_carbon_grams_co2e: Number(carbonLimit)}),
+        ...(selectedBackend === 'omniforge_native' && latencyLimit && {max_inference_latency_ms: Number(latencyLimit)}),
+      }, { timeoutMs: Math.max(300_000, (budget + 120) * 1000) });
       onSync(res.state);
       setStudioResult('s06_automl', res);
     } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
@@ -125,8 +129,9 @@ export const Studio06Modeling: React.FC<StudioProps> = ({ ws, onSync, studioCach
   const runSinglePred = async () => {
     setBusy(true); setErr(null);
     try {
-      const record: Record<string, string> = {};
-      for (const c of inputCols) if (singleRec[c]?.trim()) record[c] = singleRec[c];
+      const missing = inputCols.filter(c => !singleRec[c]?.trim());
+      if (missing.length) throw new Error('Enter all required inputs: ' + missing.join(', '));
+      const record = Object.fromEntries(inputCols.map(c => [c, singleRec[c]]));
       const res = await apiPost<SinglePredictionResponse>('/api/workbench/s06/predict-single', { record });
       setStudioResult('s06_predict_single', res);
     } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
@@ -217,6 +222,14 @@ export const Studio06Modeling: React.FC<StudioProps> = ({ ws, onSync, studioCach
               <label className="field">CV Folds
                 <input type="number" min={2} max={10} value={cvFolds} onChange={(e) => setCvFolds(Number(e.target.value))} style={{ width: 80 }} />
               </label>
+              {selectedBackend === 'omniforge_native' && <>
+                <label className="field">Carbon limit (g CO₂e)
+                  <input type="number" min={0} step="any" placeholder="Optional" value={carbonLimit} onChange={e => setCarbonLimit(e.target.value)} />
+                </label>
+                <label className="field">Latency limit (ms)
+                  <input type="number" min={0} step="any" placeholder="Optional" value={latencyLimit} onChange={e => setLatencyLimit(e.target.value)} />
+                </label>
+              </>}
               <button className="btn btn-primary" disabled={busy || !ws.has_dataset || !modelingTarget} onClick={runAutoML}>
                 {busy ? <span className="spinner" /> : null} Launch AutoML Tournament
               </button>
@@ -597,10 +610,28 @@ export const Studio07Responsible: React.FC<StudioProps> = ({ ws, studioCache, se
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  const [pdpFeature, setPdpFeature] = useState('');
+  const [classLabel, setClassLabel] = useState('');
+  useEffect(() => {
+    setSensCol(ws.categorical_columns[0] || ws.columns[0] || '');
+    setClusterCol('');
+    setPdpFeature('');
+    setClassLabel('');
+    setRowIdx(0);
+  }, [ws.session_id, ws.dataset_name, ws.active_model_name, ws.columns.join('\0')]);
+
   const runExplain = async () => {
     setBusy(true); setErr(null);
     try {
-      const res = await apiPost<ExplainResponse>('/api/workbench/s07/explain', { row_index: rowIdx });
+      let label: unknown = classLabel.trim();
+      if (classLabel.trim()) {
+        try { label = JSON.parse(classLabel); } catch { /* Plain text class name. */ }
+      }
+      const res = await apiPost<ExplainResponse>('/api/workbench/s07/explain', {
+        row_index: rowIdx,
+        ...(pdpFeature && {feature_for_pdp: pdpFeature}),
+        ...(classLabel.trim() && {class_label: label}),
+      });
       setStudioResult('s07_explain', res);
     } catch (e: unknown) { setErr(toErrorMessage(e)); } finally { setBusy(false); }
   };
@@ -636,6 +667,15 @@ export const Studio07Responsible: React.FC<StudioProps> = ({ ws, studioCache, se
           <div className="row" style={{ marginBottom: 12 }}>
             <label className="field">Instance Index
               <input type="number" min={0} value={rowIdx} onChange={(e) => setRowIdx(Number(e.target.value))} style={{ width: 90 }} />
+            </label>
+            <label className="field">Partial dependence feature
+              <select value={pdpFeature} onChange={e => setPdpFeature(e.target.value)}>
+                <option value="">Automatic</option>
+                {ws.active_feature_cols.map(c => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </label>
+            <label className="field">Class label
+              <input value={classLabel} placeholder="Optional" onChange={e => setClassLabel(e.target.value)} />
             </label>
             <button className="btn btn-primary" disabled={busy || !ws.active_model_name} onClick={runExplain}>Run Explainability</button>
           </div>

@@ -163,7 +163,7 @@ class DecisionLog:
                 suggestions=["Declare every logged action in action_names; do not silently coerce."],
                 context={"unknown_actions": unknown, "action_names": list(self.action_names)},
             )
-        if np.any(propensities <= 0.0) or np.any(propensities > 1.0):
+        if not np.isfinite(propensities).all() or np.any(propensities <= 0.0) or np.any(propensities > 1.0):
             raise PropensityError(
                 "Every logged propensity must be in (0, 1].",
                 suggestions=[
@@ -171,7 +171,7 @@ class DecisionLog:
                     "a propensity above 1 is not a probability.",
                 ],
                 context={
-                    "invalid_rows": int(np.sum((propensities <= 0.0) | (propensities > 1.0))),
+                    "invalid_rows": int(np.sum(~np.isfinite(propensities) | (propensities <= 0.0) | (propensities > 1.0))),
                     "min": float(propensities.min()),
                     "max": float(propensities.max()),
                 },
@@ -180,6 +180,8 @@ class DecisionLog:
         object.__setattr__(self, "actions", actions.astype(str))
         object.__setattr__(self, "propensities", propensities)
         object.__setattr__(self, "rewards", rewards)
+        if self.feature_names and len(self.feature_names) != contexts.shape[1]:
+            raise BanditError("feature_names must match the context width.")
         if not self.feature_names:
             object.__setattr__(self, "feature_names", tuple(f"x{index}" for index in range(contexts.shape[1])))
 
@@ -350,7 +352,7 @@ class OffPolicyEstimate:
 
 def _importance_weights(log: DecisionLog, policy: Policy) -> np.ndarray:
     """Per-row ``pi_e(a|x) / pi_b(a|x)``, the quantity every IPS-family estimator turns on."""
-    probabilities = policy.action_probabilities(log.contexts)
+    probabilities = policy.action_probabilities(log.contexts)[:, [policy.action_names.index(name) for name in log.action_names]]
     action_index = log.action_index()
     target = probabilities[np.arange(log.n_rows), action_index]
     return np.asarray(target / log.propensities, dtype=float)
@@ -386,7 +388,7 @@ def _direct_method_values(log: DecisionLog, policy: Policy, reward_model: Any) -
         )
     if not np.all(np.isfinite(predictions)):
         raise BanditError("A reward model produced non-finite predictions.")
-    probabilities = policy.action_probabilities(log.contexts)
+    probabilities = policy.action_probabilities(log.contexts)[:, [policy.action_names.index(name) for name in log.action_names]]
     return predictions, np.sum(probabilities * predictions, axis=1)
 
 
@@ -468,8 +470,10 @@ def evaluate_policy(
         normalised = weights / total
         terms = normalised * log.rewards
         value = float(np.sum(terms))
+        # Delta-method influence, with the sample-variance correction n/(n-1).
         standard_error = (
-            float(np.std(log.rewards * normalised, ddof=1) / math.sqrt(log.n_rows)) if log.n_rows > 1 else 0.0
+            float(np.linalg.norm(normalised * (log.rewards - value)) * math.sqrt(log.n_rows / (log.n_rows - 1)))
+            if log.n_rows > 1 else 0.0
         )
         warnings.append("SNIPS is biased in small samples; it trades bias for lower variance than IPS.")
     elif estimator is Estimator.DM:

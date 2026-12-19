@@ -184,6 +184,8 @@ class CopilotToolRegistry:
 
             _authorize_if_http_principal("data:write")
             name, df = self.memory.get_dataset(dataset_name)
+            if name in self.memory.working_state.get("split_locks", {}):
+                raise CopilotError("Use split-aware Workbench cleaning for locked data.")
             cfg = CleaningConfig(
                 numeric_imputation=numeric_imputation,
                 outlier_method=outlier_method,
@@ -211,23 +213,65 @@ class CopilotToolRegistry:
                 "narrative": rep.narrative,
             }
 
+        def fit_search(dataset: str | None, target: str, model_name: str, **options: Any) -> Any:
+            from omniforge.automl.pipeline_search import AutoMLPipelineSearch
+            from omniforge.core.performance import compute_df_fingerprint
+            from omniforge.ui.state import get_active_split_frames
+
+            name, frame = self.memory.get_dataset(dataset)
+            if target not in frame:
+                raise CopilotError("Select an existing target column before training.")
+            binding = self.memory.working_state.get("split_locks", {}).get(name)
+            fit_options: dict[str, Any] = {}
+            train = frame
+            if binding is not None:
+                if binding["fingerprint"] != compute_df_fingerprint(frame):
+                    raise CopilotError("Dataset changed. Rebuild the Split Lock before training.")
+                train, test, lock = get_active_split_frames({"uap_split_lock": binding["lock"]}, frame)
+                if test is None or not lock or lock["target_col"] not in (None, target):
+                    raise CopilotError("The active Split Lock cannot certify this target.")
+                if target in (lock["time_col"], lock["group_col"]) or lock["feature_fit_exclusions"]:
+                    raise CopilotError("Review split controls and fitted features before training.")
+                options.update(
+                    split_strategy=lock["strategy"], time_col=lock["time_col"], group_col=lock["group_col"],
+                    cv_folds=lock["cv_folds"], gap=lock["gap"], random_seed=lock["random_seed"],
+                )
+                fit_options.update(holdout=(test.drop(columns=[target]), test[target]), holdout_strategy=lock["strategy"])
+            result = AutoMLPipelineSearch(tune_trials=4, include_deep=True, **options).fit(
+                train.drop(columns=[target]), train[target], **fit_options,
+            )
+
+            evidence = self.memory.working_state.setdefault("model_holdouts", {})
+            evidence.pop(model_name, None)
+            if binding is None:
+                test = frame.iloc[result.test_indices] if result.test_indices is not None else None
+            if test is not None and not test.empty:
+                evidence[model_name] = (name, target, compute_df_fingerprint(frame), test.copy(), result.best_model)
+            return result
+
+        def evaluation_rows(model_name: str, dataset: str | None, target: str) -> pd.DataFrame:
+            from omniforge.core.performance import compute_df_fingerprint
+
+            name, frame = self.memory.get_dataset(dataset)
+            evidence = self.memory.working_state.get("model_holdouts", {}).get(model_name)
+            if (
+                evidence is None or evidence[:3] != (name, target, compute_df_fingerprint(frame))
+                or evidence[4] is not self.memory.get_model(model_name)[1]
+            ):
+                raise CopilotError("No verified holdout is available for this model, target and dataset.")
+            heldout: pd.DataFrame = evidence[3]
+            return heldout.copy()
+
         def tool_train_automl(
             target_column: str = "target",
             dataset_name: str | None = None,
             time_budget_seconds: float = 30.0,
             model_name: str = "automl_champion",
         ) -> dict[str, Any]:
-            from omniforge.automl.pipeline_search import AutoMLPipelineSearch
-
             _authorize_if_http_principal("model:train")
-            _, df = self.memory.get_dataset(dataset_name)
-            if target_column not in df.columns:
-                target_column = str(df.columns[-1])
-            X = df.drop(columns=[target_column])
-            y = df[target_column]
-            res = AutoMLPipelineSearch(
-                time_budget_seconds=time_budget_seconds, tune_trials=4, include_deep=True
-            ).fit(X, y)
+            res = fit_search(
+                dataset_name, target_column, model_name, time_budget_seconds=time_budget_seconds,
+            )
             self.memory.set_model(model_name, res.best_model)
             self.memory.working_state["reports"][f"automl_{model_name}"] = res
             return {
@@ -249,7 +293,9 @@ class CopilotToolRegistry:
         ) -> dict[str, Any]:
             from omniforge.forecasting.engine import ForecastingEngine
 
-            _, df = self.memory.get_dataset(dataset_name)
+            name, df = self.memory.get_dataset(dataset_name)
+            if name in self.memory.working_state.get("split_locks", {}):
+                raise CopilotError("Forecasting requires an independent unlocked time series.")
             t_col = time_column if (time_column and time_column in df.columns) else None
             rep = ForecastingEngine(include_deep=False).forecast(
                 df, target_col=target_column, time_col=t_col, horizon=horizon
@@ -268,8 +314,8 @@ class CopilotToolRegistry:
             from omniforge.evaluation.interpretability import InterpretabilityEngine
 
             m_name, model = self.memory.get_model(model_name)
-            _, df = self.memory.get_dataset(dataset_name)
-            X = df.drop(columns=[target_column], errors="ignore")
+            df = evaluation_rows(m_name, dataset_name, target_column)
+            X = df.loc[:, model.feature_names_]
             interp = InterpretabilityEngine()
             shap_local = interp.explain_shap_local(model, X, X.iloc[0], n_samples=24)
             global_imp = model.get_feature_importance()
@@ -287,9 +333,9 @@ class CopilotToolRegistry:
         ) -> dict[str, Any]:
             from omniforge.evaluation.fairness import FairnessAuditor
 
-            _, model = self.memory.get_model(model_name)
-            _, df = self.memory.get_dataset(dataset_name)
-            X = df.drop(columns=[target_column], errors="ignore")
+            m_name, model = self.memory.get_model(model_name)
+            df = evaluation_rows(m_name, dataset_name, target_column)
+            X = df.loc[:, model.feature_names_]
             preds = model.predict(X)
             rep = FairnessAuditor().audit(df[target_column], preds, df[sensitive_column], attribute_name=sensitive_column)
             return rep.model_dump()
@@ -307,14 +353,14 @@ class CopilotToolRegistry:
             treatment_col: str = "treatment",
             outcome_col: str = "outcome",
             method: str = "aipw",
+            confounders: list[str] | None = None,
             dataset_name: str | None = None,
         ) -> dict[str, Any]:
             from omniforge.causal.inference import CausalInferenceEngine
 
             _, df = self.memory.get_dataset(dataset_name)
-            confounders = [
-                c for c in df.select_dtypes(include=["number"]).columns if c not in (treatment_col, outcome_col)
-            ]
+            if confounders is None:
+                raise CopilotError("Declare pre-treatment confounders or explicitly supply an empty adjustment set.")
             res = CausalInferenceEngine(bootstrap_rounds=20).estimate_ate(
                 df, treatment_col=treatment_col, outcome_col=outcome_col, confounders=confounders, method=method
             )
@@ -476,20 +522,27 @@ class CopilotToolRegistry:
             dataset_name: str | None = None,
         ) -> dict[str, Any]:
             """Enforce leakage-safe Split Lock (train/test integrity)."""
-            from omniforge.core.contracts import LeakageGuard
+            from omniforge.core.performance import compute_df_fingerprint
+            from omniforge.ui.state import lock_leakage_safe_split
 
             _authorize_if_http_principal("data:write")
-            _, df = self.memory.get_dataset(dataset_name)
-            # Deterministic holdout split
-            n = len(df)
-            cut = max(1, int(n * (1.0 - float(test_size))))
-            train_df = df.iloc[:cut].copy()
-            test_df = df.iloc[cut:].copy()
-            report = LeakageGuard.validate_split(
-                train_df, test_df, group_col=group_col, time_col=time_col, target_col=target_col,
+            name, df = self.memory.get_dataset(dataset_name)
+            existing = self.memory.working_state.get("split_locks", {}).get(name)
+            if existing and existing.get("workbench"):
+                raise CopilotError("Change the active Split Lock in the Workbench.")
+            if target_col is not None and target_col not in df:
+                raise CopilotError("The requested target is absent from the dataset.")
+            lock = lock_leakage_safe_split(
+                {}, df, strategy=strategy, test_size=test_size, cv_folds=cv_folds,
+                time_col=time_col, group_col=group_col, target_col=target_col, gap=gap,
             )
+            self.memory.working_state.setdefault("split_locks", {})[name] = {
+                "lock": lock, "fingerprint": compute_df_fingerprint(df),
+            }
+            report = dict(lock["audit_report"])
+            report["row_overlap_count"] = report["index_overlap_count"]
             self.memory.working_state["reports"]["split_lock"] = report
-            return report.model_dump()
+            return report
 
         def tool_pii_audit(
             dataset_name: str | None = None,
@@ -522,21 +575,12 @@ class CopilotToolRegistry:
             max_inference_latency_ms: float | None = None,
         ) -> dict[str, Any]:
             """C3 Green-AI Pareto AutoML with carbon / latency budgets."""
-            from omniforge.automl.pipeline_search import AutoMLPipelineSearch
-
             _authorize_if_http_principal("model:train")
-            _, df = self.memory.get_dataset(dataset_name)
-            if target_column not in df.columns:
-                target_column = str(df.columns[-1])
-            X = df.drop(columns=[target_column])
-            y = df[target_column]
-            res = AutoMLPipelineSearch(
-                time_budget_seconds=time_budget_seconds,
-                tune_trials=4,
-                include_deep=True,
+            res = fit_search(
+                dataset_name, target_column, "pareto_champion", time_budget_seconds=time_budget_seconds,
                 max_carbon_grams_co2e=max_carbon_grams_co2e,
                 max_inference_latency_ms=max_inference_latency_ms,
-            ).fit(X, y)
+            )
             self.memory.set_model("pareto_champion", res.best_model)
             self.memory.working_state["reports"]["pareto_automl"] = res
             return {
@@ -653,7 +697,7 @@ class CopilotToolRegistry:
                 {"id": "s00", "name": "Data Relationships", "route": "/api/workbench/s00/data_relationships"},
                 {"id": "s01", "name": "Data Ingestion & Cleaning", "route": "/api/workbench/s01/clean"},
                 {"id": "s02", "name": "Unsupervised Mining", "route": "/api/workbench/s02/mining"},
-                {"id": "s03", "name": "Industry Domains", "route": "/api/workbench/s03/catalog"},
+                {"id": "s03", "name": "Diagnostics", "route": "/api/workbench/s03/catalog"},
                 {"id": "s04", "name": "EDA & Hypothesis", "route": "/api/workbench/s04/eda"},
                 {"id": "s05", "name": "Feature Engineering", "route": "/api/workbench/s05/engineer"},
                 {"id": "s06", "name": "AutoML & Pareto", "route": "/api/workbench/s06/automl"},
@@ -664,7 +708,7 @@ class CopilotToolRegistry:
                 {"id": "s11", "name": "MLOps & Drift", "route": "/api/workbench/s11/overview"},
                 {"id": "s12", "name": "Executive Reporting", "route": "/api/workbench/s12/compile"},
                 {"id": "s13", "name": "AI Copilot", "route": "/api/workbench/s13/chat"},
-                {"id": "s14", "name": "Algorithm Catalog", "route": "/api/workbench/s14/models"},
+                {"id": "s14", "name": "Supervisory Monitor", "route": "/api/workbench/s14/models"},
             ]
             discovered: dict[str, list[str]] = {}
             try:
@@ -721,7 +765,7 @@ class CopilotToolRegistry:
             CopilotTool("explain_model", "Compute global feature importance and local SHAP explanations.", {"model_name": "str?", "target_column": "str"}, tool_explain_model),
             CopilotTool("audit_fairness", "Audit subgroup fairness (Disparate Impact, Equalized Odds, Demographic Parity).", {"sensitive_column": "str", "target_column": "str"}, tool_audit_fairness),
             CopilotTool("check_drift", "Run PSI/KS/Wasserstein drift analysis between reference and current datasets.", {"reference_dataset": "str", "current_dataset": "str"}, tool_check_drift),
-            CopilotTool("run_causal", "Estimate causal ATE and run DoWhy-style refutation checks.", {"treatment_col": "str", "outcome_col": "str", "method": "str"}, tool_run_causal),
+            CopilotTool("run_causal", "Estimate causal ATE and run DoWhy-style refutation checks.", {"treatment_col": "str", "outcome_col": "str", "method": "str", "confounders": "list[str]"}, tool_run_causal),
             CopilotTool("generate_pipeline_code", "Generate a validated DAG Mermaid graph and standalone Python pipeline code.", {"target_column": "str", "pipeline_name": "str"}, tool_generate_pipeline_code),
             CopilotTool("list_domains", "List all installed industry domain plugins and compliance frameworks.", {}, tool_list_domains),
             CopilotTool("workspace_status", "Inspect currently loaded datasets and trained models in Copilot memory.", {}, tool_workspace_status),

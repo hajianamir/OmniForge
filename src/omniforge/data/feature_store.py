@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from omniforge.core.exceptions import FeatureEngineeringError
 from omniforge.core.logging import get_logger
+from omniforge.core.security import _locked_file_path
 from omniforge.core.utils import safe_json_default
 
 logger = get_logger(__name__)
@@ -90,10 +92,9 @@ class LocalFeatureStore:
         self._init_stores()
 
     def _init_stores(self) -> None:
-        if not self._registry_path.exists():
-            self._registry_path.write_text(
-                json.dumps({"entities": {}, "feature_views": {}}, indent=2), encoding="utf-8"
-            )
+        with _locked_file_path(self._registry_path):
+            if not self._registry_path.exists():
+                self._save_registry({"entities": {}, "feature_views": {}})
         with _sqlite_conn(self._online_db) as conn:
             conn.execute(
                 """
@@ -113,7 +114,10 @@ class LocalFeatureStore:
         return dict(json.loads(self._registry_path.read_text(encoding="utf-8")))
 
     def _save_registry(self, reg: dict[str, Any]) -> None:
-        self._registry_path.write_text(json.dumps(reg, indent=2), encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=self.repo_path) as staging:
+            pending = Path(staging) / "registry.json"
+            pending.write_text(json.dumps(reg, indent=2), encoding="utf-8")
+            pending.replace(self._registry_path)
 
     def _resolve_confined_offline_path(self, raw_path: str | Path) -> Path:
         """Resolve an offline feature artifact path and enforce strict CWE-22 directory confinement."""
@@ -128,9 +132,10 @@ class LocalFeatureStore:
     def register_entity(self, entity: FeatureEntity) -> FeatureEntity:
         """Register or update an entity definition."""
         safe_name = _validate_store_identifier(entity.name, "entity name")
-        reg = self._load_registry()
-        reg["entities"][safe_name] = entity.model_copy(update={"name": safe_name}).model_dump()
-        self._save_registry(reg)
+        with _locked_file_path(self._registry_path):
+            reg = self._load_registry()
+            reg["entities"][safe_name] = entity.model_copy(update={"name": safe_name}).model_dump()
+            self._save_registry(reg)
         return entity
 
     def register_feature_view(
@@ -161,7 +166,6 @@ class LocalFeatureStore:
         excluded = set(join_keys) | ({timestamp_column} if timestamp_column else set())
         feature_cols = [str(c) for c in df.columns if c not in excluded]
         offline_path = self._resolve_confined_offline_path(self._offline_dir / f"{safe_name}.parquet")
-        df.to_parquet(offline_path, index=False)
 
         spec = FeatureViewSpec(
             name=safe_name,
@@ -174,9 +178,14 @@ class LocalFeatureStore:
             tags=tags or {},
             offline_path=str(offline_path),
         )
-        reg = self._load_registry()
-        reg["feature_views"][safe_name] = spec.model_dump()
-        self._save_registry(reg)
+        with _locked_file_path(self._registry_path):
+            with tempfile.TemporaryDirectory(dir=self._offline_dir) as staging:
+                pending = Path(staging) / offline_path.name
+                df.to_parquet(pending, index=False)
+                pending.replace(offline_path)
+            reg = self._load_registry()
+            reg["feature_views"][safe_name] = spec.model_dump()
+            self._save_registry(reg)
 
         if materialize_online:
             self.materialize_to_online(safe_name)

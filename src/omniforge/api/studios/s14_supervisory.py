@@ -37,12 +37,14 @@ from omniforge.models.nonparametric import (
     prepare_nonparametric_tuning,
 )
 from omniforge.ui.state import (
+    StudySnapshot,
     clear_supervisory_evaluation,
     get_analysis_dataframe,
     get_selected_targets,
     get_session_state,
     record_active_holdout,
     record_lineage,
+    study_lock,
     verify_model_fit_scope,
 )
 
@@ -54,7 +56,7 @@ def _wb() -> Any:
     return wb
 
 
-@router.get("/s14/models")
+@router.get("/s14/models", dependencies=[Depends(require_permission("model:read"))])
 def s14_list_models(x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = get_session_state(sid)
@@ -71,7 +73,7 @@ def s14_list_models(x_session_id: str | None = Header(default="default")) -> dic
     )
 
 
-@router.get("/s14/equations")
+@router.get("/s14/equations", dependencies=[Depends(require_permission("model:read"))])
 def s14_get_model_equations(
     model_id: str | None = None,
     baseline_model_id: str | None = None,
@@ -103,16 +105,14 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
     """Quickly train a selected baseline, ensemble, or neural network directly from Studio 14 so any model family is immediately available."""
     sid = _wb()._sid(x_session_id)
     state = get_session_state(sid)
-    active_df = _wb()._require_df(state)
-    df = get_analysis_dataframe(state, active_df)
-    targets = get_selected_targets(state, active_df)
-    scope_lock = state.get("uap_split_lock")
-    scope_targets = tuple(targets)
-    scope_exclusions = tuple(_wb().get_excluded_columns(state, active_df))
-    target = req.target if req.target is not None else (targets[0] if len(targets) == 1 else None)
-    if target is None or target not in targets or target not in df.columns:
-        raise HTTPException(status_code=400, detail="Select one target from the active study before training.")
-    train_df, test_df, lock = _wb().get_active_split_frames(state, active_df)
+    with study_lock(state):
+        active_df = _wb()._require_df(state)
+        study = StudySnapshot.capture(state, active_df)
+        df, targets = study.frame, study.targets
+        target = req.target if req.target is not None else (targets[0] if len(targets) == 1 else None)
+        if target is None or target not in targets or target not in df.columns:
+            raise HTTPException(status_code=400, detail="Select one target from the active study before training.")
+        train_df, test_df, lock = _wb().get_active_split_frames(state, active_df)
     train_df = train_df.loc[:, df.columns].dropna(subset=[target])
     excluded = {*targets, target}
     if lock:
@@ -256,68 +256,65 @@ def s14_quick_train(req: SupervisoryQuickTrainReq, x_session_id: str | None = He
     score = float(f1_score(y_te, preds, average="weighted", zero_division=0)) if is_clf else float(r2_score(y_te, preds))
     metric_name = "f1_weighted" if is_clf else "r2"
 
-    if (
-        state.get("uap_df") is not active_df or state.get("uap_split_lock") is not scope_lock
-        or tuple(get_selected_targets(state, active_df)) != scope_targets
-        or tuple(_wb().get_excluded_columns(state, active_df)) != scope_exclusions
-    ):
-        raise HTTPException(status_code=409, detail="The workspace changed during training. Start a new quick-train run.")
-    clear_supervisory_evaluation(state)
-    if family == "Deep Learning":
-        _dl_raw = state.get("uap_dl_models")
-        dl_dict: dict[str, Any] = dict(_dl_raw) if isinstance(_dl_raw, dict) else {}
-        dl_dict[m_key] = {
-            "model": model,
-            "name": label,
-            "feature_cols": list(X_tr.columns),
-            "metrics": {metric_name: round(score, 4)},
-            "target": target,
-            "input_preprocessor": input_preprocessor,
-            "evaluation_holdout": (X_te, y_te),
-        }
-        state["uap_dl_models"] = dl_dict
-    elif family == "Baseline":
-        _bl_raw = state.get("uap_baseline_models")
-        bl_all: dict[str, Any] = dict(_bl_raw) if isinstance(_bl_raw, dict) else {}
-        _t_bl_raw = bl_all.get(target)
-        t_bl: dict[str, Any] = _t_bl_raw if isinstance(_t_bl_raw, dict) else {}
-        t_bl[label] = {
-            "model": model,
-            "feature_cols": list(X_tr.columns),
-            "metrics": {metric_name: round(score, 4)},
-            "input_preprocessor": input_preprocessor,
-            "evaluation_holdout": (X_te, y_te),
-        }
-        bl_all[target] = t_bl
-        state["uap_baseline_models"] = bl_all
-    else:
-        state["uap_active_model"] = model
-        state["uap_active_model_target"] = target
-        state["uap_active_model_name"] = label
-        state["uap_active_model_metrics"] = {metric_name: round(score, 4)}
-        state["uap_active_feature_cols"] = list(X_tr.columns)
-        state["uap_active_input_preprocessor"] = input_preprocessor
-        state["uap_active_X_test"], state["uap_active_y_test"] = X_te, y_te
-        record_active_holdout(state)
+    with study_lock(state):
+        if not study.is_current(state):
+            raise HTTPException(status_code=409, detail="The workspace changed during training. Start a new quick-train run.")
+        clear_supervisory_evaluation(state)
+        if family == "Deep Learning":
+            _dl_raw = state.get("uap_dl_models")
+            dl_dict: dict[str, Any] = dict(_dl_raw) if isinstance(_dl_raw, dict) else {}
+            dl_dict[m_key] = {
+                "model": model,
+                "name": label,
+                "feature_cols": list(X_tr.columns),
+                "metrics": {metric_name: round(score, 4)},
+                "target": target,
+                "input_preprocessor": input_preprocessor,
+                "evaluation_holdout": (X_te, y_te),
+            }
+            state["uap_dl_models"] = dl_dict
+        elif family == "Baseline":
+            _bl_raw = state.get("uap_baseline_models")
+            bl_all: dict[str, Any] = dict(_bl_raw) if isinstance(_bl_raw, dict) else {}
+            _t_bl_raw = bl_all.get(target)
+            t_bl: dict[str, Any] = _t_bl_raw if isinstance(_t_bl_raw, dict) else {}
+            t_bl[label] = {
+                "model": model,
+                "feature_cols": list(X_tr.columns),
+                "metrics": {metric_name: round(score, 4)},
+                "input_preprocessor": input_preprocessor,
+                "evaluation_holdout": (X_te, y_te),
+            }
+            bl_all[target] = t_bl
+            state["uap_baseline_models"] = bl_all
+        else:
+            state["uap_active_model"] = model
+            state["uap_active_model_target"] = target
+            state["uap_active_model_name"] = label
+            state["uap_active_model_metrics"] = {metric_name: round(score, 4)}
+            state["uap_active_feature_cols"] = list(X_tr.columns)
+            state["uap_active_input_preprocessor"] = input_preprocessor
+            state["uap_active_X_test"], state["uap_active_y_test"] = X_te, y_te
+            record_active_holdout(state)
 
-    record_lineage(state, "Supervisory Monitor", f"Quick-trained {label}", f"{metric_name}={score:.4f}")
-    raw_models = SupervisoryPredictionMonitor.catalog_available_models(state)
-    models_clean = [{k: v for k, v in m.items() if not k.startswith("_")} for m in raw_models]
-    return to_json_object(
-        {
-            "trained_model": label,
-            "method": m_key,
-            "training_mode": "single_model_quick_fit",
-            "family": family,
-            "metric": metric_name,
-            "score": round(score, 4),
-            **({"tuning": tuning_evidence} if tuning_evidence is not None else {}),
-            "evaluation": {"partition": "test", "source": split_source,
-                           "n_train": len(X_tr), "n_test": len(X_te)},
-            "models": models_clean,
-            "state": _wb()._state_summary(state, sid),
-        }
-    )
+        record_lineage(state, "Supervisory Monitor", f"Quick-trained {label}", f"{metric_name}={score:.4f}")
+        raw_models = SupervisoryPredictionMonitor.catalog_available_models(state)
+        models_clean = [{k: v for k, v in m.items() if not k.startswith("_")} for m in raw_models]
+        return to_json_object(
+            {
+                "trained_model": label,
+                "method": m_key,
+                "training_mode": "single_model_quick_fit",
+                "family": family,
+                "metric": metric_name,
+                "score": round(score, 4),
+                **({"tuning": tuning_evidence} if tuning_evidence is not None else {}),
+                "evaluation": {"partition": "test", "source": split_source,
+                               "n_train": len(X_tr), "n_test": len(X_te)},
+                "models": models_clean,
+                "state": _wb()._state_summary(state, sid),
+            }
+        )
 
 
 def _run_supervisory_eval(

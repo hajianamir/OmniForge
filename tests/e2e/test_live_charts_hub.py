@@ -313,7 +313,7 @@ def test_purely_categorical_and_formula_injection_xlsx_safety() -> None:
 
 
 def test_compiled_spa_ships_live_dropdown_chart_generator_and_25_chart_types() -> None:
-    assets_dir = Path("src/omniforge/ui/static_app/assets")
+    assets_dir = Path(__file__).resolve().parents[2].joinpath("src/omniforge/ui/static_app/assets")
     js_bundle = "\n".join(p.read_text(encoding="utf-8") for p in assets_dir.glob("*.js"))
     required_markers = [
         "/api/workbench/charts/catalog",

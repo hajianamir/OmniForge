@@ -13,6 +13,7 @@ import stat
 import tempfile
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -98,8 +99,9 @@ _PSEUDONYMIZATION_PROD_MIN_SALT_BYTES = 32
 
 
 def _sanitize_tenant_for_env(tenant_id: str) -> str:
-    out = re.sub(r"[^A-Za-z0-9]+", "_", (tenant_id or "default")).strip("_").upper()
-    return out or "DEFAULT"
+    if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", tenant_id):
+        return tenant_id.replace("-", "_").upper()
+    return "ID__" + hashlib.sha256(tenant_id.encode()).hexdigest().upper()
 
 
 def _default_tenant() -> str:
@@ -343,7 +345,7 @@ class DataFramePIIGuard:
         detected; never return raw PII.
       * ``"off"`` — no-op (backward compatibility); PII is reported but not altered.
 
-    Detection is regex-based over object/string columns (SSN, email, phone,
+    Detection checks mixed, categorical, integer and text columns (SSN, email, phone,
     credit-card, IPv4). Audit events record only column names and cell counts —
     never raw PII values — so logs, cache, and memory never leak PII.
     """
@@ -378,28 +380,35 @@ class DataFramePIIGuard:
         if value is None or (isinstance(value, float) and value != value):  # NaN
             return False
         s = str(value)
-        return any(pattern.search(s) for pattern in self.PII_PATTERNS.values())
+        return any(self._matches(name, s) for name in self.PII_PATTERNS)
+
+    def _matches(self, name: str, text: str) -> bool:
+        category = "ipv4" if name == "ip_address" else name
+        return any(PIIRedactor._valid_match(category, m[0]) for m in self.PII_PATTERNS[name].finditer(text))
 
     def detect(self, df: pd.DataFrame) -> dict[str, dict[str, Any]]:
-        """Scan object/string columns for PII; return {column: {pii_cells, pattern_hits}}.
+        """Scan non-floating columns for PII; return {column: {pii_cells, pattern_hits}}.
 
         No raw PII values appear in the report — only counts per column/pattern.
         """
         report: dict[str, dict[str, Any]] = {}
         for col in df.columns:
             series = df[col]
-            if not pd.api.types.is_string_dtype(series):
+            dtype = series.dtype
+            if not (
+                pd.api.types.is_object_dtype(dtype)
+                or pd.api.types.is_string_dtype(dtype)
+                or isinstance(dtype, pd.CategoricalDtype)
+                or pd.api.types.is_integer_dtype(dtype)
+            ):
                 continue
             pii_cells = 0
             pattern_hits: dict[str, int] = {}
             for val in series.dropna():
-                if not self._cell_has_pii(val):
-                    continue
-                pii_cells += 1
-                s = str(val)
-                for name, pattern in self.PII_PATTERNS.items():
-                    if pattern.search(s):
-                        pattern_hits[name] = pattern_hits.get(name, 0) + 1
+                hits = [name for name in self.PII_PATTERNS if self._matches(name, str(val))]
+                pii_cells += int(bool(hits))
+                for name in hits:
+                    pattern_hits[name] = pattern_hits.get(name, 0) + 1
             if pii_cells:
                 report[str(col)] = {"pii_cells": int(pii_cells), "pattern_hits": pattern_hits}
         return report
@@ -446,7 +455,8 @@ class DataFramePIIGuard:
         if self.pii_policy == "pseudonymize":
             redacted_columns: dict[str, int] = {}
             for col, _info in report.items():
-                mask = redacted[col].apply(self._cell_has_pii)
+                redacted[col] = redacted[col].astype(object)
+                mask = redacted[col].map(self._cell_has_pii)
                 n = int(mask.sum())
                 if n:
                     redacted.loc[mask, col] = redacted.loc[mask, col].apply(
@@ -1505,7 +1515,7 @@ class SlidingWindowRateLimitMiddleware:
         )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope.get("type") != "http" or self.max_rpm <= 0:
+        if scope.get("type") != "http" or scope.get("method") == "OPTIONS" or self.max_rpm <= 0:
             await self.app(scope, receive, send)
             return
         if scope.get("path", "") in self.exclude_paths:
@@ -1898,78 +1908,64 @@ class AuditLogger:
             self._verified_hasher = hashlib.sha256()
             return
 
+        expected_prev = self._last_hash if self._verified_offset else "0" * 64
+        count = self._record_count if self._verified_offset else 0
+        hasher = self._verified_hasher.copy()
+        signer: ArtifactSigner | None = None
+
         with self._path.open("rb") as handle:
-            raw_bytes = handle.read()
-
-        if not raw_bytes:
-            if self._verified_offset > 0:
-                raise SecurityError(
-                    "Audit log was unexpectedly truncated; refusing to extend a tampered chain.",
-                    suggestions=["Restore the audit log from an external checkpoint/backup before continuing."],
-                )
-            self._last_hash = "0" * 64
-            self._record_count = 0
-            self._verified_offset = 0
-            self._verified_hasher = hashlib.sha256()
-            return
-
-        if len(raw_bytes) < self._verified_offset:
-            raise SecurityError(
-                "Audit log shrunk below verified offset; refusing to extend a truncated chain.",
-                suggestions=["Restore the audit log from an external checkpoint/backup before continuing."],
-            )
-
-        signer = self._signer()
-        if self._verified_offset > 0:
-            prefix_digest = hashlib.sha256(raw_bytes[: self._verified_offset]).digest()
-            if not hmac.compare_digest(prefix_digest, self._verified_hasher.digest()):
+            # Rehash the complete verified prefix on every append, without
+            # holding either the prefix or the unverified tail in memory.
+            previous = hashlib.sha256()
+            remaining = self._verified_offset
+            while remaining:
+                chunk = handle.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise SecurityError(
+                        "Audit log shrunk below verified offset; refusing to extend a truncated chain.",
+                        suggestions=["Restore the audit log from an external checkpoint/backup before continuing."],
+                    )
+                previous.update(chunk)
+                remaining -= len(chunk)
+            if not hmac.compare_digest(previous.digest(), hasher.digest()):
                 raise SecurityError(
                     "Audit log historical prefix was modified; refusing to extend a tampered chain.",
                     suggestions=["Treat the audit log as tampered. Restore from an external checkpoint/backup."],
                 )
-            tail_bytes = raw_bytes[self._verified_offset :]
-            expected_prev = self._last_hash
-            count = self._record_count
-            hasher = self._verified_hasher.copy()
-        else:
-            tail_bytes = raw_bytes
-            expected_prev = "0" * 64
-            count = 0
-            hasher = hashlib.sha256()
 
-        if not tail_bytes:
-            return
-
-        for raw_line in tail_bytes.splitlines(keepends=True):
-            hasher.update(raw_line)
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                record = json.loads(stripped.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                raise SecurityError(
-                    "Audit log contains an invalid JSON record; refusing to extend an unverifiable chain.",
-                    suggestions=["Restore the audit log from a trusted backup or archive it before continuing."],
-                ) from None
-            if not isinstance(record, dict) or record.get("previous_hash") != expected_prev:
-                raise SecurityError(
-                    "Audit log hash-chain continuity failed (previous_hash mismatch); refusing to extend a forked chain.",
-                    suggestions=["Treat the audit log as tampered. Restore from an external checkpoint/backup."],
-                )
-            if not AuditLogger._verify_record(record, signer):
-                raise SecurityError(
-                    "Audit log record fails integrity verification (hash/MAC mismatch).",
-                    suggestions=[
-                        "Treat the audit log as tampered. Investigate, then restore from an external checkpoint/backup."
-                    ],
-                )
-            expected_prev = str(record.get("event_hash") or "")
-            count += 1
+            for raw_line in handle:
+                hasher.update(raw_line)
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    record = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    raise SecurityError(
+                        "Audit log contains an invalid JSON record; refusing to extend an unverifiable chain.",
+                        suggestions=["Restore the audit log from a trusted backup or archive it before continuing."],
+                    ) from None
+                if not isinstance(record, dict) or record.get("previous_hash") != expected_prev:
+                    raise SecurityError(
+                        "Audit log hash-chain continuity failed (previous_hash mismatch); refusing to extend a forked chain.",
+                        suggestions=["Treat the audit log as tampered. Restore from an external checkpoint/backup."],
+                    )
+                if signer is None:
+                    signer = self._signer()
+                if not AuditLogger._verify_record(record, signer):
+                    raise SecurityError(
+                        "Audit log record fails integrity verification (hash/MAC mismatch).",
+                        suggestions=[
+                            "Treat the audit log as tampered. Investigate, then restore from an external checkpoint/backup."
+                        ],
+                    )
+                expected_prev = str(record.get("event_hash") or "")
+                count += 1
+            verified_offset = handle.tell()
 
         self._last_hash = expected_prev
         self._record_count = count
-        self._verified_offset = len(raw_bytes)
+        self._verified_offset = verified_offset
         self._verified_hasher = hasher
 
     def _load_last_hash(self) -> str:
@@ -2040,24 +2036,23 @@ class AuditLogger:
         path = Path(log_path)
         if not path.exists():
             return True, 0
-        records: list[dict[str, Any]] = []
-        try:
-            with _maybe_locked_read_path(path), path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    if line.strip():
-                        records.append(json.loads(line))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return False, 0
         signer = ArtifactSigner()
         expected_prev = "0" * 64
         count = 0
-        for record in records:
-            if record.get("previous_hash") != expected_prev:
-                return False, count
-            if not AuditLogger._verify_record(record, signer):
-                return False, count
-            expected_prev = str(record.get("event_hash") or "")
-            count += 1
+        try:
+            with _maybe_locked_read_path(path), path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    if not line.strip():
+                        continue
+                    record = json.loads(line)
+                    if not isinstance(record, dict) or record.get("previous_hash") != expected_prev:
+                        return False, count
+                    if not cls._verify_record(record, signer):
+                        return False, count
+                    expected_prev = str(record.get("event_hash") or "")
+                    count += 1
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return False, count
         return True, count
 
     def verify_chain(self) -> tuple[bool, int]:
@@ -2096,11 +2091,13 @@ class AuditLogger:
 
     def read_events(self, limit: int = 100) -> list[AuditEvent]:
         """Read the most recent ``limit`` audit events."""
+        if limit <= 0:
+            return []
         if not self._path.exists():
             return []
-        with _maybe_locked_read_path(self._path):
-            lines = [ln for ln in self._path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        return [AuditEvent.model_validate_json(ln) for ln in lines[-limit:]]
+        with _maybe_locked_read_path(self._path), self._path.open("r", encoding="utf-8") as handle:
+            lines = deque((line for line in handle if line.strip()), maxlen=limit)
+        return [AuditEvent.model_validate_json(line) for line in lines]
 
 
 class ComplianceValidator:

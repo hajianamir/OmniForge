@@ -248,9 +248,14 @@ def _row_count_alias(metric: MetricVersion) -> str:
     return "metric_value"
 
 
+def _quote_identifier(value: str) -> str:
+    """Preserve a source identifier as one SQL identifier, including embedded quotes."""
+    return '"' + value.replace('"', '""') + '"'
+
+
 def _aggregate_sql(metric: MetricVersion, *, dialect: str) -> str:
     """Emit the aggregate expression with the documented null semantics."""
-    column = f'"{metric.column}"' if metric.column is not None else ""
+    column = _quote_identifier(metric.column) if metric.column is not None else ""
     kind = metric.aggregate
     if kind is AggregateKind.COUNT:
         return "CAST(COUNT(*) AS DOUBLE)"
@@ -290,7 +295,7 @@ def _literal_sql(comparison: _Comparison) -> str:
 def _predicate_sql(predicate: ParsedPredicate) -> str:
     parts: list[str] = []
     for position, comparison in enumerate(predicate.comparisons):
-        column = f'"{comparison.column}"'
+        column = _quote_identifier(comparison.column)
         if comparison.op in ("IS NULL", "IS NOT NULL"):
             clause = f"{column} {comparison.op}"
         else:
@@ -323,12 +328,11 @@ def build_duckdb_query(metric: MetricVersion, *, predicate: ParsedPredicate | No
     order_parts: list[str] = []
     datetimes = _datetime_columns(metric)
     for column in metric.group_by:
-        if column in datetimes:
-            select_parts.insert(0, f'{_utc_instant_sql(f'"{column}"')} AS "{column}"')
-        else:
-            select_parts.insert(0, f'"{column}" AS "{column}"')
-        group_parts.append(f'"{column}"')
-        order_parts.append(f'"{column}"')
+        identifier = _quote_identifier(column)
+        expression = _utc_instant_sql(identifier) if column in datetimes else identifier
+        select_parts.insert(0, f"{expression} AS {identifier}")
+        group_parts.append(identifier)
+        order_parts.append(identifier)
     query = f"SELECT {', '.join(select_parts)} FROM metric_source"
     if predicate is not None:
         query += f" WHERE {_predicate_sql(predicate)}"
@@ -601,7 +605,11 @@ def _execute_duckdb(
     import duckdb
 
     query = build_duckdb_query(metric, predicate=predicate)
-    connection = duckdb.connect()
+    connection = duckdb.connect(config={
+        "enable_external_access": False,
+        "autoload_known_extensions": False,
+        "autoinstall_known_extensions": False,
+    })
     try:
         connection.register("metric_source", frame)
         result = connection.sql(query).df()
@@ -756,7 +764,11 @@ def _count_scanned_duckdb(frame: pd.DataFrame, predicate: ParsedPredicate | None
     import duckdb
 
     query = f"SELECT CAST(COUNT(*) AS BIGINT) FROM metric_source WHERE {_predicate_sql(predicate)}"
-    connection = duckdb.connect()
+    connection = duckdb.connect(config={
+        "enable_external_access": False,
+        "autoload_known_extensions": False,
+        "autoinstall_known_extensions": False,
+    })
     try:
         connection.register("metric_source", frame)
         # DuckDB 2.0 relations keep no result across calls; fetch explicitly.

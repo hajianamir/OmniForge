@@ -8,9 +8,10 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, Depends, Header
 from scipy import stats
 
+from omniforge.api.auth import require_permission
 from omniforge.core.utils import to_json_object
 from omniforge.data.number_parsing import unresolved_comma_numbers, unresolved_number_columns
 from omniforge.eda.statistics import distance_correlation
@@ -209,7 +210,7 @@ def _rank_relationship(row: dict[str, Any]) -> float:
     return float(value) if value is not None else -1.0
 
 
-@router.get("/s00/data_relationships")
+@router.get("/s00/data_relationships", dependencies=[Depends(require_permission("data:read"))])
 def s00_data_relationships(x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     """Summarize descriptive associations in the active typed study frame."""
     sid = _wb()._sid(x_session_id)

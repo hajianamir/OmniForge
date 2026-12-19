@@ -342,7 +342,7 @@ def sanitize_spreadsheet_value(val: Any) -> Any:
     """
     if isinstance(val, str) and val:
         stripped = val.lstrip(" ")
-        if val[0] in ("\t", "\r") or stripped.startswith(_FORMULA_PREFIXES):
+        if stripped.startswith(("\t", "\r", "\n", "\v", "\f")) or stripped.startswith(_FORMULA_PREFIXES):
             if stripped[0] in ("+", "-"):
                 try:
                     num = float(stripped)

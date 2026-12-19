@@ -35,7 +35,7 @@ def _wb() -> Any:
     return wb
 
 
-@router.get("/charts/catalog")
+@router.get("/charts/catalog", dependencies=[Depends(require_permission("data:read"))])
 def charts_catalog(
     studio_id: str = Query(default="all", max_length=16),
     x_session_id: str | None = Header(default="default"),
@@ -51,7 +51,7 @@ def charts_catalog(
         raise HTTPException(status_code=400, detail="The chart could not be produced from the supplied data.") from exc
 
 
-@router.post("/charts/generate")
+@router.post("/charts/generate", dependencies=[Depends(require_permission("analysis:execute"))])
 def charts_generate_single(
     req: LiveChartGenerateReq,
     x_session_id: str | None = Header(default="default"),

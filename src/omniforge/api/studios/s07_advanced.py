@@ -36,7 +36,7 @@ def _wb() -> Any:
     return wb
 
 
-@router.post("/s07/explain")
+@router.post("/s07/explain", dependencies=[Depends(require_permission("analysis:execute"))])
 def s07_explain(req: ExplainReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     state = _wb().get_session_state(_wb()._sid(x_session_id))
     model = state.get("uap_active_model")

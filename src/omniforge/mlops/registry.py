@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -107,6 +108,22 @@ class ModelRegistry:
         "encrypted_at_rest, registered_at, updated_at, fairness_evidence_json"
     )
 
+    @classmethod
+    def for_tenant(cls, tenant_id: str, workspace: Path) -> ModelRegistry:
+        """Open one tenant's isolated SDK store using the Workbench directory layout."""
+        if not tenant_id.strip():
+            raise SecurityError("A non-empty tenant identifier is required.")
+        slug = hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:16]
+        base = workspace / "tenants" / slug
+        registry = cls(base / "model_registry.db", base / "artifacts" / "registry")
+        registry._tenant_id = tenant_id
+        registry.import_legacy_registry(base / "api_v1" / "model_registry.db")
+        return registry
+
+    def _check_principal(self, principal: Principal | None) -> None:
+        if self._tenant_id is not None and principal is not None and principal.tenant_id != self._tenant_id:
+            raise SecurityError("Principal does not belong to this registry tenant.")
+
     def __init__(
         self,
         db_path: str | Path | None = None,
@@ -116,6 +133,7 @@ class ModelRegistry:
     ) -> None:
         from omniforge.config.settings import get_settings
 
+        self._tenant_id: str | None = None
         paths = get_settings().paths
         self.db_path = Path(db_path) if db_path is not None else paths.registry_db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -294,7 +312,13 @@ class ModelRegistry:
 
         Stage names are accepted case-insensitively and validated before saving.
         """
+        self._check_principal(principal)
+        if override_reason is not None and len(override_reason.split()) < 2:
+            raise MLOpsError("A fairness override requires a documented reason with at least two words.")
         stage = _normalize_stage(stage)
+        for metric_name, metric_value in (metrics or {}).items():
+            if isinstance(metric_value, bool) or not isinstance(metric_value, (int, float)) or not math.isfinite(metric_value):
+                raise MLOpsError("Registry metrics must be finite numeric values.", context={"metric": metric_name})
         clean_name = str(model_name or "").strip()
         if not _SAFE_MODEL_NAME_RE.match(clean_name) or ".." in clean_name:
             raise SecurityError(
@@ -350,13 +374,17 @@ class ModelRegistry:
             dest = (self.artifact_dir / model_name / f"v{next_ver}" / "model.joblib").resolve()
             if not dest.is_relative_to(root_resolved):
                 raise SecurityError(f"Artifact path escapes registry root for model {model_name!r}.")
-            saved_path = model.save(dest, encrypt=encrypt)
-            now = datetime.now(UTC).isoformat()
+            for source in (model.metadata_.metrics, extra_fair_metrics):
+                for name, value in source.items():
+                    if isinstance(value, bool) or (isinstance(value, (int, float)) and not math.isfinite(value)):
+                        raise MLOpsError("Registry metrics must be finite numeric values.", context={"metric": name})
             merged_metrics = {
                 **{k: float(v) for k, v in model.metadata_.metrics.items() if isinstance(v, (int, float))},
                 **extra_fair_metrics,
                 **{k: float(v) for k, v in (metrics or {}).items() if isinstance(v, (int, float))},
             }
+            saved_path = model.save(dest, encrypt=encrypt)
+            now = datetime.now(UTC).isoformat()
             rec = RegisteredModelVersion(
                 model_name=model_name,
                 version=next_ver,
@@ -442,28 +470,38 @@ class ModelRegistry:
         principal: Principal | None = None,
     ) -> RegisteredModelVersion:
         """Promote or transition a registered model version across lifecycle stages with Responsible AI gate."""
+        self._check_principal(principal)
+        if override_reason is not None and len(override_reason.split()) < 2:
+            raise MLOpsError("A fairness override requires a documented reason with at least two words.")
         target_stage = _normalize_stage(target_stage)
-        current = self.get_version(model_name, version)
-        if fairness_report is not None:
-            raise MLOpsError("Stage transitions use the fairness evidence saved with the target version.")
-        eff_fairness = current.fairness_passed
-
-        eff_tags = dict(current.tags)
-        if target_stage == ModelStage.PRODUCTION:
-            evidence_bound = self._verify_version_evidence(current)
-            eff_tags = self._enforce_fairness_gate(
-                model_name=model_name,
-                version=version,
-                fairness_passed=eff_fairness,
-                evidence_bound=evidence_bound,
-                require_fairness_gate=require_fairness_gate,
-                override_reason=override_reason,
-                tags=eff_tags,
-                principal=principal,
-            )
-
-        now = datetime.now(UTC).isoformat()
         with _sqlite_conn(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                f"SELECT {self._SELECT_COLS} FROM model_versions WHERE model_name = ? AND version = ?",
+                (model_name, version),
+            ).fetchone()
+            if row is None:
+                raise MLOpsError(f"Model '{model_name}' v{version} not found.")
+            current = self._row_to_model(row)
+            if fairness_report is not None:
+                raise MLOpsError("Stage transitions use the fairness evidence saved with the target version.")
+            eff_fairness = current.fairness_passed
+
+            eff_tags = dict(current.tags)
+            if target_stage == ModelStage.PRODUCTION:
+                evidence_bound = self._verify_version_evidence(current)
+                eff_tags = self._enforce_fairness_gate(
+                    model_name=model_name,
+                    version=version,
+                    fairness_passed=eff_fairness,
+                    evidence_bound=evidence_bound,
+                    require_fairness_gate=require_fairness_gate,
+                    override_reason=override_reason,
+                    tags=eff_tags,
+                    principal=principal,
+                )
+
+            now = datetime.now(UTC).isoformat()
             if target_stage == ModelStage.PRODUCTION and archive_existing_production:
                 conn.execute(
                     "UPDATE model_versions SET stage = ?, updated_at = ? WHERE model_name = ? AND stage = ?",
@@ -520,50 +558,56 @@ class ModelRegistry:
         principal: Principal | None = None,
     ) -> RegisteredModelVersion:
         """Atomically demote failing PRODUCTION version and restore the prior healthy version (NIST AI RMF MANAGE 2.4)."""
-        versions = self.list_versions(model_name)
-        if not versions:
-            raise MLOpsError(f"No versions registered for model '{model_name}'.")
-        prod_versions = [v for v in versions if v.stage == ModelStage.PRODUCTION]
-        current_prod = prod_versions[-1] if prod_versions else None
-
-        candidate: RegisteredModelVersion | None = None
-        if target_version is not None:
-            candidate = next((v for v in versions if v.version == target_version), None)
-            if candidate is None:
-                raise MLOpsError(f"Rollback target version {target_version} not found for '{model_name}'.")
-        else:
-            prior = [
-                v
-                for v in versions
-                if (current_prod is None or v.version != current_prod.version)
-                and v.fairness_passed is not False
-                and (not self.require_fairness_gate or v.fairness_evidence is not None)
-            ]
-            # Prefer previously deployed ARCHIVED or STAGING versions in reverse chronological order
-            preferred = [v for v in prior if v.stage in (ModelStage.ARCHIVED, ModelStage.STAGING)]
-            pool = preferred or prior
-            candidate = pool[-1] if pool else None
-
-        if candidate is None:
-            raise MLOpsError(
-                f"Cannot rollback model '{model_name}': no eligible prior version exists."
-            )
-
-        now = datetime.now(UTC).isoformat()
-        cand_tags = self._enforce_fairness_gate(
-            model_name=model_name,
-            version=candidate.version,
-            fairness_passed=candidate.fairness_passed,
-            evidence_bound=self._verify_version_evidence(candidate),
-            require_fairness_gate=None,
-            override_reason=None,
-            tags=dict(candidate.tags),
-            principal=principal,
-        )
-        cand_tags["rollback_restored_at"] = now
-        cand_tags["rollback_reason"] = str(reason).strip() or "SLA rollback"
-
+        self._check_principal(principal)
         with _sqlite_conn(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                f"SELECT {self._SELECT_COLS} FROM model_versions WHERE model_name = ? ORDER BY version ASC",
+                (model_name,),
+            ).fetchall()
+            versions = [self._row_to_model(row) for row in rows]
+            if not versions:
+                raise MLOpsError(f"No versions registered for model '{model_name}'.")
+            prod_versions = [v for v in versions if v.stage == ModelStage.PRODUCTION]
+            current_prod = prod_versions[-1] if prod_versions else None
+
+            candidate: RegisteredModelVersion | None = None
+            if target_version is not None:
+                candidate = next((v for v in versions if v.version == target_version), None)
+                if candidate is None:
+                    raise MLOpsError(f"Rollback target version {target_version} not found for '{model_name}'.")
+            else:
+                prior = [
+                    v
+                    for v in versions
+                    if (current_prod is None or v.version != current_prod.version)
+                    and v.fairness_passed is not False
+                    and (not self.require_fairness_gate or v.fairness_evidence is not None)
+                ]
+                # Prefer previously deployed ARCHIVED or STAGING versions in reverse chronological order
+                preferred = [v for v in prior if v.stage in (ModelStage.ARCHIVED, ModelStage.STAGING)]
+                pool = preferred or prior
+                candidate = pool[-1] if pool else None
+
+            if candidate is None:
+                raise MLOpsError(
+                    f"Cannot rollback model '{model_name}': no eligible prior version exists."
+                )
+
+            now = datetime.now(UTC).isoformat()
+            cand_tags = self._enforce_fairness_gate(
+                model_name=model_name,
+                version=candidate.version,
+                fairness_passed=candidate.fairness_passed,
+                evidence_bound=self._verify_version_evidence(candidate),
+                require_fairness_gate=None,
+                override_reason=None,
+                tags=dict(candidate.tags),
+                principal=principal,
+            )
+            cand_tags["rollback_restored_at"] = now
+            cand_tags["rollback_reason"] = str(reason).strip() or "SLA rollback"
+
             conn.execute(
                 "UPDATE model_versions SET stage = ?, updated_at = ? WHERE model_name = ? AND stage = ?",
                 (ModelStage.ARCHIVED.value, now, model_name, ModelStage.PRODUCTION.value),

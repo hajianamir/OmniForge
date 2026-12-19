@@ -216,11 +216,15 @@ class BacktestingEngine:
         log_equity = np.r_[0.0, np.cumsum(log_growth)]
         rf_per_period = risk_free_rate_annual / periods_per_year
 
+        end_period = len(strat_returns) if ruined_at is None else ruined_at + 1
+        active_returns = strat_returns[:end_period]
+        # Return statistics stop at ruin. Drawdown duration retains the observed horizon.
+        active_log_equity = log_equity[:end_period + 1]
         fin = MetricsEvaluator.financial_metrics(
-            strat_returns, periods_per_year=periods_per_year, mar=rf_per_period, _log_equity=log_equity,
+            active_returns, periods_per_year=periods_per_year, mar=rf_per_period, _log_equity=active_log_equity,
         )
         dsr_info = MetricsEvaluator.deflated_sharpe_ratio(
-            strat_returns, benchmark_sr=0.0, n_trials=max(1, int(n_trials)), mar=rf_per_period
+            active_returns, benchmark_sr=0.0, n_trials=max(1, int(n_trials)), mar=rf_per_period
         )
         fin["deflated_sharpe_ratio"] = dsr_info["deflated_sharpe_ratio"]
         end, benchmark = float(log_equity[-1]), float(np.log(p[-1]) - np.log(p[0]))
@@ -251,9 +255,9 @@ class BacktestingEngine:
             "hit_rate": round(hit_rate, 4),
             "profit_factor": round(min(profit_factor, 999.0), 4),
             "max_drawdown_duration_periods": int(max_dd_duration),
-            "avg_turnover": round(float(np.mean(turnover)), 4),
+            "avg_turnover": round(float(np.mean(turnover[:end_period])), 4),
             "total_cost_drag": round(float(np.sum(cost)), 6),
-            "n_periods": len(strat_returns),
+            "n_periods": end_period,
             "ruined_at_period": ruined_at + 1 if ruined_at is not None else None,
             "growth_range_exceeded": not bool(np.isfinite([cumulative, buy_hold, excess_return, fin["cagr"]]).all()),
         }

@@ -14,9 +14,10 @@ import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from omniforge.api.auth import get_api_key
+from omniforge.api.auth import jwt_manager
 from omniforge.api.main import create_app
 from omniforge.cli.main import cli
+from omniforge.core.types import Principal
 from omniforge.launcher import run_environment_check
 from omniforge.models.base import BaseOmniForgeModel
 from omniforge.models.baselines import LogisticBaseline
@@ -121,7 +122,8 @@ def test_studio12_compile_and_export_preserve_section_titles_and_narratives(
     tok = client.post(
         "/api/v1/auth/token",
         json={"username": "rep-user", "role": "data_scientist", "tenant_id": "t-rep"},
-        headers={"X-API-Key": get_api_key()},
+        headers={"Authorization": "Bearer " + jwt_manager.create_token(
+                Principal(subject="test-bootstrap", roles=["platform_admin"], tenant_id="ops"))},
     ).json()["access_token"]
     hdrs = {"Authorization": f"Bearer {tok}", "X-Session-Id": "s12-nar"}
 

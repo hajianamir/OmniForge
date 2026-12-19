@@ -26,7 +26,7 @@ def _wb() -> Any:
     return wb
 
 
-@router.get("/s11/overview")
+@router.get("/s11/overview", dependencies=[Depends(require_permission("mlops:read"))])
 def s11_overview() -> dict[str, Any]:
     reg = _wb().get_tenant_registry()
     trk = _wb().get_tenant_tracker()

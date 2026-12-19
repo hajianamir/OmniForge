@@ -120,7 +120,11 @@ class CombinatorialPurgedKFold:
         mat = np.asarray(strategy_returns, dtype=float)
         if mat.ndim != 2 or mat.shape[1] < 2:
             raise EvaluationError("strategy_returns must be a 2D array of shape (T, M) with M >= 2 strategies.")
-        s_parts = max(4, int(n_partitions))
+        if not np.isfinite(mat).all():
+            raise EvaluationError("Every strategy must have finite returns for every observation.")
+        if isinstance(n_partitions, bool) or not isinstance(n_partitions, (int, np.integer)) or not 4 <= n_partitions <= 16:
+            raise EvaluationError("CSCV requires 4 to 16 partitions (at most 12,870 combinations).")
+        s_parts = int(n_partitions)
         if s_parts % 2 != 0:
             s_parts += 1
         if mat.shape[0] < s_parts * 2:

@@ -27,7 +27,7 @@ def test_mcd_requires_complete_case_sample_well_above_dimension() -> None:
 
 
 def test_studio03_documentation_matches_routes() -> None:
-    reference = Path('docs/api_reference.md').read_text()
+    reference = Path(__file__).resolve().parents[2].joinpath('docs/api_reference.md').read_text()
     assert '`/s03/eda`' not in reference
     assert '`/s03/run`' in reference
     assert '`/s03/catalog`' in reference
@@ -65,21 +65,21 @@ def test_risk_composite_is_explicitly_an_uncalibrated_screen() -> None:
 
 
 def test_operator_docs_distinguish_se_methods_and_sdk_only_controls() -> None:
-    guide = Path('docs/user_guide.md').read_text()
-    register = Path('docs/RISK_REGISTER.md').read_text()
+    guide = Path(__file__).resolve().parents[2].joinpath('docs/user_guide.md').read_text()
+    register = Path(__file__).resolve().parents[2].joinpath('docs/RISK_REGISTER.md').read_text()
     assert 'SATE variance floor' in guide
     assert 'sd(psi, ddof=1) / sqrt(n)' in guide
     for doc in (guide, register):
         assert 'implemented, not yet exposed' in doc
         assert 'Venn–Abers' in doc
-    chapter = Path('frontend/src/data/handbookChaptersPart1.ts').read_text()
+    chapter = Path(__file__).resolve().parents[2].joinpath('frontend/src/data/handbookChaptersPart1.ts').read_text()
     assert 'stable row_id identity' not in chapter
     assert 'zero-based row positions' in chapter
 
 
 def test_pinned_logistic_paths_do_not_have_deprecated_penalty_fallbacks() -> None:
     for filename in ('src/omniforge/models/baselines.py', 'src/omniforge/features/selection.py'):
-        source = Path(filename).read_text()
+        source = Path(__file__).resolve().parents[2].joinpath(filename).read_text()
         assert 'penalty="l1"' not in source
 
 

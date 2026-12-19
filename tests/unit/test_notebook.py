@@ -126,9 +126,10 @@ class TestStatementValidation:
 class TestCellSessionExecution:
     def test_connection_disables_duckdb_external_access(self) -> None:
         with CellSession() as session:
-            assert session.execute(
-                "select current_setting('enable_external_access') as external_access"
-            ).rows == ((False,),)
+            sql = "select current_setting('enable_external_access') as external_access"
+            assert session._connection().execute(sql).fetchone() == (False,)
+            with pytest.raises(UnsafeCellError):
+                session.execute(sql)
 
     def test_duckdb_engine_rejects_external_file_reads_even_bypassing_validator(self) -> None:
         duckdb = pytest.importorskip("duckdb")
@@ -200,12 +201,11 @@ class TestCellSessionExecution:
         with pytest.raises(NotebookError, match="closed"):
             session.execute("select * from sales")
 
-    def test_unknown_table_is_reported_by_the_engine(self) -> None:
-        import duckdb
-
+    def test_unknown_table_returns_sanitized_error(self) -> None:
         with CellSession() as session:
-            with pytest.raises(duckdb.Error):
+            with pytest.raises(NotebookError) as caught:
                 session.execute("select * from nonexistent")
+            assert "nonexistent" not in str(caught.value)
 
     def test_cell_result_is_json_safe(self) -> None:
         with CellSession() as session:

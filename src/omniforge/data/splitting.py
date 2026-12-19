@@ -41,6 +41,8 @@ def _temporal_clock(frame: pd.DataFrame, time_col: str | None) -> np.ndarray:
     if time_col not in frame.columns:
         raise DataValidationError("The selected temporal column is unavailable.")
     clock = frame[time_col]
+    if pd.api.types.is_bool_dtype(clock) or pd.api.types.infer_dtype(clock, skipna=True) == "boolean":
+        raise DataValidationError("Boolean values cannot define a temporal clock.")
     if pd.api.types.is_numeric_dtype(clock):
         values = clock
         valid = bool(np.isfinite(values.to_numpy(dtype=float, na_value=np.nan)).all())
@@ -429,31 +431,16 @@ class LeakageSafeSplitter:
             ])
             if not temporal_gap_valid:
                 warnings.append(f"Requested temporal gap of {self.config.gap} rows was not preserved: {temporal_boundary}.")
-        elif self.config.time_col and self.config.time_col in df.columns:
-            t_tr = pd.to_datetime(df.iloc[train_idx][self.config.time_col], errors="coerce", format="mixed").dropna()
-            t_te = pd.to_datetime(df.iloc[test_idx][self.config.time_col], errors="coerce", format="mixed").dropna()
-            t_va = (
-                pd.to_datetime(df.iloc[val_idx][self.config.time_col], errors="coerce", format="mixed").dropna()
-                if val_idx is not None and len(val_idx) > 0
-                else pd.Series(dtype="datetime64[ns]")
-            )
-            if not t_tr.empty and not t_te.empty:
-                max_tr, min_te = t_tr.max(), t_te.min()
-                if not t_va.empty:
-                    temporal_valid = bool((max_tr <= t_va.min()) and (t_va.max() <= min_te))
-                    temporal_boundary = f"Train max={max_tr} | Val=[{t_va.min()}, {t_va.max()}] | Test min={min_te}"
-                else:
-                    temporal_valid = bool(max_tr <= min_te)
-                    temporal_boundary = f"Train max={max_tr} | Test min={min_te}"
-                checks.append(
-                    {
-                        "check": f"Chronological Order ('{self.config.time_col}': max(Train) <= min(Val) <= min(Test))",
-                        "passed": temporal_valid,
-                        "details": temporal_boundary,
-                    }
-                )
-                if not temporal_valid:
-                    warnings.append(f"Temporal look-ahead leakage: {temporal_boundary}.")
+        elif self.config.time_col:
+            times = _temporal_clock(df, self.config.time_col)
+            parts = [times[idx] for idx in (train_idx, val_idx, test_idx) if idx is not None and len(idx)]
+            temporal_valid = len(parts) >= 2 and all(a.max() < b.min() for a, b in zip(parts, parts[1:], strict=False))
+            temporal_boundary = " | ".join(f"[{part.min()}, {part.max()}]" for part in parts)
+            checks.append({
+                "check": "Chronological Order", "passed": temporal_valid, "details": temporal_boundary,
+            })
+            if not temporal_valid:
+                warnings.append(f"Temporal look-ahead leakage: {temporal_boundary}.")
 
         # Cross-boundary exact duplicate row check across ALL split pairs (train∩val, train∩test, val∩test)
         dup_leaks = 0

@@ -115,7 +115,6 @@ connectors = [
 mlops = [
     "mlflow>=2.18.0",
     "skl2onnx>=1.17.0",
-    "feast>=0.40.0",
 ]
 forecasting = [
     "statsmodels>=0.15.0",
@@ -141,7 +140,7 @@ boosting = [
 automl = [
     "optuna>=5.0.0",
     "flaml>=2.8.0",
-    "autogluon.tabular>=1.6.0; python_version < '3.14'",
+    # AutoGluon Tabular 1.6 requires pandas <2.4. Revisit once upstream supports pandas 3.1+.
     "TPOT>=1.1.0; python_version < '3.14'",
 ]
 automl-java = [
@@ -224,6 +223,9 @@ media = "omniforge.domains.media:MediaDomainPlugin"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
+
+[tool.setuptools.data-files]
+"share/omniforge/docker" = ["docker/requirements-amd64.lock", "docker/requirements-arm64.lock"]
 
 [tool.setuptools.package-data]
 omniforge = ["py.typed", "config/domain_defaults/*.yaml", "ui/static_app/*", "ui/static_app/assets/*"]

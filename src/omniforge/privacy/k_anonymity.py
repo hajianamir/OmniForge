@@ -76,9 +76,17 @@ def _generalize_numeric(series: pd.Series, width: float, column: str) -> pd.Seri
             f"Quasi-identifier {column!r} contains missing values, which cannot be generalized.",
             suggestions=["Impute, drop, or add an explicit missing-value category before releasing."],
         )
+    if not values.map(math.isfinite).all():
+        raise DataValidationError("Numeric quasi-identifiers must be finite.")
     lower = (values // width) * width
     upper = lower + width
-    return lower.map(lambda lo: f"{lo:g}") + "-" + upper.map(lambda hi: f"{hi:g}")
+    if not (upper > lower).all() or not upper.map(math.isfinite).all() or not lower.map(math.isfinite).all():
+        raise DataValidationError("Numeric bin boundaries cannot be represented at this precision.")
+
+    def label(value: float) -> str:
+        return str(int(value)) if value == int(value) else repr(float(value))
+
+    return lower.map(label) + "-" + upper.map(label)
 
 
 def _generalize_categorical(series: pd.Series, hierarchy: Mapping[str, str], column: str) -> pd.Series:
@@ -161,7 +169,7 @@ def k_anonymity(
             )
     sizes = generalized.groupby(list(qi), dropna=False, observed=True)[qi[0]].transform("size")
     keep = sizes >= k
-    released = frame.loc[keep, list(frame.columns)].copy()
+    released = frame.loc[keep, list(frame.columns)].reset_index(drop=True)
     if released.empty:
         return KAnonymityResult(
             k=k,

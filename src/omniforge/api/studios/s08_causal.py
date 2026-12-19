@@ -7,8 +7,9 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 
+from omniforge.api.auth import require_permission
 from omniforge.api.studios.schemas import CausalReq, ForecastReq, OptimizeReq, SimulateReq, wb_cache_and_respond
 from omniforge.causal import CausalInferenceEngine
 from omniforge.core.utils import to_json_object
@@ -27,7 +28,7 @@ def _wb() -> Any:
     return wb
 
 
-@router.post("/s08/forecast")
+@router.post("/s08/forecast", dependencies=[Depends(require_permission("forecast:execute"))])
 def s08_forecast(req: ForecastReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
@@ -94,7 +95,7 @@ def s08_forecast(req: ForecastReq, x_session_id: str | None = Header(default="de
         )
 
 
-@router.post("/s08/causal")
+@router.post("/s08/causal", dependencies=[Depends(require_permission("causal:execute"))])
 def s08_causal(req: CausalReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
@@ -162,7 +163,7 @@ def s08_causal(req: CausalReq, x_session_id: str | None = Header(default="defaul
     return wb_cache_and_respond(state, sid, "s08_causal", {"causal": out})
 
 
-@router.post("/s08/optimize")
+@router.post("/s08/optimize", dependencies=[Depends(require_permission("optimization:execute"))])
 def s08_optimize(req: OptimizeReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)
@@ -182,7 +183,7 @@ def s08_optimize(req: OptimizeReq, x_session_id: str | None = Header(default="de
     return wb_cache_and_respond(state, sid, "s08_optimize", {"optimization": out})
 
 
-@router.post("/s08/simulate")
+@router.post("/s08/simulate", dependencies=[Depends(require_permission("simulation:execute"))])
 def s08_simulate(req: SimulateReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _wb()._sid(x_session_id)
     state = _wb().get_session_state(sid)

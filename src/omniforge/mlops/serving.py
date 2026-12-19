@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ class ModelServingEngine:
     def __init__(self, registry: ModelRegistry | None = None) -> None:
         self.registry = registry or ModelRegistry()
         self._endpoints: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
         self._rng = np.random.default_rng(42)
 
     def deploy_model(
@@ -43,15 +45,16 @@ class ModelServingEngine:
             if canary_version is not None
             else (f"{version}-canary" if canary_model is not None else None)
         )
-        self._endpoints[endpoint_name] = {
-            "primary_model": model,
-            "primary_version": version,
-            "canary_model": canary_model,
-            "canary_version": resolved_canary_ver,
-            "canary_ratio": float(np.clip(canary_traffic_ratio, 0.0, 1.0)),
-            "requests": 0,
-            "latencies_ms": [],
-        }
+        with self._lock:
+            self._endpoints[endpoint_name] = {
+                "primary_model": model,
+                "primary_version": version,
+                "canary_model": canary_model,
+                "canary_version": resolved_canary_ver,
+                "canary_ratio": float(np.clip(canary_traffic_ratio, 0.0, 1.0)),
+                "requests": 0,
+                "latencies_ms": [],
+            }
         logger.info(
             "endpoint_deployed",
             endpoint=endpoint_name,
@@ -136,10 +139,20 @@ class ModelServingEngine:
         return_probabilities: bool = False,
     ) -> dict[str, Any]:
         """Run validated inference through ``endpoint_name`` with canary traffic split and telemetry."""
-        if endpoint_name not in self._endpoints:
-            raise MLOpsError(f"Serving endpoint '{endpoint_name}' is not deployed.")
-        ep = self._endpoints[endpoint_name]
-        use_canary = ep["canary_model"] is not None and float(self._rng.uniform()) < ep["canary_ratio"]
+        return self._score(endpoint_name, records, *self._route(endpoint_name), return_probabilities)
+
+    def _route(self, endpoint_name: str) -> tuple[dict[str, Any], bool]:
+        """Pin a deployment and variant for the entire logical request."""
+        with self._lock:
+            ep = self._endpoints.get(endpoint_name)
+            if ep is None:
+                raise MLOpsError(f"Serving endpoint '{endpoint_name}' is not deployed.")
+            return ep, ep["canary_model"] is not None and float(self._rng.uniform()) < ep["canary_ratio"]
+
+    def _score(
+        self, endpoint_name: str, records: pd.DataFrame | list[dict[str, Any]] | np.ndarray,
+        ep: dict[str, Any], use_canary: bool, return_probabilities: bool,
+    ) -> dict[str, Any]:
         model: BaseOmniForgeModel = ep["canary_model"] if use_canary else ep["primary_model"]
         routed_variant = "canary" if use_canary else "primary"
 
@@ -169,10 +182,11 @@ class ModelServingEngine:
             probas = model.predict_proba(inputs).tolist()
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
-        ep["requests"] += 1
-        ep["latencies_ms"].append(latency_ms)
-        if len(ep["latencies_ms"]) > 1000:
-            ep["latencies_ms"] = ep["latencies_ms"][-1000:]
+        with self._lock:
+            ep["requests"] += 1
+            ep["latencies_ms"].append(latency_ms)
+            if len(ep["latencies_ms"]) > 1000:
+                ep["latencies_ms"] = ep["latencies_ms"][-1000:]
 
         routed_version = (ep.get("canary_version") or ep["primary_version"]) if use_canary else ep["primary_version"]
         return {
@@ -194,15 +208,14 @@ class ModelServingEngine:
         return_probabilities: bool = False,
     ) -> pd.DataFrame:
         """Score a large DataFrame in memory-bounded batches with latency telemetry."""
-        if endpoint_name not in self._endpoints:
-            raise MLOpsError(f"Serving endpoint '{endpoint_name}' is not deployed.")
+        route = self._route(endpoint_name)
         chunk_size = max(1, int(batch_size))
         preds_all: list[Any] = []
         probas_all: list[Any] = []
 
         for start in range(0, len(data), chunk_size):
             chunk = data.iloc[start : start + chunk_size]
-            res = self.predict(endpoint_name, chunk, return_probabilities=return_probabilities)
+            res = self._score(endpoint_name, chunk, *route, return_probabilities)
             preds_all.extend(res["predictions"])
             if return_probabilities and res["probabilities"] is not None:
                 probas_all.extend(res["probabilities"])
@@ -296,16 +309,17 @@ class ModelServingEngine:
     def list_endpoints(self) -> list[dict[str, Any]]:
         """Summarize all active serving endpoints and their latency distributions."""
         summary: list[dict[str, Any]] = []
-        for name, ep in self._endpoints.items():
-            lats = ep["latencies_ms"]
-            summary.append(
-                {
-                    "endpoint": name,
-                    "version": ep["primary_version"],
-                    "requests": ep["requests"],
-                    "canary_ratio": ep["canary_ratio"],
-                    "p50_latency_ms": round(float(np.median(lats)), 3) if lats else 0.0,
-                    "p95_latency_ms": round(float(np.quantile(lats, 0.95)), 3) if lats else 0.0,
-                }
-            )
+        with self._lock:
+            for name, ep in self._endpoints.items():
+                lats = ep["latencies_ms"]
+                summary.append(
+                    {
+                        "endpoint": name,
+                        "version": ep["primary_version"],
+                        "requests": ep["requests"],
+                        "canary_ratio": ep["canary_ratio"],
+                        "p50_latency_ms": round(float(np.median(lats)), 3) if lats else 0.0,
+                        "p95_latency_ms": round(float(np.quantile(lats, 0.95)), 3) if lats else 0.0,
+                    }
+                )
         return summary

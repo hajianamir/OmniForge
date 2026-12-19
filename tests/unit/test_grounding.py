@@ -238,10 +238,10 @@ class TestGroundedReporter:
         with pytest.raises(ProvenanceError, match="title"):
             reporter.build("  ", [])
 
-    def test_empty_assertion_list_produces_a_grounded_empty_narrative(self) -> None:
+    def test_empty_assertion_list_contains_no_grounded_evidence(self) -> None:
         narrative = GroundedReporter(context()).build("Nothing to report", [])
         assert narrative.assertions == ()
-        assert narrative.fully_grounded  # vacuously: it asserts nothing
+        assert not narrative.fully_grounded
         assert narrative.text == ""
 
     def test_refusal_is_a_first_class_result(self) -> None:
@@ -250,7 +250,7 @@ class TestGroundedReporter:
         )
         assert narrative.assertions == ()
         assert narrative.refused_claims == ("No model card is indexed for this tenant.",)
-        assert narrative.fully_grounded
+        assert not narrative.fully_grounded
         assert len(narrative.digest) == 64
 
     def test_refusal_requires_a_title(self) -> None:
@@ -320,3 +320,8 @@ class TestNoOverclaiming:
         narrative = GroundedReporter(ctx).build("t", ["The mean was {statistic:miscalculated}."])
         assert narrative.fully_grounded
         assert "999" in narrative.text
+
+
+def test_scientific_notation_is_checked_as_a_single_claim() -> None:
+    verifier = ClaimVerifier(context())
+    assert verifier.verify("Unregistered -1.2e-5, 3E+7, .45 and doc-7.") == ("-1.2e-5", "3E+7", ".45")

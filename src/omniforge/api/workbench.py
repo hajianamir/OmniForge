@@ -153,13 +153,7 @@ def get_tenant_registry(principal: Principal | None = None) -> ModelRegistry:
         if tenant in _TENANT_REGISTRIES:
             _TENANT_REGISTRIES.move_to_end(tenant)
             return _TENANT_REGISTRIES[tenant]
-        slug = _tenant_slug(tenant)
-        base = get_settings().paths.workspace_dir / "tenants" / slug
-        reg = ModelRegistry(
-            db_path=base / "model_registry.db",
-            artifact_dir=base / "artifacts" / "registry",
-        )
-        reg.import_legacy_registry(base / "api_v1" / "model_registry.db")
+        reg = ModelRegistry.for_tenant(tenant, get_settings().paths.workspace_dir)
         _TENANT_REGISTRIES[tenant] = reg
         while len(_TENANT_REGISTRIES) > _MAX_TENANT_STORES:
             _TENANT_REGISTRIES.popitem(last=False)
@@ -596,13 +590,13 @@ _CLUSTER_LINKAGES: dict[str, Literal["ward", "complete", "average", "single"]] =
 # ---------------------------------------------------------------------------
 # Workspace & Session Endpoints
 # ---------------------------------------------------------------------------
-@router.get("/state")
+@router.get("/state", dependencies=[Depends(require_permission("data:read"))])
 def get_workbench_state(x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     return _state_summary(get_session_state(sid), sid)
 
 
-@router.get("/results")
+@router.get("/results", dependencies=[Depends(require_permission("data:read"))])
 def get_cached_studio_results(x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     """Return all cached JSON-serializable studio UI results so navigating back to any stage restores immediately."""
     sid = _sid(x_session_id)
@@ -617,13 +611,13 @@ def get_cached_studio_results(x_session_id: str | None = Header(default="default
     )
 
 
-@router.get("/benchmarks")
+@router.get("/benchmarks", dependencies=[Depends(require_permission("data:read"))])
 def list_benchmarks() -> dict[str, Any]:
     domains = [p.summary() for p in default_domain_registry.list_plugins()]
     return to_json_object({"benchmarks": _discover_benchmark_csvs(), "domains": domains})
 
 
-@router.post("/theme")
+@router.post("/theme", dependencies=[Depends(require_permission("data:read"))])
 def set_theme(payload: dict[str, str], x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
@@ -730,18 +724,18 @@ async def load_workspace_uap(
     return to_json_object({"restored": info, "state": _state_summary(state, sid)})
 
 
-@router.get("/feature-store/freshness")
+@router.get("/feature-store/freshness", dependencies=[Depends(require_permission("data:read"))])
 def feature_store_freshness() -> dict[str, Any]:
     """Return tenant-scoped, point-in-time TTL and stale-vector monitoring."""
     return to_json_object(get_tenant_feature_store().freshness_report())
 
 
-@router.get("/jobs")
+@router.get("/jobs", dependencies=[Depends(require_permission("pipeline:read"))])
 def list_jobs() -> dict[str, Any]:
     return {"jobs": job_manager.list_recent(owner_key=current_job_owner_key(for_query=True))}
 
 
-@router.get("/jobs/{job_id}")
+@router.get("/jobs/{job_id}", dependencies=[Depends(require_permission("pipeline:read"))])
 def poll_job(job_id: str) -> dict[str, Any]:
     rec = job_manager.get(job_id, owner_key=current_job_owner_key(for_query=True))
     if rec is None:
@@ -749,7 +743,7 @@ def poll_job(job_id: str) -> dict[str, Any]:
     return rec.to_dict()
 
 
-@router.post("/jobs/{job_id}/cancel")
+@router.post("/jobs/{job_id}/cancel", dependencies=[Depends(require_permission("pipeline:read"))])
 def cancel_job(job_id: str, response: Response) -> dict[str, Any]:
     owner = current_job_owner_key(for_query=True)
     status = job_manager.cancel(job_id, owner_key=owner)
@@ -769,7 +763,7 @@ def cancel_job(job_id: str, response: Response) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Studio 01 — Data Ingestion, Quality & Cleaning
 # ---------------------------------------------------------------------------
-@router.get("/s01/catalog")
+@router.get("/s01/catalog", dependencies=[Depends(require_permission("data:read"))])
 def s01_catalog() -> dict[str, Any]:
     """Return available benchmark CSV datasets and instant domain generators."""
     benchmarks = _discover_benchmark_csvs()
@@ -789,7 +783,7 @@ def delete_active_dataset(x_session_id: str | None = Header(default="default")) 
     return to_json_object({"cleared": True, "state": _state_summary(state, sid)})
 
 
-@router.post("/s01/excel-sheets")
+@router.post("/s01/excel-sheets", dependencies=[Depends(require_permission("data:read"))])
 async def s01_excel_sheets(file: UploadFile = File(...)) -> dict[str, Any]:
     raw = await read_upload_bounded(file)
     sheets = list_excel_sheets(raw)
@@ -951,7 +945,7 @@ def s01_load_sample(req: LoadSampleReq, x_session_id: str | None = Header(defaul
     )
 
 
-@router.get("/s01/grid")
+@router.get("/s01/grid", dependencies=[Depends(require_permission("data:read"))])
 def s01_paginated_grid(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=10, le=250),
@@ -1004,8 +998,8 @@ def s01_paginated_grid(
     )
 
 
-@router.post("/s01/quality")
-@router.post("/s01/profile")
+@router.post("/s01/quality", dependencies=[Depends(require_permission("analysis:execute"))])
+@router.post("/s01/profile", dependencies=[Depends(require_permission("analysis:execute"))])
 def s01_run_quality(x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
@@ -1492,13 +1486,15 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
         )
 
 
-@router.get("/s01/export-clean/{fmt}")
+@router.get("/s01/export-clean/{fmt}", dependencies=[Depends(require_permission("data:read"))])
 def s01_export_clean_dataset(fmt: str, x_session_id: str | None = Header(default="default")) -> Response:
     state = get_session_state(_sid(x_session_id))
     df = sanitize_spreadsheet_frame(_require_df(state))
     stem = str(state.get("uap_dataset_name") or "omniforge_cleaned")
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")[:120] or "omniforge_cleaned"
     fmt_l = fmt.lower()
+    if fmt_l not in {"csv", "xlsx"}:
+        raise HTTPException(status_code=422, detail="Choose CSV or XLSX for a cleaned dataset.")
     if fmt_l == "xlsx":
         buf = io.BytesIO()
         df.to_excel(buf, index=False)
@@ -1531,8 +1527,8 @@ def s01_reset_raw(x_session_id: str | None = Header(default="default")) -> dict[
     return {"reverted": ok, "state": _state_summary(state, sid)}
 
 
-@router.get("/s01/deleted-audit")
-@router.get("/s01/deleted-log")
+@router.get("/s01/deleted-audit", dependencies=[Depends(require_permission("data:read"))])
+@router.get("/s01/deleted-log", dependencies=[Depends(require_permission("data:read"))])
 def s01_deleted_audit(x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     state = get_session_state(_sid(x_session_id))
     raw_log = state.get("uap_deleted_records_log") or []
@@ -1557,7 +1553,7 @@ def s01_deleted_audit(x_session_id: str | None = Header(default="default")) -> d
     )
 
 
-@router.get("/s01/deleted-audit/csv")
+@router.get("/s01/deleted-audit/csv", dependencies=[Depends(require_permission("data:read"))])
 def s01_deleted_audit_csv(x_session_id: str | None = Header(default="default")) -> Response:
     state = get_session_state(_sid(x_session_id))
     del_df = get_all_deleted_records_df(state)
@@ -1693,7 +1689,7 @@ def _study_predictor_columns(
     ]
 
 
-@router.post("/s02/clustering")
+@router.post("/s02/clustering", dependencies=[Depends(require_permission("analysis:execute"))])
 def s02_run_clustering(req: ClusterReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
@@ -1937,7 +1933,7 @@ def _commit_clustering(state: dict[str, Any], sid: str, req: ClusterCommitReq) -
     )
 
 
-@router.post("/s02/anomaly")
+@router.post("/s02/anomaly", dependencies=[Depends(require_permission("analysis:execute"))])
 def s02_run_anomaly(req: AnomalyReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     sid = _sid(x_session_id)
     state = get_session_state(sid)
@@ -2174,7 +2170,7 @@ def _commit_anomaly(state: dict[str, Any], sid: str, req: AnomalyCommitReq) -> d
     )
 
 
-@router.post("/s02/mining")
+@router.post("/s02/mining", dependencies=[Depends(require_permission("analysis:execute"))])
 def s02_data_mining(req: MiningReq, x_session_id: str | None = Header(default="default")) -> dict[str, Any]:
     """Run Association Rule Mining (Apriori), Subgroup Discovery, and Manifold/PCA/t-SNE/Isomap Projection."""
     sid = _sid(x_session_id)

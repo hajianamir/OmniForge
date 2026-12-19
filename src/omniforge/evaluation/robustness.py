@@ -123,7 +123,7 @@ class ConformalPredictor:
                 raise EvaluationError("groups length must match X_cal / y_cal calibration sample size.")
             for grp in sorted(np.unique(g_arr).tolist()):
                 g_scores = scores[g_arr == grp]
-                if len(g_scores) >= 2:
+                if len(g_scores):
                     gq, g_valid = split_conformal_quantile(g_scores, self.alpha)
                     self.group_quantiles_[grp] = gq
                     self.group_validity_[grp] = g_valid
@@ -270,6 +270,10 @@ def adaptive_conformal_intervals(
 ) -> dict[str, Any]:
     """Adaptive Conformal Inference (ACI, Gibbs & Candès 2021, NeurIPS Eq. 2 & Thm. 4.1) for non-exchangeable series.
 
+    Empirical coverage measures the returned finite bounds over the entire run.
+    The theoretical bound applies only to formal_set_coverage, which treats
+    unbounded and empty steps according to the formal prediction sets.
+
     Maintains unclipped ``alpha_{t+1} = alpha_t + gamma * (alpha - err_t)`` (naturally bounded in
     ``[-gamma, 1 + gamma]``) so Theorem 4.1's exact deterministic long-run coverage bound
     ``|mean(err_t) - alpha| <= (max(alpha, 1 - alpha) + gamma) / (n * gamma)`` holds under arbitrary distribution shift.
@@ -292,6 +296,7 @@ def adaptive_conformal_intervals(
     lower = np.empty(n, dtype=float)
     upper = np.empty(n, dtype=float)
     alpha_t = float(alpha)
+    formal_hits = 0
     covered = np.zeros(n, dtype=bool)
     unbounded_steps = 0
 
@@ -334,20 +339,20 @@ def adaptive_conformal_intervals(
                 upper[t] = float(yp[t] + q_t)
                 err_t = 0.0 if (lower[t] <= yt[t] <= upper[t]) else 1.0
 
-        covered[t] = err_t == 0.0
+        formal_hits += int(err_t == 0.0)
+        covered[t] = lower[t] <= yt[t] <= upper[t]
         # Strictly unclipped update preserves telescoping sum in Theorem 4.1
         alpha_t = float(alpha_t + gamma * (alpha - err_t))
 
-    eval_start = min(5, n - 1)
-    emp_cov = float(np.mean(covered[eval_start:]))
-    full_cov = float(np.mean(covered))
-    avg_width = float(np.mean(upper[eval_start:] - lower[eval_start:]))
+    emp_cov = float(np.mean(covered))
+    avg_width = float(np.mean(upper - lower))
     theo_bound = float((max(alpha, 1.0 - alpha) + gamma) / (n * gamma))
     return {
         "lower": lower,
         "upper": upper,
         "empirical_coverage": round(emp_cov, 6),
-        "full_run_coverage": round(full_cov, 6),
+        "full_run_coverage": round(emp_cov, 6),
+        "formal_set_coverage": round(formal_hits / n, 6),
         "target_coverage": round(1.0 - alpha, 6),
         "avg_width": round(avg_width, 6),
         "final_alpha_t": round(alpha_t, 6),
@@ -437,6 +442,8 @@ def nested_cv_evaluate(
     y: np.ndarray | pd.Series,
     *,
     param_grid: list[dict[str, Any]] | None = None,
+    random_seed: int = 42,
+    n_estimators: int = 20,
     outer_splits: int = 3,
     inner_splits: int = 2,
     task: str = "classification",
@@ -451,9 +458,9 @@ def nested_cv_evaluate(
     grid = param_grid or [{"max_depth": 3}, {"max_depth": 6}, {"max_depth": None}]
     is_clf = task == "classification"
     outer_cv = (
-        StratifiedKFold(n_splits=outer_splits, shuffle=True, random_state=42)
+        StratifiedKFold(n_splits=outer_splits, shuffle=True, random_state=random_seed)
         if is_clf
-        else KFold(n_splits=outer_splits, shuffle=True, random_state=42)
+        else KFold(n_splits=outer_splits, shuffle=True, random_state=random_seed)
     )
     outer_scores: list[float] = []
     chosen_params: list[dict[str, Any]] = []
@@ -462,9 +469,9 @@ def nested_cv_evaluate(
         X_tr, X_te = X_arr[tr_idx], X_arr[te_idx]
         y_tr, y_te = y_arr[tr_idx], y_arr[te_idx]
         inner_cv = (
-            StratifiedKFold(n_splits=inner_splits, shuffle=True, random_state=42)
+            StratifiedKFold(n_splits=inner_splits, shuffle=True, random_state=random_seed)
             if is_clf
-            else KFold(n_splits=inner_splits, shuffle=True, random_state=42)
+            else KFold(n_splits=inner_splits, shuffle=True, random_state=random_seed)
         )
         best_p = grid[0]
         best_inner = -float("inf")
@@ -472,7 +479,7 @@ def nested_cv_evaluate(
             in_scores: list[float] = []
             for itr, iva in inner_cv.split(X_tr, y_tr):
                 cls = RandomForestClassifier if is_clf else RandomForestRegressor
-                m = cls(n_estimators=20, random_state=42, **params).fit(X_tr[itr], y_tr[itr])
+                m = cls(**{"n_estimators": n_estimators, "random_state": random_seed, **params}).fit(X_tr[itr], y_tr[itr])
                 preds = m.predict(X_tr[iva])
                 sc = float(accuracy_score(y_tr[iva], preds) if is_clf else r2_score(y_tr[iva], preds))
                 in_scores.append(sc)
@@ -481,7 +488,7 @@ def nested_cv_evaluate(
                 best_inner = mean_in
                 best_p = params
         cls = RandomForestClassifier if is_clf else RandomForestRegressor
-        final_m = cls(n_estimators=20, random_state=42, **best_p).fit(X_tr, y_tr)
+        final_m = cls(**{"n_estimators": n_estimators, "random_state": random_seed, **best_p}).fit(X_tr, y_tr)
         out_preds = final_m.predict(X_te)
         out_sc = float(accuracy_score(y_te, out_preds) if is_clf else r2_score(y_te, out_preds))
         outer_scores.append(round(out_sc, 6))

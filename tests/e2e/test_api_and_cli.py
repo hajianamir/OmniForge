@@ -7,9 +7,10 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from omniforge.api.auth import get_api_key
+from omniforge.api.auth import jwt_manager
 from omniforge.api.main import create_app
 from omniforge.cli.main import cli
+from omniforge.core.types import Principal
 
 
 def test_fastapi_e2e_lifecycle() -> None:
@@ -25,11 +26,12 @@ def test_fastapi_e2e_lifecycle() -> None:
     assert client.get("/api/workbench/state").status_code == 401
     assert client.post("/api/v1/data/quality", json={"records": [{"x": 1}]}).status_code == 401
 
-    # Auth Token (requires valid X-API-Key)
+    # Auth token issued by the platform administrator.
     r_tok = client.post(
         "/api/v1/auth/token",
         json={"username": "lead_ds", "role": "admin", "tenant_id": "ent"},
-        headers={"X-API-Key": get_api_key()},
+        headers={"Authorization": "Bearer " + jwt_manager.create_token(
+                Principal(subject="test-bootstrap", roles=["platform_admin"], tenant_id="ops"))},
     )
     assert r_tok.status_code == 200
     headers = {"Authorization": f"Bearer {r_tok.json()['access_token']}"}

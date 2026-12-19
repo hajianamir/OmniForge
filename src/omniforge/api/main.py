@@ -31,6 +31,7 @@ from omniforge.api.auth import (
     should_auto_bootstrap_local_ui,
     verify_api_key,
 )
+from omniforge.api.copilot_scope import chat_for_principal
 from omniforge.api.jobs import job_manager
 from omniforge.api.schemas import (
     AutoMLRequest,
@@ -109,6 +110,17 @@ def create_app() -> FastAPI:
     allowed_origins = [o.strip() for o in settings.api.cors_origins if o and o.strip()]
     allow_credentials = bool(settings.api.cors_allow_credentials) and ("*" not in allowed_origins)
 
+    app.add_middleware(GZipMiddleware, minimum_size=500)
+    # Hard request-body cap (413) — prevents memory-exhaustion via huge uploads.
+    app.add_middleware(RequestBodySizeLimitMiddleware, max_body_bytes=settings.api.max_request_body_bytes)
+    # Enforce the declared `api.rate_limit_per_minute` policy (429 + Retry-After).
+    # 0 disables (used by the test-suite to avoid cross-test throttling).
+    app.add_middleware(
+        SlidingWindowRateLimitMiddleware,
+        max_requests_per_minute=settings.api.rate_limit_per_minute,
+        limiter=limiter,
+    )
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
@@ -123,17 +135,6 @@ def create_app() -> FastAPI:
             "X-CSRF-Token",
         ],
     )
-    app.add_middleware(GZipMiddleware, minimum_size=500)
-    # Hard request-body cap (413) — prevents memory-exhaustion via huge uploads.
-    app.add_middleware(RequestBodySizeLimitMiddleware, max_body_bytes=settings.api.max_request_body_bytes)
-    # Enforce the declared `api.rate_limit_per_minute` policy (429 + Retry-After).
-    # 0 disables (used by the test-suite to avoid cross-test throttling).
-    app.add_middleware(
-        SlidingWindowRateLimitMiddleware,
-        max_requests_per_minute=settings.api.rate_limit_per_minute,
-        limiter=limiter,
-    )
-
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Any) -> Any:
         response = await call_next(request)
@@ -199,7 +200,7 @@ def create_app() -> FastAPI:
     def _get_api_copilot(principal: Principal) -> tuple[threading.RLock, OmniForgeCopilotAgent]:
         tenant = str(getattr(principal, "tenant_id", "") or "default-tenant")
         subj = str(getattr(principal, "subject", "") or "anonymous")
-        key = f"{tenant}\x00{subj}"
+        key = repr((tenant, subj, sorted(principal.roles), sorted(principal.scopes)))
         with tenant_lock:
             if key in copilot_sessions:
                 copilot_sessions.move_to_end(key)
@@ -302,11 +303,12 @@ def create_app() -> FastAPI:
     ) -> TokenResponse:
         # Require valid API key (header or body) or existing admin Bearer JWT before minting any token.
         authenticated = False
-        auth_via_api_key = False
         caller: Principal | None = None
         if verify_api_key(x_api_key) or verify_api_key(req.api_key):
             authenticated = True
-            auth_via_api_key = True
+            caller = Principal(
+                subject="api_key_principal", roles=["admin"], tenant_id=settings.default_tenant_id,
+            )
         elif authorization and authorization.lower().startswith("bearer "):
             try:
                 candidate_caller = jwt_manager.verify_token(authorization.split(None, 1)[1])
@@ -328,7 +330,7 @@ def create_app() -> FastAPI:
                 detail=f"Unknown role '{req.role}'. Valid roles: {sorted(RBAC_ROLE_PERMISSIONS.keys())}",
             )
         # Enforce P1-12 tenant isolation & prevent CWE-269 privilege escalation for tenant-scoped admins
-        if not auth_via_api_key and caller is not None and "platform_admin" not in set(caller.roles):
+        if caller is not None and "platform_admin" not in set(caller.roles):
             if req.role == "platform_admin":
                 raise HTTPException(
                     status_code=403,
@@ -599,7 +601,7 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/copilot/chat", tags=["Copilot"])
     def copilot_chat(
         req: CopilotChatRequest,
-        _principal: Principal = Depends(require_permission("data:read")),
+        _principal: Principal = Depends(require_permission("copilot:use")),
     ) -> dict[str, Any]:
         if req.records:
             authorize_principal(_principal, "data:write")
@@ -608,7 +610,7 @@ def create_app() -> FastAPI:
             if req.records:
                 cop_agent.load_dataframe(pd.DataFrame(req.records), name="api_chat_dataset")
             cop_agent.provider = str(req.provider or "local").lower()
-            resp = cop_agent.chat(req.message)
+            resp = chat_for_principal(cop_agent, req.message, _principal)
         return to_json_object(resp.model_dump())
 
     @app.post("/api/v1/pipelines/execute", tags=["Pipelines"])

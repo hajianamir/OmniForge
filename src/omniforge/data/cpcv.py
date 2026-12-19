@@ -31,17 +31,28 @@ def iter_cpcv_splits(
             raise EvaluationError(f"eval_times length ({len(eval_times)}) must match X length ({n}).")
         ev_ser = pd.Series(eval_times)
         if pd.api.types.is_datetime64_any_dtype(ev_ser):
-            t1_num = ev_ser.astype("int64").to_numpy(dtype=float)
-            if isinstance(X, pd.DataFrame) and isinstance(X.index, pd.DatetimeIndex):
-                t0_num = X.index.asi8.astype(float)
-            else:
-                t0_num = t1_num.copy()
+            if not isinstance(X, pd.DataFrame) or not isinstance(X.index, pd.DatetimeIndex):
+                raise EvaluationError("Datetime eval_times require a DatetimeIndex recording interval starts.")
+            if ev_ser.isna().any() or X.index.hasnans:
+                raise EvaluationError("CPCV interval timestamps must not contain NaT.")
+            try:
+                t1_num = pd.DatetimeIndex(ev_ser).as_unit("ns").asi8
+                t0_num = X.index.as_unit("ns").asi8
+            except (ValueError, OverflowError) as exc:
+                raise EvaluationError("CPCV timestamps must be representable at nanosecond resolution.") from exc
+            if (X.index.tz is None) != (pd.DatetimeIndex(ev_ser).tz is None):
+                raise EvaluationError("CPCV interval starts and ends must have consistent timezone awareness.")
         else:
             t1_num = np.asarray(ev_ser, dtype=float)
             if isinstance(X, pd.DataFrame) and pd.api.types.is_numeric_dtype(X.index.dtype):
                 t0_num = np.asarray(X.index, dtype=float)
             else:
                 t0_num = np.arange(n, dtype=float)
+
+        if not np.isfinite(t0_num).all() or not np.isfinite(t1_num).all():
+            raise EvaluationError("CPCV interval endpoints must be finite.")
+        if np.any(t1_num < t0_num):
+            raise EvaluationError("CPCV interval ends must not precede their starts.")
 
     all_indices = np.arange(n, dtype=int)
     for test_combo in combinations(range(n_splits), n_test_groups):
@@ -56,8 +67,8 @@ def iter_cpcv_splits(
             keep_mask[max(0, b_start - purge_gap) : b_start] = False
             keep_mask[b_end + 1 : min(n, b_end + 1 + post_buffer)] = False
             if t0_num is not None and t1_num is not None:
-                test_t0 = float(np.min(t0_num[blk]))
-                test_t1 = float(np.max(t1_num[blk]))
+                test_t0 = np.min(t0_num[blk])
+                test_t1 = np.max(t1_num[blk])
                 # Overlap condition: [t0_i, t1_i] intersects [test_t0, test_t1] <=> t0_i <= test_t1 and t1_i >= test_t0
                 overlap = (t0_num <= test_t1) & (t1_num >= test_t0)
                 keep_mask[overlap] = False
