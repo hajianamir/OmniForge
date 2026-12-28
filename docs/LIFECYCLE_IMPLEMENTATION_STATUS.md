@@ -1,0 +1,25 @@
+# Lifecycle implementation status
+
+## Available SDK foundations
+
+`omniforge.mlops.evidence` provides immutable version-1 evidence envelopes and SQLite storage. The signature binds tenant, subjects, evidence type, version, timestamp and artifact digest. Reads verify the artifact and envelope. Transactional idempotency keys reject conflicting retries within a tenant. The store requires a trusted caller to select the tenant and signing key.
+
+`omniforge.mlops.lifecycle_contracts` provides feature contracts, metric thresholds, monitoring contracts and monitoring windows. `record_monitoring_window` persists the measurement and contract together. A sample or duration shortfall produces insufficient evidence. Only a healthy individual window is marked eligible for automatic approval. Registry promotion enforcement remains pending. Callers currently supply the window metrics and the label delay is declared but has no arrival tracker yet.
+
+`omniforge.features.contract_validation` checks types, constraints, completeness and freshness. It measures value skew separately from definition mismatches. `record_feature_validation` stores signed checks with input fingerprints so changed values conflict with a reused batch key. It uses the supplied evaluation instant as the evidence timestamp. Callers must preserve that instant on retries.
+
+## Remaining agreed work
+
+- Connect contracts to persistent feature definitions and recoverable materialization jobs.
+- Implement delayed-label arrivals and declarative multi-metric evidence requirements.
+- Enforce evidence freshness, subject identity and approvals in registry transitions.
+- Add runtime policy overlays and reproducible governance exports.
+- Integrate LLM evaluation, feedback, tenant-keyed identifiers and paired regression gates.
+- Integrate honest uplift evaluation and policy evidence with Split Lock.
+- Integrate synthetic-data utility, disclosure evidence, origin tracking and mechanism-appropriate privacy accounting.
+- Add migration fixtures, cleaning golden datasets and API compatibility gates.
+- Complete end-to-end Studio integration and whole-suite functional and performance validation.
+
+These additions are SDK foundations. They have no new REST routes or Studio controls yet. Version 1 accepts its declared schema and rejects unsupported versions. A migration implementation will be required when a successor schema is introduced.
+
+Basic sequential privacy composition remains valid and conservative. Tighter RDP or zCDP accounting requires a valid bound for each participating mechanism.
