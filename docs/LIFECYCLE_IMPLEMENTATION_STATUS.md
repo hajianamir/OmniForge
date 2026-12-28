@@ -10,7 +10,7 @@
 
 ## Remaining agreed work
 
-- Connect contracts to persistent feature definitions and recoverable materialization jobs.
+- Extend immutable snapshot materialization to incremental per-entity event replay and production publication controls.
 - Implement delayed-label arrivals and declarative multi-metric evidence requirements.
 - Enforce evidence freshness, subject identity and approvals in registry transitions.
 - Add runtime policy overlays and reproducible governance exports.
@@ -23,3 +23,9 @@
 These additions are SDK foundations. They have no new REST routes or Studio controls yet. Version 1 accepts its declared schema and rejects unsupported versions. A migration implementation will be required when a successor schema is introduced.
 
 Basic sequential privacy composition remains valid and conservative. Tighter RDP or zCDP accounting requires a valid bound for each participating mechanism.
+
+## Feature snapshot integration
+
+`FeatureMaterializer` validates a complete feature view against its contracts, records signed intent, and publishes offline and online data through `LocalFeatureStore`. Storage is scoped by tenant and immutable view version. A retry supplies the same input and evaluation instant. Changed content under the same view version is rejected. Signed completion evidence is written after successful materialization. Failed publication can be retried from its intent.
+
+This first integration uses whole snapshots. Incremental event replay, background job scheduling, a reader publication barrier and REST/Studio controls remain pending. Callers obtain the feature store after successful completion. The integration test exercises an online-write interruption, retry, historical and online retrieval, and changed-input rejection. Twelve lifecycle tests, full Ruff and full mypy checks passed.
