@@ -39,3 +39,20 @@ def test_bound_monitoring_survives_reopening_and_blocks_promotion(tmp_path):
     evidence = record_monitoring_window(store, contract, window, idempotency_key="window:1")
     registry.bind_monitoring("example", 1, manifest=manifest, evidence_store=store, evidence_ids={"psi": evidence.evidence_id})
     assert registry.transition_stage("example", 1, ModelStage.PRODUCTION).stage == ModelStage.PRODUCTION
+
+
+def test_required_monitoring_prevents_direct_registration_promotion_and_rollback(tmp_path):
+    registry = ModelRegistry.for_tenant("one", tmp_path)
+    registry.require_monitoring("example")
+    registry.require_monitoring("example")
+    registry = ModelRegistry.for_tenant("one", tmp_path)
+    model = DecisionTreeRegressor().fit(np.arange(10).reshape(-1, 1), np.arange(10))
+    with pytest.raises(MLOpsError, match="staging"):
+        registry.register_model(model, "example", stage=ModelStage.PRODUCTION)
+    assert registry.list_versions("example") == []
+    registry.register_model(model, "example", stage=ModelStage.STAGING)
+    with pytest.raises(MLOpsError, match="bound monitoring"):
+        registry.transition_stage("example", 1, ModelStage.PRODUCTION)
+    with pytest.raises(MLOpsError, match="bound monitoring"):
+        registry.rollback_production("example", target_version=1)
+    assert registry.get_version("example", 1).stage == ModelStage.STAGING

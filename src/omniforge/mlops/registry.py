@@ -181,6 +181,8 @@ class ModelRegistry:
                 model_name TEXT NOT NULL, version INTEGER NOT NULL, tenant_id TEXT NOT NULL,
                 checksum TEXT NOT NULL, evidence_path TEXT NOT NULL, manifest TEXT NOT NULL,
                 evidence_ids TEXT NOT NULL, PRIMARY KEY (model_name, version))""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS monitoring_requirements_v1 (
+                model_name TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, required_at TEXT NOT NULL)""")
             migrations = [
                 ("owner", "TEXT NOT NULL DEFAULT ''"),
                 ("intended_use", "TEXT NOT NULL DEFAULT ''"),
@@ -195,15 +197,41 @@ class ModelRegistry:
                     conn.execute(f"ALTER TABLE model_versions ADD COLUMN {col_name} {col_ddl}")
             conn.commit()
 
+    def require_monitoring(self, model_name: str, *, principal: Principal | None = None) -> None:
+        """Persist monitoring requirements for all subsequent promotions of a model."""
+        from omniforge.core.security import AccessController
+
+        self._check_principal(principal)
+        if principal is not None:
+            AccessController().authorize(principal, "model:promote")
+        if self._tenant_id is None or not _SAFE_MODEL_NAME_RE.fullmatch(model_name) or ".." in model_name:
+            raise MLOpsError("Monitoring policy requires a valid model name and tenant-scoped registry.")
+        with _sqlite_conn(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            active = conn.execute(
+                f"SELECT {self._SELECT_COLS} FROM model_versions WHERE model_name=? AND stage=?",
+                (model_name, ModelStage.PRODUCTION.value),
+            ).fetchall()
+            for row in active:
+                version = self._row_to_model(row)
+                if not conn.execute("SELECT 1 FROM monitoring_bindings_v1 WHERE model_name=? AND version=?", (model_name, version.version)).fetchone():
+                    raise MLOpsError("Stage the active version and bind monitoring before enabling this policy.")
+                self._enforce_monitoring(conn, version)
+            conn.execute("INSERT OR IGNORE INTO monitoring_requirements_v1 VALUES (?, ?, ?)",
+                         (model_name, self._tenant_id, datetime.now(UTC).isoformat()))
+
     def bind_monitoring(
         self, model_name: str, version: int, *, manifest: Any, evidence_store: Any,
         evidence_ids: dict[str, str], principal: Principal | None = None,
     ) -> None:
         """Bind a persisted monitoring requirement to a registered artifact before promotion."""
+        from omniforge.core.security import AccessController
         from omniforge.mlops.evidence import EvidenceStore
         from omniforge.mlops.monitoring_gate import MonitoringManifest
 
         self._check_principal(principal)
+        if principal is not None:
+            AccessController().authorize(principal, "model:promote")
         if not isinstance(manifest, MonitoringManifest) or not isinstance(evidence_store, EvidenceStore):
             raise MLOpsError("Supply a monitoring manifest and evidence store.")
         if self._tenant_id != evidence_store.tenant_id or manifest.contract.tenant_id != self._tenant_id:
@@ -230,6 +258,8 @@ class ModelRegistry:
 
         binding = conn.execute("SELECT tenant_id, checksum, evidence_path, manifest, evidence_ids FROM monitoring_bindings_v1 WHERE model_name=? AND version=?", (record.model_name, record.version)).fetchone()
         if binding is None:
+            if conn.execute("SELECT 1 FROM monitoring_requirements_v1 WHERE model_name=?", (record.model_name,)).fetchone():
+                raise MLOpsError("Production promotion requires a bound monitoring manifest.")
             return
         tenant, checksum, path, manifest, evidence_ids = binding
         if self._tenant_id != tenant or checksum != record.checksum_sha256:
@@ -407,6 +437,8 @@ class ModelRegistry:
 
             eff_tags = dict(tags or {})
             if stage == ModelStage.PRODUCTION:
+                if conn.execute("SELECT 1 FROM monitoring_requirements_v1 WHERE model_name=?", (model_name,)).fetchone():
+                    raise MLOpsError("Register this model in staging, bind monitoring evidence, then promote it.")
                 eff_tags = self._enforce_fairness_gate(
                     model_name=model_name,
                     version=next_ver,

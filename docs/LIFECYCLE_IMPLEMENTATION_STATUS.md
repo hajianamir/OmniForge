@@ -41,3 +41,9 @@ This first integration uses whole snapshots. Incremental event replay, backgroun
 Tenant-scoped registries now support `bind_monitoring` for registered non-production versions. The model identifier in the contract is `model_name:version`. The binding persists the manifest, artifact checksum, evidence database location and selected evidence IDs. A bound manifest is immutable and its evidence IDs may be refreshed before promotion. Evidence must use the configured default artifact signer so a reopened registry can verify it.
 
 Stage transitions to production and rollback targets enforce the persisted requirement inside their registry transaction and retain existing fairness checks. Existing versions acquire this requirement when explicitly bound. Direct production registration and unbound versions retain their existing behavior, so platform-wide mandatory monitoring policy remains pending. Eleven lifecycle and integration tests plus fourteen existing registry tests passed, along with Ruff and mypy.
+
+## Model-wide monitoring policy
+
+`ModelRegistry.require_monitoring(model_name)` now persists a requirement for all versions of a model in a tenant-scoped registry. It is idempotent and survives registry reopening. A model covered by this policy must be registered outside production, have its monitoring manifest bound, and satisfy that manifest before promotion or rollback. Failed checks preserve the existing registry stages. Enabling a policy for an already active model requires its current production version to satisfy a bound manifest. Principal-backed policy and binding changes require `model:promote` permission. The SDK exposes no policy-removal operation yet.
+
+This closes the direct-registration bypass for models explicitly enrolled in monitoring policy. Organization-level defaults, UI/API configuration and automatic incident response remain pending. Seventeen registry and monitoring regression tests passed with Ruff and mypy.
