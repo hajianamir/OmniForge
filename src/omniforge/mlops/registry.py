@@ -177,6 +177,10 @@ class ModelRegistry:
             existing_cols = {
                 str(r[1]) for r in conn.execute("PRAGMA table_info(model_versions)").fetchall()
             }
+            conn.execute("""CREATE TABLE IF NOT EXISTS monitoring_bindings_v1 (
+                model_name TEXT NOT NULL, version INTEGER NOT NULL, tenant_id TEXT NOT NULL,
+                checksum TEXT NOT NULL, evidence_path TEXT NOT NULL, manifest TEXT NOT NULL,
+                evidence_ids TEXT NOT NULL, PRIMARY KEY (model_name, version))""")
             migrations = [
                 ("owner", "TEXT NOT NULL DEFAULT ''"),
                 ("intended_use", "TEXT NOT NULL DEFAULT ''"),
@@ -190,6 +194,53 @@ class ModelRegistry:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE model_versions ADD COLUMN {col_name} {col_ddl}")
             conn.commit()
+
+    def bind_monitoring(
+        self, model_name: str, version: int, *, manifest: Any, evidence_store: Any,
+        evidence_ids: dict[str, str], principal: Principal | None = None,
+    ) -> None:
+        """Bind a persisted monitoring requirement to a registered artifact before promotion."""
+        from omniforge.mlops.evidence import EvidenceStore
+        from omniforge.mlops.monitoring_gate import MonitoringManifest
+
+        self._check_principal(principal)
+        if not isinstance(manifest, MonitoringManifest) or not isinstance(evidence_store, EvidenceStore):
+            raise MLOpsError("Supply a monitoring manifest and evidence store.")
+        if self._tenant_id != evidence_store.tenant_id or manifest.contract.tenant_id != self._tenant_id:
+            raise MLOpsError("Monitoring bindings require a tenant-scoped registry and matching evidence.")
+        if manifest.contract.model_version != f"{model_name}:{version}":
+            raise MLOpsError("Monitoring contract does not identify this registry version.")
+        with _sqlite_conn(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT checksum_sha256, stage FROM model_versions WHERE model_name=? AND version=?", (model_name, version)).fetchone()
+            if current is None or current[1] == ModelStage.PRODUCTION.value:
+                raise MLOpsError("Bind monitoring to an existing non-production model version.")
+            previous = conn.execute("SELECT manifest FROM monitoring_bindings_v1 WHERE model_name=? AND version=?", (model_name, version)).fetchone()
+            encoded = manifest.model_dump_json()
+            if previous and previous[0] != encoded:
+                raise MLOpsError("A bound monitoring contract cannot be replaced for this version.")
+            conn.execute("""INSERT INTO monitoring_bindings_v1 VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(model_name, version) DO UPDATE SET evidence_ids=excluded.evidence_ids""",
+                (model_name, version, self._tenant_id, current[0], str(evidence_store.path.resolve()), encoded, json.dumps(evidence_ids)))
+
+    def _enforce_monitoring(self, conn: sqlite3.Connection, record: RegisteredModelVersion) -> None:
+        from omniforge.core.security import ArtifactSigner
+        from omniforge.mlops.evidence import EvidenceStore
+        from omniforge.mlops.monitoring_gate import MonitoringManifest, evaluate_monitoring_gate
+
+        binding = conn.execute("SELECT tenant_id, checksum, evidence_path, manifest, evidence_ids FROM monitoring_bindings_v1 WHERE model_name=? AND version=?", (record.model_name, record.version)).fetchone()
+        if binding is None:
+            return
+        tenant, checksum, path, manifest, evidence_ids = binding
+        if self._tenant_id != tenant or checksum != record.checksum_sha256:
+            raise MLOpsError("Monitoring binding does not match the model artifact or tenant.")
+        with Path(record.artifact_path).open("rb") as artifact:
+            if hashlib.file_digest(artifact, "sha256").hexdigest() != checksum:
+                raise MLOpsError("Model artifact changed after monitoring was bound.")
+        store = EvidenceStore(Path(path), tenant_id=tenant, signer=ArtifactSigner())
+        result = evaluate_monitoring_gate(store, MonitoringManifest.model_validate_json(manifest), json.loads(evidence_ids), as_of=datetime.now(UTC))
+        if not result["eligible"]:
+            raise MLOpsError("Production promotion blocked by monitoring evidence requirements.", context={"metrics": result["metrics"]})
 
     def import_legacy_registry(self, legacy_db: Path) -> None:
         """Import a retired registry into this store while retaining model version identities."""
@@ -489,6 +540,7 @@ class ModelRegistry:
 
             eff_tags = dict(current.tags)
             if target_stage == ModelStage.PRODUCTION:
+                self._enforce_monitoring(conn, current)
                 evidence_bound = self._verify_version_evidence(current)
                 eff_tags = self._enforce_fairness_gate(
                     model_name=model_name,
@@ -595,6 +647,7 @@ class ModelRegistry:
                 )
 
             now = datetime.now(UTC).isoformat()
+            self._enforce_monitoring(conn, candidate)
             cand_tags = self._enforce_fairness_gate(
                 model_name=model_name,
                 version=candidate.version,
