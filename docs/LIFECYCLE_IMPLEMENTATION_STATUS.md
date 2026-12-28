@@ -11,7 +11,7 @@
 ## Remaining agreed work
 
 - Extend immutable snapshot materialization to incremental per-entity event replay and production publication controls.
-- Implement delayed-label arrivals and declarative multi-metric evidence requirements.
+- Connect delayed-label arrival tracking and monitoring manifests to inference ingestion and registry promotion.
 - Enforce evidence freshness, subject identity and approvals in registry transitions.
 - Add runtime policy overlays and reproducible governance exports.
 - Integrate LLM evaluation, feedback, tenant-keyed identifiers and paired regression gates.
@@ -29,3 +29,9 @@ Basic sequential privacy composition remains valid and conservative. Tighter RDP
 `FeatureMaterializer` validates a complete feature view against its contracts, records signed intent, and publishes offline and online data through `LocalFeatureStore`. Storage is scoped by tenant and immutable view version. A retry supplies the same input and evaluation instant. Changed content under the same view version is rejected. Signed completion evidence is written after successful materialization. Failed publication can be retried from its intent.
 
 This first integration uses whole snapshots. Incremental event replay, background job scheduling, a reader publication barrier and REST/Studio controls remain pending. Callers obtain the feature store after successful completion. The integration test exercises an online-write interruption, retry, historical and online retrieval, and changed-input rejection. Twelve lifecycle tests, full Ruff and full mypy checks passed.
+
+## Label arrivals and monitoring manifests
+
+`LabelArrivalTracker` persists expected deadlines and actual arrival times per tenant, model and prediction. Repeated identical registrations succeed and conflicting retries fail. Reports account for pending, overdue, arrived and late labels as of an explicit evaluation time and persist signed evidence. Outcome values are held by the existing modeling systems. Callers supply trusted arrival timestamps.
+
+`MonitoringManifest` specifies a monitoring contract and evidence freshness limit. `evaluate_monitoring_gate` requires every declared metric, verifies signed artifacts and model identity, matches the entire expected contract, and recomputes threshold decisions from measurements. Missing, future, stale, insufficient, warning and unhealthy evidence prevents eligibility. This SDK gate still requires integration with registry promotion and deployed inference ingestion. Fourteen combined lifecycle tests cover these additions and the previous feature and evidence paths.
