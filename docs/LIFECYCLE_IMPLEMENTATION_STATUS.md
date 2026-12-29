@@ -61,3 +61,11 @@ The REST additions expose configuration only. Automated evidence ingestion and S
 `content_identifier` provides tenant- and purpose-separated HMAC identifiers for prompts, responses, raters and evaluation cases. Evaluation evidence retains these identifiers and binary outcomes while excluding raw identifiers and diagnostic text. The production evaluator must still bind a trusted dataset manifest and collect provider usage. Dataset curation, human feedback, toxicity evaluation and cost dashboards remain pending.
 
 The new regression/evidence tests passed three checks, including the exact 1/1,024 discordance probability and tenant separation. All 87 existing Copilot operations tests passed. Ruff and mypy passed across 271 source files.
+
+## Evaluation datasets and feedback
+
+`EvaluationDataset` and `EvaluationExample` define versioned cases, prompts, reference answers or rubrics, grounding references and train/validation/test splits. Registration persists a signed manifest containing tenant-keyed content identifiers. Source prompts and references remain in the caller's protected dataset store. Exact repeated prompts and duplicate case IDs are rejected. Semantic duplicate detection remains pending.
+
+`evaluate_registered_dataset` requires reports to contain exactly the registered test-case identities and links regression evidence to the manifest's evidence ID. The caller remains responsible for executing those prompts against the named model versions. Grounding availability is declared in the manifest, with missing grounding marked not applicable.
+
+Human feedback references an existing evaluation record, uses a tenant-keyed rater identifier and redacts text through the existing PII detector. Pattern-based redaction cannot guarantee removal of all sensitive information. Automated production feedback ingestion, annotation review controls, protected raw dataset storage and a Studio interface remain pending. Ninety-one relevant tests, Ruff and mypy passed.
