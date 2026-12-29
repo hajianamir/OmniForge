@@ -122,6 +122,7 @@ router = APIRouter(
 )
 
 _SHARED_REGISTRY = ModelRegistry()
+_SHARED_REGISTRY._tenant_id = "default-tenant"
 _SHARED_TRACKER = ExperimentTracker()
 _TENANT_STORES_LOCK = threading.RLock()
 _TENANT_REGISTRIES: OrderedDict[str, ModelRegistry] = OrderedDict()

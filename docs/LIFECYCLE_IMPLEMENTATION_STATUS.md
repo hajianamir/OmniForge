@@ -47,3 +47,9 @@ Stage transitions to production and rollback targets enforce the persisted requi
 `ModelRegistry.require_monitoring(model_name)` now persists a requirement for all versions of a model in a tenant-scoped registry. It is idempotent and survives registry reopening. A model covered by this policy must be registered outside production, have its monitoring manifest bound, and satisfy that manifest before promotion or rollback. Failed checks preserve the existing registry stages. Enabling a policy for an already active model requires its current production version to satisfy a bound manifest. Principal-backed policy and binding changes require `model:promote` permission. The SDK exposes no policy-removal operation yet.
 
 This closes the direct-registration bypass for models explicitly enrolled in monitoring policy. Organization-level defaults, UI/API configuration and automatic incident response remain pending. Seventeen registry and monitoring regression tests passed with Ruff and mypy.
+
+## Registry REST configuration
+
+The API now exposes `POST /api/v1/registry/{model_name}/monitoring/require` and `POST /api/v1/registry/{model_name}/v{version}/monitoring`. Both require `model:promote`. Binding accepts a manifest and evidence IDs. The evidence database is fixed to `lifecycle_evidence.db` beside the tenant's registry. Trusted evidence producers must publish their signed records there before binding through REST. Client-supplied filesystem paths are excluded from the request schema. The shared default-tenant registry is explicitly bound to that tenant.
+
+The REST additions expose configuration only. Automated evidence ingestion and Studio controls remain pending. API authorization and tenant-isolation tests and existing registry regressions passed, alongside Ruff and mypy.

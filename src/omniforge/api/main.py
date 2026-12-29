@@ -179,6 +179,9 @@ def create_app() -> FastAPI:
     from omniforge.api.workbench import router as workbench_router
 
     app.include_router(workbench_router)
+    from omniforge.api.lifecycle import router as lifecycle_router
+
+    app.include_router(lifecycle_router)
 
     tenant_lock = threading.RLock()
     tenant_mlops: OrderedDict[str, tuple[ModelRegistry, ModelServingEngine]] = OrderedDict()
