@@ -53,3 +53,11 @@ This closes the direct-registration bypass for models explicitly enrolled in mon
 The API now exposes `POST /api/v1/registry/{model_name}/monitoring/require` and `POST /api/v1/registry/{model_name}/v{version}/monitoring`. Both require `model:promote`. Binding accepts a manifest and evidence IDs. The evidence database is fixed to `lifecycle_evidence.db` beside the tenant's registry. Trusted evidence producers must publish their signed records there before binding through REST. Client-supplied filesystem paths are excluded from the request schema. The shared default-tenant registry is explicitly bound to that tenant.
 
 The REST additions expose configuration only. Automated evidence ingestion and Studio controls remain pending. API authorization and tenant-isolation tests and existing registry regressions passed, alongside Ruff and mypy.
+
+## Copilot paired evaluation evidence
+
+`record_paired_evaluation` consumes the existing Copilot `EvalReport` objects and aligns results by unique case identifier. It records exact one-sided McNemar evidence for binary pass-rate regression, with explicit dataset/model versions, minimum cohort size and signed persistence. Missing or duplicate case identities are rejected. The method assumes independent evaluation cases and a predeclared comparison. Multiple comparisons and clustered cases need additional statistical policies. Failure to detect regression does not establish equivalence or noninferiority.
+
+`content_identifier` provides tenant- and purpose-separated HMAC identifiers for prompts, responses, raters and evaluation cases. Evaluation evidence retains these identifiers and binary outcomes while excluding raw identifiers and diagnostic text. The production evaluator must still bind a trusted dataset manifest and collect provider usage. Dataset curation, human feedback, toxicity evaluation and cost dashboards remain pending.
+
+The new regression/evidence tests passed three checks, including the exact 1/1,024 discordance probability and tenant separation. All 87 existing Copilot operations tests passed. Ruff and mypy passed across 271 source files.
