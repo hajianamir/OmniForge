@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Self
 
 from pydantic import AwareDatetime, model_validator
+from pydantic_core import PydanticCustomError
 
 from omniforge.core.exceptions import MLOpsError
 from omniforge.data.feature_store import _sqlite_conn
@@ -24,7 +25,7 @@ class LabelExpectation(ContractModel):
     @model_validator(mode="after")
     def ordered_times(self) -> Self:
         if self.expected_at < self.predicted_at:
-            raise ValueError("Label deadline must follow prediction time.")
+            raise PydanticCustomError("unordered_label_times", "Label deadline must follow prediction time.")
         return self
 
 

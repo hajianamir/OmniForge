@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Annotated, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic_core import PydanticCustomError
 
 from omniforge.mlops.evidence import EvidenceRecord, EvidenceStore
 
@@ -35,9 +36,9 @@ class FeatureContract(ContractModel):
     @model_validator(mode="after")
     def valid_constraints(self) -> Self:
         if self.allowed_range and self.allowed_range[0] > self.allowed_range[1]:
-            raise ValueError("Feature range must be ordered.")
+            raise PydanticCustomError("unordered_feature_range", "Feature range must be ordered.")
         if self.allowed_categories is not None and not self.allowed_categories:
-            raise ValueError("Declared categories must contain at least one value.")
+            raise PydanticCustomError("empty_categories", "Declared categories must contain at least one value.")
         return self
 
 
@@ -52,7 +53,7 @@ class MetricThreshold(ContractModel):
         if (self.direction == "above" and self.warning > self.blocking) or (
             self.direction == "below" and self.warning < self.blocking
         ):
-            raise ValueError("Blocking threshold must be at least as severe as warning threshold.")
+            raise PydanticCustomError("unordered_thresholds", "Blocking threshold must be at least as severe as warning threshold.")
         return self
 
 
@@ -70,7 +71,7 @@ class MonitoringContract(ContractModel):
     def unique_metrics(self) -> Self:
         names = [threshold.metric for threshold in self.thresholds]
         if len(set(names)) != len(names):
-            raise ValueError("Metric thresholds must be unique.")
+            raise PydanticCustomError("duplicate_metrics", "Metric thresholds must be unique.")
         return self
 
 
@@ -84,7 +85,7 @@ class MonitoringWindow(ContractModel):
     @model_validator(mode="after")
     def ordered_window(self) -> Self:
         if self.window_end <= self.window_start:
-            raise ValueError("Monitoring window end must follow its start.")
+            raise PydanticCustomError("unordered_window", "Monitoring window end must follow its start.")
         return self
 
 

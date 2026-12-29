@@ -104,6 +104,15 @@ class EvidenceStore:
     def get(self, evidence_id: str) -> EvidenceRecord:
         return self.read(evidence_id)[0]
 
+    def find_by_key(self, idempotency_key: str) -> tuple[EvidenceRecord, bytes] | None:
+        """Retrieve a verified checkpoint within this tenant's idempotency namespace."""
+        with _sqlite_conn(self.path) as connection:
+            row = connection.execute(
+                "SELECT evidence_id FROM evidence_v1 WHERE tenant_id=? AND idempotency_key=?",
+                (self.tenant_id, idempotency_key),
+            ).fetchone()
+        return None if row is None else self.read(row[0])
+
     def read(self, evidence_id: str) -> tuple[EvidenceRecord, bytes]:
         """Return verified evidence and the exact artifact used to produce it."""
         with _sqlite_conn(self.path) as connection:

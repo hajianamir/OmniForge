@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Literal, Self
 
 from pydantic import Field, model_validator
+from pydantic_core import PydanticCustomError
 
 from omniforge.copilot.copilot_ops import CopilotOpsError, EvalReport
 from omniforge.copilot.regression_evidence import content_identifier, record_paired_evaluation
@@ -31,23 +32,28 @@ class EvaluationDataset(ContractModel):
     @model_validator(mode="after")
     def unique_examples(self) -> Self:
         if len({example.case_id for example in self.examples}) != len(self.examples):
-            raise ValueError("Evaluation case identifiers must be unique across splits.")
+            raise PydanticCustomError("duplicate_case", "Evaluation case identifiers must be unique across splits.")
         if len({example.prompt for example in self.examples}) != len(self.examples):
-            raise ValueError("Repeated prompts require deduplication before assigning evaluation splits.")
+            raise PydanticCustomError("duplicate_prompt", "Repeated prompts require deduplication before assigning evaluation splits.")
         return self
 
 
-def register_evaluation_dataset(store: EvidenceStore, dataset: EvaluationDataset, *, produced_at: datetime) -> EvidenceRecord:
-    """Register identifiers for curated content held in the caller's protected dataset store."""
+def evaluation_dataset_manifest(store: EvidenceStore, dataset: EvaluationDataset) -> dict[str, Any]:
+    """Describe exact curated content without retaining prompts or reference text."""
     def identify(text: str, purpose: str) -> dict[str, Any]:
         return content_identifier(text, tenant_id=store.tenant_id, purpose=purpose, signer=store.signer)
 
-    payload = {"schema_version": 1, "name": dataset.name, "version": dataset.version, "examples": [
+    return {"schema_version": 1, "name": dataset.name, "version": dataset.version, "examples": [
         {"case": identify(example.case_id, "case"), "prompt": identify(example.prompt, "prompt"),
          "reference": identify(example.reference_answer_or_rubric, "response"), "split": example.split,
          "grounding_refs": [identify(ref, "case") for ref in example.source_grounding_refs],
          "citation_check": "available" if example.source_grounding_refs else "not_applicable"}
         for example in dataset.examples]}
+
+
+def register_evaluation_dataset(store: EvidenceStore, dataset: EvaluationDataset, *, produced_at: datetime) -> EvidenceRecord:
+    """Register identifiers for curated content held in the caller's protected dataset store."""
+    payload = evaluation_dataset_manifest(store, dataset)
     artifact = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     identity = json.dumps([dataset.name, dataset.version], separators=(",", ":"))
     record = EvidenceRecord.create(artifact=artifact, tenant_id=store.tenant_id, evidence_type="llm_eval_dataset",

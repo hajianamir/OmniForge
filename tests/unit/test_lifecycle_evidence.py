@@ -24,7 +24,10 @@ def test_concurrent_retries_tenant_isolation_and_tamper_detection(tmp_path):
         results = list(executor.map(lambda _: store.put(record, artifact, idempotency_key="window:1"), range(8)))
     assert results == [record] * 8
     assert store.get(record.evidence_id) == record
+    assert store.find_by_key("window:1") == (record, artifact)
+    assert store.find_by_key("missing") is None
     other = EvidenceStore(path, tenant_id="two", signer=signer)
+    assert other.find_by_key("window:1") is None
     with pytest.raises(MLOpsError, match="unavailable"):
         other.get(record.evidence_id)
     with pytest.raises(MLOpsError, match="verification"):
@@ -39,6 +42,8 @@ def test_concurrent_retries_tenant_isolation_and_tamper_detection(tmp_path):
         connection.execute("UPDATE evidence_v1 SET artifact=?", (b'{}',))
     with pytest.raises(MLOpsError, match="integrity"):
         store.get(record.evidence_id)
+    with pytest.raises(MLOpsError, match="integrity"):
+        store.find_by_key("window:1")
 
 
 def test_envelope_changes_invalidate_signature():
