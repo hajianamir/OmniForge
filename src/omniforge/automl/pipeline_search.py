@@ -57,6 +57,27 @@ from omniforge.models.ensemble import VotingEnsembleModel
 logger = get_logger(__name__)
 
 
+def _execution_details(model: BaseOmniForgeModel) -> dict[str, Any]:
+    """Describe fitted implementations separately from candidate identifiers."""
+    estimator = getattr(model, "_estimator", None)
+    implementation = estimator if estimator is not None else model
+    requested = getattr(model, "algorithm", None)
+    fallback = isinstance(model, ClassicalMLModel) and requested in {"xgboost", "lightgbm", "catboost"} and model.framework != requested
+    details: dict[str, Any] = {
+        "requested_algorithm": requested,
+        "framework": model.framework,
+        "estimator_class": f"{type(implementation).__module__}.{type(implementation).__qualname__}",
+        "used_fallback": fallback,
+        "fallback_reason": f"Optional {requested} package unavailable; fitted {type(implementation).__name__}." if fallback else None,
+    }
+    if isinstance(model, VotingEnsembleModel):
+        details["members"] = [_execution_details(member) for member in model.estimators]
+        details["used_fallback"] = any(member["used_fallback"] for member in details["members"])
+        if details["used_fallback"]:
+            details["fallback_reason"] = "One or more ensemble members used an optional-package fallback; see members."
+    return details
+
+
 @dataclass
 class AutoMLResult:
     """Comprehensive deliverable returned by :class:`AutoMLPipelineSearch`."""
@@ -119,6 +140,10 @@ class AutoMLPipelineSearch:
     ``select_k_features`` applies only to fold-local CV diagnostics for
     supported candidates. Production candidate fits, refits, and predictions
     use the provided predictor columns.
+
+    ``time_budget_seconds`` is a soft scheduling budget measured from entry to
+    ``fit``. In-flight fits are not interrupted; mandatory final refitting and
+    independent evaluation run to completion. It is not an HTTP deadline.
     """
 
     def __init__(
@@ -144,6 +169,8 @@ class AutoMLPipelineSearch:
     ) -> None:
         self.task_type = task_type
         self.time_budget_seconds = float(time_budget_seconds)
+        if not np.isfinite(self.time_budget_seconds) or self.time_budget_seconds <= 0:
+            raise AutoMLError("The AutoML scheduling budget must be finite and positive.")
         self.tune_top_k = max(1, int(tune_top_k))
         self.tune_trials = max(2, int(tune_trials))
         self.enable_ensembling = enable_ensembling
@@ -456,6 +483,7 @@ class AutoMLPipelineSearch:
 
         cv_summary: list[dict[str, Any]] = []
 
+        preparation_done = time.perf_counter()
         with CarbonTracker("automl_pipeline_search") as tracker:
             # 1. Mandatory Strong Baseline Benchmark (strictly fitted on X_tr, evaluated on X_va)
             benchmark = (
@@ -697,7 +725,8 @@ class AutoMLPipelineSearch:
 
             # 4. Automatic Top-3 Voting Ensemble (deep-clone candidates so all_fitted_models stay unmutated)
             fitted_candidates.sort(key=lambda t: t[1], reverse=is_clf)
-            if self.enable_ensembling and len(fitted_candidates) >= 2:
+            if (self.enable_ensembling and len(fitted_candidates) >= 2
+                    and time.perf_counter() - t0 < self.time_budget_seconds):
                 top_models = [copy.deepcopy(m) for _, _, m in fitted_candidates[:3]]
                 ens = VotingEnsembleModel(
                     estimators=top_models, task_type=task, random_seed=self.random_seed, track_carbon=False
@@ -723,6 +752,7 @@ class AutoMLPipelineSearch:
                     suggestions=["Review candidate failures or increase the time, carbon, or inference latency limit."],
                 )
 
+            search_done = time.perf_counter()
             # Freeze selection before reading the independent test partition.
             for cand_name, _, cand_model in fitted_candidates:
                 all_fitted_models[cand_name] = cand_model
@@ -738,6 +768,7 @@ class AutoMLPipelineSearch:
             )
 
             best_model = copy.deepcopy(best_cand_model).fit(X_dev, y_dev)
+            refit_done = time.perf_counter()
             best_predictions = best_model.predict(X_test)
             best_test_score = float(f1_score(y_test, best_predictions, average="weighted", zero_division=0)) if is_clf else float(root_mean_squared_error(y_test, best_predictions))
             test_evidence: BaselineEvidence = {}
@@ -782,6 +813,7 @@ class AutoMLPipelineSearch:
             best_model.metadata_.baseline_comparison = baselines
             best_model.metadata_.metrics[primary_metric] = round(best_test_score, 6)
             best_sklearn_pipeline = Pipeline([("model", _ChampionEstimator(best_model))])
+            evaluation_done = time.perf_counter()
 
             # Extract mathematical equations for baselines, neural networks, and top advanced engines
             from omniforge.evaluation.equations import ModelEquationExtractor
@@ -807,6 +839,8 @@ class AutoMLPipelineSearch:
                 row["input_features"] = len(input_columns)
                 row.setdefault("fit_features", fit_features)
                 row.setdefault("retained_features", None)
+                if model is not None:
+                    row["execution"] = _execution_details(model)
             leaderboard.sort(key=lambda row: row[primary_metric], reverse=is_clf)
             lift = None if best_bl_score is None else (
                 (best_test_score - best_bl_score) if is_clf else (best_bl_score - best_test_score)
@@ -819,7 +853,16 @@ class AutoMLPipelineSearch:
             higher_is_better=is_clf,
         )
 
-        elapsed = round(time.perf_counter() - t0, 4)
+        finished_at = time.perf_counter()
+        elapsed = round(finished_at - t0, 4)
+        timing = {
+            "preparation_seconds": preparation_done - t0,
+            "search_seconds": search_done - preparation_done,
+            "champion_refit_seconds": refit_done - search_done,
+            "holdout_evaluation_seconds": evaluation_done - refit_done,
+            "reporting_seconds": finished_at - evaluation_done,
+            "total_seconds": finished_at - t0,
+        }
         logger.info(
             "automl_completed",
             best_model=best_name,
@@ -853,6 +896,17 @@ class AutoMLPipelineSearch:
                 "split_strategy": split_res.strategy_used,
                 "sklearn_pipeline": best_sklearn_pipeline,
                 "evaluation": {
+                    "timing": timing,
+                    "time_budget": {
+                        "seconds": self.time_budget_seconds,
+                        "mode": "soft_scheduling",
+                        "clock_start": "fit_entry",
+                        "interrupts_inflight_fit": False,
+                        "includes_final_refit_and_evaluation": False,
+                        "scheduling_elapsed_seconds": search_done - t0,
+                        "scheduling_overrun_seconds": max(0.0, search_done - t0 - self.time_budget_seconds),
+                    },
+                    "champion_execution": _execution_details(best_model),
                     "leaderboard_partition": "validation",
                     "best_score_partition": "test",
                     "validation_split_strategy": split_res.strategy_used,

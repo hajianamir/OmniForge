@@ -1255,7 +1255,10 @@ def s01_run_cleaning(req: CleanReq, x_session_id: str | None = Header(default="d
         if any(k != v for k, v in rename_map.items()):
             executed_codes.append("standardize_column_names")
 
-    removed_idx = [idx for idx in df.index if idx not in set(cleaned.index)]
+    # Build membership once: rebuilding it per source row makes audit accounting
+    # quadratic even when cleaning retains every row.
+    retained_indices = set(cleaned.index)
+    removed_idx = [idx for idx in df.index if idx not in retained_indices]
     renamed_non_trivial = {k: v for k, v in rename_map.items() if k != v}
     rep_dict["columns_dropped"] = list(dict.fromkeys([*(rep_dict.get("columns_dropped") or []), *dropped_cols]))
     rep_dict["mode_used"] = mode

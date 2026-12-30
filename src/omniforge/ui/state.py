@@ -1842,7 +1842,8 @@ def recombine_split_frames(train_df: pd.DataFrame, test_df: pd.DataFrame, origin
     """Recombine transformed Train & Test partitions back into their canonical index order."""
     combined = pd.concat([train_df, test_df], axis=0)
     ordered_idx = [i for i in original_index if i in combined.index]
-    extra_idx = [i for i in combined.index if i not in set(ordered_idx)]
+    ordered_members = set(ordered_idx)
+    extra_idx = [i for i in combined.index if i not in ordered_members]
     return combined.loc[ordered_idx + extra_idx]
 
 
