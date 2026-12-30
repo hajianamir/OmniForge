@@ -1,0 +1,110 @@
+{
+  "expression_microbenchmarks": [
+    {
+      "rows": 1000,
+      "implementation": "current_expression",
+      "median_seconds": 0.05416681299902848,
+      "seconds": [
+        0.05359024600329576,
+        0.05416681299902848,
+        0.08523426399915479
+      ]
+    },
+    {
+      "rows": 1000,
+      "implementation": "set_built_once_prototype",
+      "median_seconds": 8.338099723914638e-05,
+      "seconds": [
+        8.782399891060777e-05,
+        8.338099723914638e-05,
+        8.337899998878129e-05
+      ]
+    },
+    {
+      "rows": 4000,
+      "implementation": "current_expression",
+      "median_seconds": 1.0004215580011078,
+      "seconds": [
+        0.9496703899967542,
+        1.0004215580011078,
+        1.033890128001076
+      ]
+    },
+    {
+      "rows": 4000,
+      "implementation": "set_built_once_prototype",
+      "median_seconds": 0.00044545999844558537,
+      "seconds": [
+        0.00044545999844558537,
+        0.000743986001907615,
+        0.00035172100251656957
+      ]
+    },
+    {
+      "rows": 10000,
+      "implementation": "current_expression",
+      "median_seconds": 7.167117925997445,
+      "seconds": [
+        6.521737721999671,
+        7.167117925997445,
+        7.4675088499971025
+      ]
+    },
+    {
+      "rows": 10000,
+      "implementation": "set_built_once_prototype",
+      "median_seconds": 0.002917458001320483,
+      "seconds": [
+        0.002917458001320483,
+        0.002980002002004767,
+        0.0020234830008121207
+      ]
+    }
+  ],
+  "equivalence_cases": 4,
+  "flight_rows": 336776,
+  "linear_prototype_seconds": 0.32245729400165146,
+  "sdk_cleaner_seconds": 5.07568626200009,
+  "sdk_rows_out": 336776,
+  "missing_before": 46595,
+  "missing_after": 0,
+  "numeric_imputation_checks": [
+    {
+      "column": "dep_time",
+      "imputed_rows": 8255,
+      "expected_median": 1401.0,
+      "maximum_difference": 0.0,
+      "passed": true
+    },
+    {
+      "column": "dep_delay",
+      "imputed_rows": 8255,
+      "expected_median": -2.0,
+      "maximum_difference": 0.0,
+      "passed": true
+    },
+    {
+      "column": "arr_time",
+      "imputed_rows": 8713,
+      "expected_median": 1535.0,
+      "maximum_difference": 0.0,
+      "passed": true
+    },
+    {
+      "column": "arr_delay",
+      "imputed_rows": 9430,
+      "expected_median": -5.0,
+      "maximum_difference": 0.0,
+      "passed": true
+    },
+    {
+      "column": "air_time",
+      "imputed_rows": 9430,
+      "expected_median": 129.0,
+      "maximum_difference": 0.0,
+      "passed": true
+    }
+  ],
+  "report_rows_after": 336776,
+  "scope": "isolated expression and SDK timings; application endpoint remains unchanged"
+}

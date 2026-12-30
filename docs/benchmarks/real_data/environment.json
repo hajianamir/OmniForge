@@ -1,0 +1,29 @@
+{
+  "python": "3.12.14",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "cpu_quota": "400000 100000",
+  "memory_limit_bytes": 34359738368,
+  "application_revision": "4028d79",
+  "packages": {
+    "numpy": "2.5.5",
+    "pandas": "3.1.2",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.9.1",
+    "fastapi": "0.165.2",
+    "xgboost": null,
+    "lightgbm": null,
+    "psutil": "7.2.2",
+    "matplotlib": "3.11.2",
+    "torch": null
+  },
+  "saved_model_backend_provenance": {
+    "diamonds-10000-r1": {
+      "framework": "scikit-learn(hgb_fallback)",
+      "metadata_sha256": "431b18d22ba3734013799968cfde6a1891c662ba943c62663f3b39c5f7b1fbcf"
+    },
+    "diamonds-10000-r2": {
+      "framework": "scikit-learn(hgb_fallback)",
+      "metadata_sha256": "7256283e96f356c6d4cd37698714f51406f31a1452610db10ea5e511df77ed1c"
+    }
+  }
+}

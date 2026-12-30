@@ -1,0 +1,883 @@
+{
+  "runs": [
+    {
+      "run": "diamonds-10000-r1",
+      "workload": "diamonds",
+      "source_sha256": "974c2ce1c1ce245508bd357ca11a7fba2b37813ecf0f1158808a9249ebff67a1",
+      "source_rows": 53940,
+      "selected_rows": 10000,
+      "removed_exact_duplicates": 0,
+      "columns": [
+        "carat",
+        "cut",
+        "color",
+        "clarity",
+        "depth",
+        "table",
+        "price",
+        "x",
+        "y",
+        "z"
+      ],
+      "frame_bytes": 907603,
+      "python": "3.12.14",
+      "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+      "cpu_affinity_count": 5,
+      "threads": 1,
+      "checks": [
+        {
+          "name": "ingestion_row_count",
+          "passed": true,
+          "expected": 10000,
+          "actual": 10000
+        },
+        {
+          "name": "split_passed",
+          "passed": true
+        },
+        {
+          "name": "cleaning_row_count",
+          "passed": true,
+          "expected": 10000,
+          "actual": 10000
+        },
+        {
+          "name": "split_disjoint_and_complete",
+          "passed": true,
+          "train_rows": 8000,
+          "test_rows": 2000
+        },
+        {
+          "name": "cleaning_preserves_complete_observations",
+          "passed": true
+        },
+        {
+          "name": "ridge_closed_form_predictions",
+          "passed": true,
+          "max_abs_difference": 9.822542779147625e-11,
+          "independent_r2": 0.9167797947983571,
+          "reported_score": 0.9168
+        }
+      ],
+      "pearson_reference": 0.9236254912131144,
+      "independent_holdout_metrics": {
+        "n": 2000,
+        "r2": 0.9744572380253024,
+        "rmse": 640.9109983911546,
+        "mae": 319.66636924636987
+      },
+      "workflow_wall_seconds": 65.56878103000008,
+      "completed": true
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "workload": "diamonds",
+      "source_sha256": "974c2ce1c1ce245508bd357ca11a7fba2b37813ecf0f1158808a9249ebff67a1",
+      "source_rows": 53940,
+      "selected_rows": 10000,
+      "removed_exact_duplicates": 0,
+      "cleaning_skipped": false,
+      "columns": [
+        "carat",
+        "cut",
+        "color",
+        "clarity",
+        "depth",
+        "table",
+        "price",
+        "x",
+        "y",
+        "z"
+      ],
+      "frame_bytes": 907603,
+      "python": "3.12.14",
+      "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+      "cpu_affinity_count": 5,
+      "blas_thread_limit": 1,
+      "cpu_quota": "400000 100000",
+      "source_bytes": 2761026,
+      "revision": "4028d791e1e48588898a94f6f5ef2bb87f01fb8f",
+      "checks": [
+        {
+          "name": "ingestion_row_count",
+          "passed": true,
+          "expected": 10000,
+          "actual": 10000
+        },
+        {
+          "name": "split_passed",
+          "passed": true
+        },
+        {
+          "name": "cleaning_row_count",
+          "passed": true,
+          "expected": 10000,
+          "actual": 10000
+        },
+        {
+          "name": "split_disjoint_and_complete",
+          "passed": true,
+          "train_rows": 8000,
+          "test_rows": 2000
+        },
+        {
+          "name": "cleaning_preserves_complete_observations",
+          "passed": true
+        },
+        {
+          "name": "pearson_reference",
+          "passed": true,
+          "expected": 0.9236254912131144,
+          "actual": 0.923625
+        },
+        {
+          "name": "automl_holdout_metric",
+          "passed": true,
+          "expected": 640.9109983911546,
+          "actual": 640.910998,
+          "metric": "rmse"
+        },
+        {
+          "name": "batch_matches_holdout_predictions",
+          "passed": true,
+          "max_abs_difference": 0.0,
+          "rows": 2000
+        },
+        {
+          "name": "ridge_closed_form_predictions",
+          "passed": true,
+          "max_abs_difference": 9.822542779147625e-11,
+          "independent_r2": 0.9167797947983571,
+          "reported_score": 0.9168
+        },
+        {
+          "name": "supervisory_batch_row_count",
+          "passed": true,
+          "expected": 2000,
+          "actual": 2000
+        },
+        {
+          "name": "supervisory_batch_rmse",
+          "passed": true,
+          "expected": 640.9109983911546,
+          "actual": 640.911
+        }
+      ],
+      "pearson_reference": 0.9236254912131144,
+      "independent_holdout_metrics": {
+        "n": 2000,
+        "r2": 0.9744572380253024,
+        "rmse": 640.9109983911546,
+        "mae": 319.66636924636987
+      },
+      "batch_input_rows": 2000,
+      "workflow_wall_seconds": 59.24781260799864,
+      "completed": true
+    },
+    {
+      "run": "diamonds-full-r1",
+      "workload": "diamonds",
+      "source_sha256": "974c2ce1c1ce245508bd357ca11a7fba2b37813ecf0f1158808a9249ebff67a1",
+      "source_rows": 53940,
+      "selected_rows": 53794,
+      "removed_exact_duplicates": 146,
+      "columns": [
+        "carat",
+        "cut",
+        "color",
+        "clarity",
+        "depth",
+        "table",
+        "price",
+        "x",
+        "y",
+        "z"
+      ],
+      "frame_bytes": 4883435,
+      "python": "3.12.14",
+      "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+      "cpu_affinity_count": 5,
+      "blas_thread_limit": 1,
+      "cpu_quota": "400000 100000",
+      "source_bytes": 2761026,
+      "revision": "4028d791e1e48588898a94f6f5ef2bb87f01fb8f",
+      "checks": [
+        {
+          "name": "ingestion_row_count",
+          "passed": true,
+          "expected": 53794,
+          "actual": 53794
+        },
+        {
+          "name": "split_passed",
+          "passed": true
+        },
+        {
+          "name": "cleaning_row_count",
+          "passed": true,
+          "expected": 53794,
+          "actual": 53794
+        },
+        {
+          "name": "split_disjoint_and_complete",
+          "passed": true,
+          "train_rows": 43035,
+          "test_rows": 10759
+        },
+        {
+          "name": "cleaning_preserves_complete_observations",
+          "passed": true
+        },
+        {
+          "name": "pearson_reference",
+          "passed": true,
+          "expected": 0.9215483214030126,
+          "actual": 0.921548
+        },
+        {
+          "name": "automl_holdout_metric",
+          "passed": true,
+          "expected": 515.0470436944433,
+          "actual": 515.047044,
+          "metric": "rmse"
+        },
+        {
+          "name": "ridge_closed_form_predictions",
+          "passed": true,
+          "max_abs_difference": 4.829416866414249e-10,
+          "independent_r2": 0.920271539296822,
+          "reported_score": 0.9203
+        }
+      ],
+      "pearson_reference": 0.9215483214030126,
+      "independent_holdout_metrics": {
+        "n": 10759,
+        "r2": 0.9825959693523978,
+        "rmse": 515.0470436944433,
+        "mae": 264.50492366062315
+      },
+      "workflow_wall_seconds": 395.7889838479996,
+      "completed": true
+    },
+    {
+      "run": "diamonds-full-r2",
+      "workload": "diamonds",
+      "source_sha256": "974c2ce1c1ce245508bd357ca11a7fba2b37813ecf0f1158808a9249ebff67a1",
+      "source_rows": 53940,
+      "selected_rows": 53794,
+      "removed_exact_duplicates": 146,
+      "cleaning_skipped": false,
+      "columns": [
+        "carat",
+        "cut",
+        "color",
+        "clarity",
+        "depth",
+        "table",
+        "price",
+        "x",
+        "y",
+        "z"
+      ],
+      "frame_bytes": 4883435,
+      "python": "3.12.14",
+      "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+      "cpu_affinity_count": 5,
+      "blas_thread_limit": 1,
+      "cpu_quota": "400000 100000",
+      "source_bytes": 2761026,
+      "revision": "4028d791e1e48588898a94f6f5ef2bb87f01fb8f",
+      "checks": [
+        {
+          "name": "ingestion_row_count",
+          "passed": true,
+          "expected": 53794,
+          "actual": 53794
+        },
+        {
+          "name": "split_passed",
+          "passed": true
+        },
+        {
+          "name": "cleaning_row_count",
+          "passed": true,
+          "expected": 53794,
+          "actual": 53794
+        },
+        {
+          "name": "split_disjoint_and_complete",
+          "passed": true,
+          "train_rows": 43035,
+          "test_rows": 10759
+        },
+        {
+          "name": "cleaning_preserves_complete_observations",
+          "passed": true
+        },
+        {
+          "name": "pearson_reference",
+          "passed": true,
+          "expected": 0.9215483214030126,
+          "actual": 0.921548
+        },
+        {
+          "name": "automl_holdout_metric",
+          "passed": true,
+          "expected": 516.3050393685091,
+          "actual": 516.305039,
+          "metric": "rmse"
+        },
+        {
+          "name": "batch_matches_holdout_predictions",
+          "passed": true,
+          "max_abs_difference": 1.8189894035458565e-12,
+          "rows": 10759
+        },
+        {
+          "name": "ridge_closed_form_predictions",
+          "passed": true,
+          "max_abs_difference": 4.829416866414249e-10,
+          "independent_r2": 0.920271539296822,
+          "reported_score": 0.9203
+        },
+        {
+          "name": "supervisory_batch_row_count",
+          "passed": true,
+          "expected": 10759,
+          "actual": 10759
+        },
+        {
+          "name": "supervisory_batch_rmse",
+          "passed": true,
+          "expected": 516.3050393685091,
+          "actual": 516.305
+        }
+      ],
+      "pearson_reference": 0.9215483214030126,
+      "independent_holdout_metrics": {
+        "n": 10759,
+        "r2": 0.98251084728956,
+        "rmse": 516.3050393685091,
+        "mae": 262.03592662455355
+      },
+      "batch_input_rows": 10759,
+      "workflow_wall_seconds": 357.428975300998,
+      "completed": true
+    },
+    {
+      "run": "flights-continuation-r1",
+      "workload": "flights",
+      "source_sha256": "b791a2590c9167aa0bd3cb45af3f64101180878cf088c183eae4011e3a654f42",
+      "source_rows": 336776,
+      "selected_rows": 336776,
+      "removed_exact_duplicates": 0,
+      "cleaning_skipped": true,
+      "columns": [
+        "year",
+        "month",
+        "day",
+        "dep_time",
+        "sched_dep_time",
+        "dep_delay",
+        "arr_time",
+        "sched_arr_time",
+        "arr_delay",
+        "carrier",
+        "flight",
+        "tailnum",
+        "origin",
+        "dest",
+        "air_time",
+        "distance",
+        "hour",
+        "minute",
+        "time_hour"
+      ],
+      "frame_bytes": 62665902,
+      "python": "3.12.14",
+      "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+      "cpu_affinity_count": 5,
+      "blas_thread_limit": 1,
+      "cpu_quota": "400000 100000",
+      "source_bytes": 33206996,
+      "revision": "4028d791e1e48588898a94f6f5ef2bb87f01fb8f",
+      "checks": [
+        {
+          "name": "ingestion_row_count",
+          "passed": true,
+          "expected": 336776,
+          "actual": 336776
+        }
+      ],
+      "forecast_input": {
+        "rows": 8755,
+        "total_flights": 336776,
+        "days": 365
+      },
+      "workflow_wall_seconds": 52.81133824100107,
+      "completed": true
+    },
+    {
+      "run": "flights-full-r1",
+      "workload": "flights",
+      "source_sha256": "b791a2590c9167aa0bd3cb45af3f64101180878cf088c183eae4011e3a654f42",
+      "source_rows": 336776,
+      "selected_rows": 336776,
+      "removed_exact_duplicates": 0,
+      "columns": [
+        "year",
+        "month",
+        "day",
+        "dep_time",
+        "sched_dep_time",
+        "dep_delay",
+        "arr_time",
+        "sched_arr_time",
+        "arr_delay",
+        "carrier",
+        "flight",
+        "tailnum",
+        "origin",
+        "dest",
+        "air_time",
+        "distance",
+        "hour",
+        "minute",
+        "time_hour"
+      ],
+      "frame_bytes": 62665902,
+      "python": "3.12.14",
+      "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+      "cpu_affinity_count": 5,
+      "blas_thread_limit": 1,
+      "cpu_quota": "400000 100000",
+      "source_bytes": 33206996,
+      "revision": "4028d791e1e48588898a94f6f5ef2bb87f01fb8f",
+      "checks": [
+        {
+          "name": "ingestion_row_count",
+          "passed": true,
+          "expected": 336776,
+          "actual": 336776
+        }
+      ]
+    }
+  ],
+  "independent_checks": [
+    {
+      "run": "diamonds-10000-r1",
+      "check": "graph_nodes_edges",
+      "expected": [
+        12,
+        35
+      ],
+      "actual": [
+        12,
+        35
+      ],
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r1",
+      "check": "centered_dot_product_Pearson",
+      "expected": 0.9236254912131148,
+      "actual": 0.923625,
+      "abs_difference": 4.912131147394305e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r1",
+      "check": "empirical_CDF_KS_carat",
+      "expected": 0.7716000000000001,
+      "actual": 0.7716,
+      "abs_difference": 1.1102230246251565e-16,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r1",
+      "check": "empirical_CDF_KS_depth",
+      "expected": 0.0736,
+      "actual": 0.0736,
+      "abs_difference": 0.0,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r1",
+      "check": "empirical_CDF_KS_table",
+      "expected": 0.14380000000000004,
+      "actual": 0.1438,
+      "abs_difference": 2.7755575615628914e-17,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r1",
+      "check": "empirical_CDF_KS_price",
+      "expected": 0.8764000000000001,
+      "actual": 0.8764,
+      "abs_difference": 1.1102230246251565e-16,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r1",
+      "check": "empirical_CDF_KS_x",
+      "expected": 0.7698,
+      "actual": 0.7698,
+      "abs_difference": 0.0,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r1",
+      "check": "empirical_CDF_KS_y",
+      "expected": 0.7706,
+      "actual": 0.7706,
+      "abs_difference": 0.0,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r1",
+      "check": "empirical_CDF_KS_z",
+      "expected": 0.765,
+      "actual": 0.765,
+      "abs_difference": 0.0,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r1",
+      "check": "copilot_dataset_counts",
+      "passed": true,
+      "provider": "local_deterministic_planner"
+    },
+    {
+      "run": "diamonds-10000-r1",
+      "check": "normal_scenario_moments",
+      "expected_mean": 3947.2742,
+      "actual_mean": 3947.2291113300907,
+      "expected_std": 5315.036889756753,
+      "actual_std": 5305.452368710197,
+      "mean_error_in_iid_SE": 0.0013413161238355193,
+      "std_relative_error": 0.0018032840120126683,
+      "passed": true,
+      "scope": "configured hypothetical normal scenario, not a calibrated diamond price forecast"
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "check": "graph_nodes_edges",
+      "expected": [
+        12,
+        35
+      ],
+      "actual": [
+        12,
+        35
+      ],
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "check": "copilot_dataset_counts",
+      "passed": true,
+      "provider": "local_deterministic_planner"
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "check": "empirical_CDF_KS_carat",
+      "expected": 0.7716000000000001,
+      "actual": 0.7716,
+      "abs_difference": 1.1102230246251565e-16,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "check": "empirical_CDF_KS_depth",
+      "expected": 0.0736,
+      "actual": 0.0736,
+      "abs_difference": 0.0,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "check": "empirical_CDF_KS_table",
+      "expected": 0.14380000000000004,
+      "actual": 0.1438,
+      "abs_difference": 2.7755575615628914e-17,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "check": "empirical_CDF_KS_price",
+      "expected": 0.8764000000000001,
+      "actual": 0.8764,
+      "abs_difference": 1.1102230246251565e-16,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "check": "empirical_CDF_KS_x",
+      "expected": 0.7698,
+      "actual": 0.7698,
+      "abs_difference": 0.0,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "check": "empirical_CDF_KS_y",
+      "expected": 0.7706,
+      "actual": 0.7706,
+      "abs_difference": 0.0,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "check": "empirical_CDF_KS_z",
+      "expected": 0.765,
+      "actual": 0.765,
+      "abs_difference": 0.0,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "check": "centered_dot_product_Pearson",
+      "expected": 0.9236254912131148,
+      "actual": 0.923625,
+      "abs_difference": 4.912131147394305e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-10000-r2",
+      "check": "normal_scenario_moments",
+      "expected_mean": 3947.2742,
+      "actual_mean": 3947.2291113300907,
+      "expected_std": 5315.036889756753,
+      "actual_std": 5305.452368710197,
+      "mean_error_in_iid_SE": 0.0013413161238355193,
+      "std_relative_error": 0.0018032840120126683,
+      "passed": true,
+      "scope": "configured hypothetical normal scenario, not a calibrated diamond price forecast"
+    },
+    {
+      "run": "diamonds-full-r1",
+      "check": "graph_nodes_edges",
+      "expected": [
+        12,
+        35
+      ],
+      "actual": [
+        12,
+        35
+      ],
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r1",
+      "check": "centered_dot_product_Pearson",
+      "expected": 0.9215483214030131,
+      "actual": 0.921548,
+      "abs_difference": 3.214030130926915e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r1",
+      "check": "empirical_CDF_KS_carat",
+      "expected": 0.7625757519425957,
+      "actual": 0.762576,
+      "abs_difference": 2.480574042840189e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r1",
+      "check": "empirical_CDF_KS_depth",
+      "expected": 0.06770271777521664,
+      "actual": 0.067703,
+      "abs_difference": 2.8222478336281664e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r1",
+      "check": "empirical_CDF_KS_table",
+      "expected": 0.1402015094620218,
+      "actual": 0.140202,
+      "abs_difference": 4.905379781816599e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r1",
+      "check": "empirical_CDF_KS_price",
+      "expected": 0.872625199836413,
+      "actual": 0.872625,
+      "abs_difference": 1.998364129729424e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r1",
+      "check": "empirical_CDF_KS_x",
+      "expected": 0.7600104100829089,
+      "actual": 0.76001,
+      "abs_difference": 4.100829089637159e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r1",
+      "check": "empirical_CDF_KS_y",
+      "expected": 0.7640629066438636,
+      "actual": 0.764063,
+      "abs_difference": 9.335613648797647e-08,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r1",
+      "check": "empirical_CDF_KS_z",
+      "expected": 0.7561809867271443,
+      "actual": 0.756181,
+      "abs_difference": 1.327285570340564e-08,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r1",
+      "check": "copilot_dataset_counts",
+      "passed": true,
+      "provider": "local_deterministic_planner"
+    },
+    {
+      "run": "diamonds-full-r1",
+      "check": "normal_scenario_moments",
+      "expected_mean": 3933.065081607614,
+      "actual_mean": 3933.0203263828244,
+      "expected_std": 5275.730493855864,
+      "actual_std": 5266.216853404606,
+      "mean_error_in_iid_SE": 0.0013413161238343765,
+      "std_relative_error": 0.0018032840120126238,
+      "passed": true,
+      "scope": "configured hypothetical normal scenario, not a calibrated diamond price forecast"
+    },
+    {
+      "run": "diamonds-full-r2",
+      "check": "graph_nodes_edges",
+      "expected": [
+        12,
+        35
+      ],
+      "actual": [
+        12,
+        35
+      ],
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r2",
+      "check": "copilot_dataset_counts",
+      "passed": true,
+      "provider": "local_deterministic_planner"
+    },
+    {
+      "run": "diamonds-full-r2",
+      "check": "empirical_CDF_KS_carat",
+      "expected": 0.7625757519425957,
+      "actual": 0.762576,
+      "abs_difference": 2.480574042840189e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r2",
+      "check": "empirical_CDF_KS_depth",
+      "expected": 0.06770271777521664,
+      "actual": 0.067703,
+      "abs_difference": 2.8222478336281664e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r2",
+      "check": "empirical_CDF_KS_table",
+      "expected": 0.1402015094620218,
+      "actual": 0.140202,
+      "abs_difference": 4.905379781816599e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r2",
+      "check": "empirical_CDF_KS_price",
+      "expected": 0.872625199836413,
+      "actual": 0.872625,
+      "abs_difference": 1.998364129729424e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r2",
+      "check": "empirical_CDF_KS_x",
+      "expected": 0.7600104100829089,
+      "actual": 0.76001,
+      "abs_difference": 4.100829089637159e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r2",
+      "check": "empirical_CDF_KS_y",
+      "expected": 0.7640629066438636,
+      "actual": 0.764063,
+      "abs_difference": 9.335613648797647e-08,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r2",
+      "check": "empirical_CDF_KS_z",
+      "expected": 0.7561809867271443,
+      "actual": 0.756181,
+      "abs_difference": 1.327285570340564e-08,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r2",
+      "check": "centered_dot_product_Pearson",
+      "expected": 0.9215483214030131,
+      "actual": 0.921548,
+      "abs_difference": 3.214030130926915e-07,
+      "passed": true
+    },
+    {
+      "run": "diamonds-full-r2",
+      "check": "normal_scenario_moments",
+      "expected_mean": 3933.065081607614,
+      "actual_mean": 3933.0203263828244,
+      "expected_std": 5275.730493855864,
+      "actual_std": 5266.216853404606,
+      "mean_error_in_iid_SE": 0.0013413161238343765,
+      "std_relative_error": 0.0018032840120126238,
+      "passed": true,
+      "scope": "configured hypothetical normal scenario, not a calibrated diamond price forecast"
+    },
+    {
+      "run": "flights-continuation-r1",
+      "check": "flight_graph_nodes_edges",
+      "expected": [
+        107,
+        224
+      ],
+      "actual": [
+        107,
+        224
+      ],
+      "passed": true
+    },
+    {
+      "run": "flights-continuation-r1",
+      "check": "forecast_RMSE_Baseline_naive",
+      "expected": 45.25667538238604,
+      "actual": 45.256675,
+      "abs_difference": 3.8238604105345075e-07,
+      "passed": true,
+      "validation_rows": 24,
+      "history_rows": 2000,
+      "source_hourly_rows": 8755
+    },
+    {
+      "run": "flights-continuation-r1",
+      "check": "forecast_RMSE_Baseline_drift",
+      "expected": 45.632204868448895,
+      "actual": 45.632205,
+      "abs_difference": 1.3155110423213046e-07,
+      "passed": true,
+      "validation_rows": 24,
+      "history_rows": 2000,
+      "source_hourly_rows": 8755
+    }
+  ]
+}

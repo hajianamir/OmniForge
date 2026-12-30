@@ -1,0 +1,18 @@
+{
+  "reason": "Cleaning request exceeded 180 seconds after core transformation completed",
+  "clean_request_lower_bound_seconds": 180.8637981414795,
+  "core_transformation": {
+    "rows_in": 336776,
+    "rows_out": 336776,
+    "missing_before": 46595,
+    "missing_after": 0,
+    "duplicates_removed": 0,
+    "event": "data_cleaned",
+    "logger": "omniforge.data.cleaning",
+    "level": "info",
+    "timestamp": "2026-12-29T18:20:05.694501Z",
+    "trace_id": "250346ac-3f00-4f69-aee4-999c881253c9",
+    "tenant_id": "default-tenant"
+  },
+  "terminated_pid": 43568
+}
