@@ -9,7 +9,7 @@ from typing import Any, cast
 
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator
+from sklearn.base import BaseEstimator, clone
 from sklearn.ensemble import (
     ExtraTreesClassifier,
     ExtraTreesRegressor,
@@ -55,6 +55,27 @@ from omniforge.models.deep.transformers import TabularTransformerModel
 from omniforge.models.ensemble import VotingEnsembleModel
 
 logger = get_logger(__name__)
+
+
+def _candidate_for_refit(model: BaseOmniForgeModel) -> BaseOmniForgeModel:
+    """Copy native candidate configuration without copying disposable fitted trees.
+
+    Only known native wrappers use this path. Other wrappers and subclasses
+    retain the existing deep-copy behavior until their refit contract is tested.
+    """
+    if type(model) is ClassicalMLModel:
+        return cast(BaseOmniForgeModel, clone(model))
+    if type(model) is VotingEnsembleModel:
+        return VotingEnsembleModel(
+            estimators=[_candidate_for_refit(member) for member in model.estimators],
+            weights=copy.deepcopy(model.weights),
+            task_type=model.task_type,
+            random_seed=model.random_seed,
+            track_carbon=model.track_carbon,
+            country_iso=model.country_iso,
+            **copy.deepcopy(model.hyperparameters),
+        )
+    return copy.deepcopy(model)
 
 
 def _execution_details(model: BaseOmniForgeModel) -> dict[str, Any]:
@@ -723,11 +744,11 @@ class AutoMLPipelineSearch:
                 )
                 fitted_candidates.append((t_name, sc, tuned))
 
-            # 4. Automatic Top-3 Voting Ensemble (deep-clone candidates so all_fitted_models stay unmutated)
+            # 4. Independent refit candidates keep screening models unmutated.
             fitted_candidates.sort(key=lambda t: t[1], reverse=is_clf)
             if (self.enable_ensembling and len(fitted_candidates) >= 2
                     and time.perf_counter() - t0 < self.time_budget_seconds):
-                top_models = [copy.deepcopy(m) for _, _, m in fitted_candidates[:3]]
+                top_models = [_candidate_for_refit(m) for _, _, m in fitted_candidates[:3]]
                 ens = VotingEnsembleModel(
                     estimators=top_models, task_type=task, random_seed=self.random_seed, track_carbon=False
                 )
@@ -767,7 +788,7 @@ class AutoMLPipelineSearch:
                 else (X_work.iloc[te_idx].reset_index(drop=True), y_arr[te_idx])
             )
 
-            best_model = copy.deepcopy(best_cand_model).fit(X_dev, y_dev)
+            best_model = _candidate_for_refit(best_cand_model).fit(X_dev, y_dev)
             refit_done = time.perf_counter()
             best_predictions = best_model.predict(X_test)
             best_test_score = float(f1_score(y_test, best_predictions, average="weighted", zero_division=0)) if is_clf else float(root_mean_squared_error(y_test, best_predictions))
