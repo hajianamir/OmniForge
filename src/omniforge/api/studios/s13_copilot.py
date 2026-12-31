@@ -34,16 +34,29 @@ def s13_chat(req: CopilotReq, x_session_id: str | None = Header(default="default
             state.pop("uap_copilot", None)
             state.pop("uap_chat_history", None)
             state["uap_copilot_scope"] = scope
+        from omniforge.core.performance import compute_df_fingerprint
+
+        raw_df = state.get("uap_df")
+        analysis_df = _wb().get_analysis_dataframe(state, raw_df) if isinstance(raw_df, pd.DataFrame) and not raw_df.empty else None
+        name = str(state.get("uap_dataset_name") or "active_dataset")
+        targets = tuple(state.get("uap_targets") or ())
+        binding = (name, compute_df_fingerprint(analysis_df), targets) if analysis_df is not None else None
+        if state.get("uap_copilot_data_binding") != binding:
+            # Old models/holdouts and derived datasets must not cross a changed
+            # study scope, even when the uploaded file retains the same name.
+            state.pop("uap_copilot", None)
+        state["uap_copilot_data_binding"] = binding
         copilot = state.get("uap_copilot")
         if copilot is None:
             copilot = OmniForgeCopilotAgent(provider="local")
             state["uap_copilot"] = copilot
-        raw_df = state.get("uap_df")
-        if isinstance(raw_df, pd.DataFrame) and not raw_df.empty:
-            analysis_df = _wb().get_analysis_dataframe(state, raw_df)
-            from omniforge.core.performance import compute_df_fingerprint
-
-            name = str(state.get("uap_dataset_name") or "active_dataset")
+        copilot.memory.working_state["active_target"] = targets[0] if len(targets) == 1 and analysis_df is not None and targets[0] in analysis_df else None
+        copilot.memory.working_state["workbench_context"] = {
+            "active_model_name": state.get("uap_active_model_name") if state.get("uap_active_model") is not None else None,
+            "active_model_target": state.get("uap_active_model_target") if state.get("uap_active_model") is not None else None,
+            "selected_targets": list(targets),
+        }
+        if analysis_df is not None:
             copilot.load_dataframe(analysis_df, name=name)
             bindings = copilot.memory.working_state.setdefault("split_locks", {})
             lock = state.get("uap_split_lock")
@@ -66,6 +79,8 @@ def s13_chat(req: CopilotReq, x_session_id: str | None = Header(default="default
             {
                 "reply": ans,
                 "provider_used": provider_used,
+                "execution_mode": "local_commands",
+                "allowed_tools": list(dump.get("allowed_tools") or []),
                 "suggested_actions": suggested_actions,
                 "tool_calls": tool_calls,
                 "history": history[-60:],

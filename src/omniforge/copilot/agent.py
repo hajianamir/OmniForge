@@ -12,6 +12,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from omniforge.copilot.agent_loop import AgentLoop, AgentRunResult, assert_no_prompt_permissions
+from omniforge.copilot.local_requests import parse_local_request
 from omniforge.copilot.memory import CopilotMemory
 from omniforge.copilot.prompts import SYSTEM_PROMPT, TOOL_CALLING_INSTRUCTION
 from omniforge.copilot.tools import CopilotToolRegistry
@@ -319,22 +320,16 @@ class OmniForgeCopilotAgent:
     def _chat_local_planner(
         self, user_message: str, *, registry: CopilotToolRegistry | None = None
     ) -> CopilotResponse:
-        """Deterministic English NLP planner routing instructions directly to live OmniForge tools.
-
-        Uses word-boundary keyword matching (not substring matching) so that short
-        keywords like ``ate`` do not false-positive on ``validate``, ``estimate``,
-        or ``Update``. Never silently generates demo data — requires an explicitly
-        loaded dataset for data-dependent intents.
-        """
+        """Execute one recognized offline command; ambiguous prose never invokes a tool."""
         tools = registry or self._registry
+        request = parse_local_request(user_message)
+        if request.reply is not None:
+            return CopilotResponse(reply=request.reply, provider_used="local_deterministic_planner")
+        intent = request.intent
         msg = user_message.lower().strip()
         executed: list[dict[str, Any]] = []
         reply_parts: list[str] = []
         next_steps: list[str] = []
-
-        def _contains_word(text: str, keywords: tuple[str, ...]) -> bool:
-            """Return True if any keyword appears as a whole word in ``text``."""
-            return any(re.search(r"\b" + re.escape(k) + r"\b", text) for k in keywords)
 
         class _NoDatasetError(Exception):
             pass
@@ -348,14 +343,26 @@ class OmniForgeCopilotAgent:
                 )
                 raise _NoDatasetError()
 
-        # Extract optional target column from patterns like "target=y" or "predict churn"
-        target_match = re.search(r"target[=:\s]+['\"]?([A-Za-z0-9_]+)['\"]?", user_message, re.I)
-        target_col = target_match.group(1) if target_match else "target"
+        target_match = request.target
+        target_col = request.target or self.memory.working_state.get("active_target") or "target"
+        target_required = {"train_automl", "pareto_automl", "run_forecast", "explain_model", "audit_fairness"}
+        if intent in target_required and self.memory.working_state["datasets"]:
+            _, frame = self.memory.get_dataset()
+            if (not request.target and not self.memory.working_state.get("active_target")) or target_col not in frame:
+                return CopilotResponse(
+                    reply="No action was taken. Specify an existing target using target=<column>, or select one active Workbench target.",
+                    provider_used="local_deterministic_planner",
+                )
+        if intent in {"explain_model", "audit_fairness"} and not self.memory.working_state["models"]:
+            return CopilotResponse(
+                reply="No model is available in Copilot's verified context. No training was started. Select a model in the Workbench or explicitly request training first.",
+                provider_used="local_deterministic_planner",
+            )
         domain_intent = re.search(r"\b(?:validate(?:\s+the)?\s+domain|domain[ _](?:validate|validation))\b", msg)
 
         try:
-            if _contains_word(msg, ("register model", "model registry", "promote model", "model promotion")):
-                if _contains_word(msg, ("promote model", "model promotion")):
+            if intent in {"register_model", "promote_model"}:
+                if intent == "promote_model":
                     res = tools.invoke("promote_model", {"model_name": "copilot_champion", "version": 1, "stage": "Production"})
                     executed.append({"tool": "promote_model", "arguments": {"model_name": "copilot_champion", "version": 1, "stage": "Production"}, "result": res})
                     reply_parts.append(f"Model promotion result: {res}.")
@@ -366,7 +373,7 @@ class OmniForgeCopilotAgent:
                     reply_parts.append(f"Model registered to MLOps Registry (Staging): {res.get('registered', {}).get('version', 'n/a')}.")
                     next_steps = ["Promote to Production", "Configure drift monitoring"]
 
-            elif _contains_word(msg, ("pareto", "green-ai", "carbon budget", "latency budget", "green automl")):
+            elif intent == "pareto_automl":
                 _require_dataset()
                 res = tools.invoke("pareto_automl", {"target_column": target_col, "time_budget_seconds": 25.0})
                 executed.append({"tool": "pareto_automl", "arguments": {"target_column": target_col, "time_budget_seconds": 25.0}, "result": res})
@@ -377,7 +384,7 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Inspect Pareto frontier trade-offs", "Register Pareto champion", "Promote to Production"]
 
-            elif domain_intent is not None:
+            elif intent == "domain_validate" and domain_intent is not None:
                 _require_dataset()
                 from omniforge.domains.plugin_sdk import default_domain_registry
 
@@ -406,14 +413,14 @@ class OmniForgeCopilotAgent:
                     )
                     next_steps = ["Profile data quality", "Summarize my active dataset"]
 
-            elif _contains_word(msg, ("domain", "industry", "plugin")):
+            elif intent == "list_domains":
                 res = tools.invoke("list_domains")
                 executed.append({"tool": "list_domains", "arguments": {}, "result": res})
                 names = [d["display_name"] for d in res["domains"]]
                 reply_parts.append(f"OmniForge includes **{len(names)} ready-to-use industry domain plugins**: {', '.join(names)}.")
                 next_steps = ["Specify a domain (e.g., finance, healthcare, energy) to load domain KPIs and compliance rules."]
 
-            elif _contains_word(msg, ("pipeline", "code", "dag", "generate pipeline")):
+            elif intent == "generate_pipeline_code":
                 res = tools.invoke("generate_pipeline_code", {"target_column": target_col})
                 executed.append({"tool": "generate_pipeline_code", "arguments": {"target_column": target_col}, "result": res})
                 reply_parts.append(
@@ -422,10 +429,10 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Execute the pipeline via PipelineExecutor or export to Jupyter Notebook."]
 
-            elif _contains_word(msg, ("forecast", "time series", "time-series")):
+            elif intent == "run_forecast":
                 _require_dataset()
                 _, df = self.memory.get_dataset()
-                fc_target = target_col if target_col in df.columns else ("y" if "y" in df.columns else str(df.select_dtypes(include=["number"]).columns[-1]))
+                fc_target = target_col
                 res = tools.invoke("run_forecast", {"target_column": fc_target, "horizon": 14})
                 executed.append({"tool": "run_forecast", "arguments": {"target_column": fc_target, "horizon": 14}, "result": res})
                 reply_parts.append(
@@ -434,7 +441,7 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Run walk-forward backtesting", "Export interactive HTML/PDF forecast report"]
 
-            elif _contains_word(msg, ("causal", "treatment", "uplift")):
+            elif intent == "run_causal":
                 _require_dataset()
                 adjustment = re.search(r"confounders\s*=\s*\[([^\]]*)\]", user_message, re.I)
                 if adjustment is None:
@@ -454,7 +461,7 @@ class OmniForgeCopilotAgent:
                     )
                     next_steps = ["Compare against Double Machine Learning (DML)", "Inspect heterogeneous CATE subgroups"]
 
-            elif _contains_word(msg, ("clean", "impute", "outlier", "dedup")):
+            elif intent == "clean_data":
                 _require_dataset()
                 res = tools.invoke("clean_data")
                 executed.append({"tool": "clean_data", "arguments": {}, "result": res})
@@ -465,7 +472,7 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Run Automated EDA", "Train AutoML models with baseline benchmarks"]
 
-            elif _contains_word(msg, ("summarize", "summarise", "dataset summary", "study summary", "describe my dataset", "describe the dataset")):
+            elif intent == "summarize_dataset":
                 _require_dataset()
                 res = tools.invoke("summarize_dataset")
                 executed.append({"tool": "summarize_dataset", "arguments": {}, "result": res})
@@ -475,7 +482,7 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Profile data quality", "Run Automated EDA"]
 
-            elif _contains_word(msg, ("quality", "scorecard")):
+            elif intent == "profile_quality":
                 _require_dataset()
                 res = tools.invoke("profile_quality")
                 executed.append({"tool": "profile_quality", "arguments": {}, "result": res})
@@ -485,18 +492,15 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Clean detected data issues", "Auto-generate a DataValidator expectation suite"]
 
-            elif _contains_word(msg, ("eda", "explore", "profile", "insight")):
+            elif intent == "run_eda":
                 _require_dataset()
                 res = tools.invoke("run_eda", {"target_column": target_col})
                 executed.append({"tool": "run_eda", "arguments": {"target_column": target_col}, "result": res})
                 reply_parts.append(res["narrative"])
                 next_steps = ["Clean data if alerts were raised", "Run AutoML pipeline search"]
 
-            elif _contains_word(msg, ("fairness", "bias", "disparate")):
+            elif intent == "audit_fairness":
                 _require_dataset()
-                if not self.memory.working_state["models"]:
-                    tr = tools.invoke("train_automl", {"target_column": target_col, "time_budget_seconds": 15.0})
-                    executed.append({"tool": "train_automl", "arguments": {"target_column": target_col}, "result": tr})
                 res = tools.invoke("audit_fairness", {"target_column": target_col})
                 executed.append({"tool": "audit_fairness", "arguments": {"target_column": target_col}, "result": res})
                 eod = res["equalized_odds_diff"]
@@ -507,11 +511,8 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Apply Kamiran-Calders reweighing if flagged", "Generate a compliance Model Card"]
 
-            elif _contains_word(msg, ("explain", "shap", "interpret", "why")):
+            elif intent == "explain_model":
                 _require_dataset()
-                if not self.memory.working_state["models"]:
-                    tr = tools.invoke("train_automl", {"target_column": target_col, "time_budget_seconds": 15.0})
-                    executed.append({"tool": "train_automl", "arguments": {"target_column": target_col}, "result": tr})
                 res = tools.invoke("explain_model", {"target_column": target_col})
                 executed.append({"tool": "explain_model", "arguments": {"target_column": target_col}, "result": res})
                 top_shap = list(res["local_shap_sample_0"]["attributions"].items())[:5]
@@ -522,7 +523,7 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Run fairness audit", "Run adversarial robustness stress test"]
 
-            elif _contains_word(msg, ("train", "automl", "model", "predict")):
+            elif intent == "train_automl":
                 _require_dataset()
                 res = tools.invoke("train_automl", {"target_column": target_col, "time_budget_seconds": 25.0})
                 executed.append({"tool": "train_automl", "arguments": {"target_column": target_col}, "result": res})
@@ -532,11 +533,11 @@ class OmniForgeCopilotAgent:
                     f"AutoML complete for `{res['task_type']}`! Champion: **{res['best_algorithm']}** "
                     f"achieving **{res['primary_metric']} = {res['best_score']}** "
                     f"(lift over strongest baseline: **{lift_label}**; "
-                    f"carbon footprint: {res['carbon_g_co2eq']:.6f} gCO2eq)."
+                    f"carbon footprint: {format(res['carbon_g_co2eq'], '.6f') if res.get('carbon_g_co2eq') is not None else 'unavailable'} gCO2eq)."
                 )
                 next_steps = ["Explain model with SHAP/LIME", "Audit fairness & robustness", "Register model to Production"]
 
-            elif _contains_word(msg, ("root cause", "root-cause", "drift attribution", "causal drift")):
+            elif intent == "root_cause_diagnosis":
                 _require_dataset()
                 ref_name = "reference_dataset"
                 cur_name = "current_dataset"
@@ -560,7 +561,7 @@ class OmniForgeCopilotAgent:
                     )
                     next_steps = ["Remediate upstream root-cause sensors/feeds", "Re-run drift check after remediation", "Register updated model"]
 
-            elif _contains_word(msg, ("twin control", "mpc", "closed-loop", "closed loop", "receding horizon", "digital twin control")):
+            elif intent == "twin_control":
                 res = tools.invoke("twin_control", {"n_x": 2, "n_u": 1, "horizon": 10, "n_steps": 8, "dt": 1.0})
                 executed.append({"tool": "twin_control", "arguments": {"n_x": 2, "n_u": 1, "horizon": 10, "n_steps": 8, "dt": 1.0}, "result": res})
                 reply_parts.append(
@@ -569,7 +570,7 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Inspect trajectory chart", "Tighten state safety bounds", "Export control log"]
 
-            elif _contains_word(msg, ("split lock", "split_lock", "leakage guard", "train/test integrity")):
+            elif intent == "split_lock":
                 split_args = {"target_col": target_col} if target_match else {}
                 res = tools.invoke("split_lock", split_args)
                 executed.append({"tool": "split_lock", "arguments": split_args, "result": res})
@@ -581,7 +582,7 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Fix overlapping groups/rows before training", "Re-run split lock"]
 
-            elif _contains_word(msg, ("pii audit", "pii_audit", "pseudonymize", "pii guard", "zero trust pii")):
+            elif intent == "pii_audit":
                 res = tools.invoke("pii_audit", {"dataset_name": None, "pii_policy": "pseudonymize"})
                 executed.append({"tool": "pii_audit", "arguments": {"dataset_name": None, "pii_policy": "pseudonymize"}, "result": res})
                 reply_parts.append(
@@ -590,19 +591,28 @@ class OmniForgeCopilotAgent:
                 )
                 next_steps = ["Inspect guarded output dataset", "Re-audit with policy=block to fail-closed"]
 
-            elif _contains_word(msg, ("list studios", "studios", "studio overview")):
+            elif intent == "list_studios":
                 res = tools.invoke("list_studios", {})
                 executed.append({"tool": "list_studios", "arguments": {}, "result": res})
                 studio_names = ", ".join(s["name"] for s in res.get("studios", []))
                 reply_parts.append(f"OmniForge Workbench has {res.get('count', 0)} studios: {studio_names}.")
                 next_steps = ["Open a studio in the Workbench UI", "Run a studio endpoint via API"]
 
-            elif _contains_word(msg, ("workspace", "status")):
+            elif intent == "workspace_status":
                 res = tools.invoke("workspace_status", {})
+                workbench = self.memory.working_state.get("workbench_context")
+                if workbench is not None:
+                    res["workbench"] = workbench
                 executed.append({"tool": "workspace_status", "arguments": {}, "result": res})
                 reply_parts.append(
-                    f"Current workspace state: {len(res.get('loaded_datasets', []))} dataset(s), {len(res.get('trained_models', []))} trained model(s)."
+                    f"Current Copilot context: {len(res.get('loaded_datasets', []))} dataset(s), {len(res.get('trained_models', []))} trained model(s)."
                 )
+                if workbench is not None:
+                    reply_parts.append(
+                        f"Workbench active model: {workbench.get('active_model_name') or 'none'}; "
+                        f"model target: {workbench.get('active_model_target') or 'none'}. "
+                        "Workbench model status is read-only here; use its Studio controls for predictions and explanations."
+                    )
                 next_steps = ["Profile data quality", "Run AutoML", "Generate production pipeline code"]
 
             else:

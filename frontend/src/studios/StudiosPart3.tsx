@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { apiDownload, apiGet, apiPost, apiUpload, toErrorMessage } from '../api';
 import { BarChartSVG, LineSeriesSVG, NetworkGraphSVG } from '../components/Charts';
 import { SimpleTable } from '../components/DataGrid';
@@ -897,19 +897,21 @@ export const Studio12Reporting: React.FC<StudioProps> = ({ ws, onSync, studioCac
 export const Studio13Copilot: React.FC<StudioProps> = ({ ws, studioCache, setStudioResult, openHelp }) => {
   const defaultMsg = {
     role: 'assistant' as const,
-    text: 'Welcome to OmniForge AI Analytics Copilot. Ask about your active dataset, statistical diagnostics, AutoML strategy, or next analytical steps.',
+    text: 'Local command mode accepts one explicit command at a time. Try Summarize my active dataset, Workspace status, Show correlations, or Run AutoML target=<column>. General questions and ambiguous requests may need clarification.',
   };
   const cachedHistory: ChatTurn[] | undefined = studioCache.s13_chat?.history;
   const suggestedActions: string[] = studioCache.s13_chat?.suggested_actions ?? [];
   const messages = cachedHistory && cachedHistory.length > 0 ? [defaultMsg, ...cachedHistory] : [defaultMsg];
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
+  const commandId = useId();
+  const toolCalls = studioCache.s13_chat?.tool_calls;
 
   const sendPrompt = async (rawPrompt: string) => {
     const q = rawPrompt.trim();
     if (!q || busy) return;
     const prevHist = cachedHistory || [];
-    setStudioResult('s13_chat', { ...(studioCache.s13_chat || {}), history: [...prevHist, { role: 'user', text: q }] });
+    setStudioResult('s13_chat', { history: [...prevHist, { role: 'user', text: q }] });
     setInput('');
     setBusy(true);
     try {
@@ -917,7 +919,6 @@ export const Studio13Copilot: React.FC<StudioProps> = ({ ws, studioCache, setStu
       setStudioResult('s13_chat', res);
     } catch (e: unknown) {
       setStudioResult('s13_chat', {
-        ...(studioCache.s13_chat || {}),
         history: [...prevHist, { role: 'user', text: q }, { role: 'assistant', text: `Error: ${toErrorMessage(e)}` }],
       });
     } finally { setBusy(false); }
@@ -931,7 +932,8 @@ export const Studio13Copilot: React.FC<StudioProps> = ({ ws, studioCache, setStu
             <h1>13 · AI Analytics Copilot</h1>
             <StudioHelpButton section="studio-13" onOpenHelp={openHelp} title="Open Chapter 13: Context-Aware AI Analytics Copilot Guide" />
           </div>
-          <p>Dataset-aware conversational assistant connected directly to your live workspace artifacts.</p>
+          <p>Local command mode · No external language model is connected in this studio.</p>
+          <p>Commands use the active analysis dataset and selected target. Workbench model status is read-only here; use Studio 06 for its predictions.</p>
         </div>
         <ProvenancePill ws={ws} />
       </div>
@@ -941,25 +943,44 @@ export const Studio13Copilot: React.FC<StudioProps> = ({ ws, studioCache, setStu
           {messages.map((m, i) => <div key={i} className={`chat-msg ${m.role}`}>{m.text}</div>)}
         </div>
         {suggestedActions.length > 0 && (
+          <div>
+          <p>Choose a suggestion to edit, then press Send to execute.</p>
           <div className="chip-grid" style={{ marginBottom: 10 }}>
             {suggestedActions.slice(0, 5).map((act, idx) => (
-              <button key={idx} className="chip" disabled={busy} onClick={() => void sendPrompt(act)}>
+              <button key={idx} className="chip" disabled={busy} onClick={() => setInput(act)}>
                 {act}
               </button>
             ))}
           </div>
+          </div>
         )}
+        <p role="status">{busy ? 'Running command…' : studioCache.s13_chat?.provider_used
+          ? `Last response provider: ${studioCache.s13_chat.provider_used}`
+          : 'Execution details are unavailable for this request. Check workspace status before retrying an interrupted action.'}</p>
+        {Array.isArray(toolCalls) && (
+          <details>
+            <summary>Tools executed in last response ({toolCalls.length})</summary>
+            {toolCalls.length === 0 ? <p>No tools were executed.</p> : (
+              <pre tabIndex={0} role="region" aria-label="Copilot tool execution details" style={{ overflow: 'auto', maxHeight: 360 }}>
+                <code>{JSON.stringify(toolCalls, null, 2)}</code>
+              </pre>
+            )}
+          </details>
+        )}
+        <form onSubmit={(e) => { e.preventDefault(); void sendPrompt(input); }}>
+        <label htmlFor={commandId}>Copilot command</label>
         <div className="row">
           <input
+            id={commandId}
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && void sendPrompt(input)}
-            placeholder="Ask OmniForge Copilot about your dataset, correlations, anomalies, or AutoML models..."
+            placeholder="Summarize my active dataset"
             style={{ flex: 1 }}
           />
-          <button className="btn btn-primary" disabled={busy} onClick={() => void sendPrompt(input)}>{busy ? <span className="spinner" /> : 'Send'}</button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !input.trim()}>{busy ? 'Running…' : 'Send'}</button>
         </div>
+        </form>
       </div>
     </div>
   );
