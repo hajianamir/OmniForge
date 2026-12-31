@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { apiGet, apiPost, apiUpload, toErrorMessage } from '../api';
+import { AutoMLExecutionEvidence } from '../components/AutoMLExecutionEvidence';
 import { BarChartSVG, DivergingDriverBarSVG, ForecastFanSVG, LineSeriesSVG } from '../components/Charts';
 import { SimpleTable } from '../components/DataGrid';
 import { StudioHelpButton } from '../components/HelpGuideModal';
@@ -234,6 +235,7 @@ export const Studio06Modeling: React.FC<StudioProps> = ({ ws, onSync, studioCach
                 {busy ? <span className="spinner" /> : null} Launch AutoML Tournament
               </button>
             </div>
+            {selectedBackend === 'omniforge_native' && <p>The native time budget controls search scheduling. Running fits, final refitting and evaluation can extend runtime.</p>}
           </div>
 
           {automlRes && (
@@ -257,6 +259,7 @@ export const Studio06Modeling: React.FC<StudioProps> = ({ ws, onSync, studioCach
               {automlRes.metadata?.evaluation?.best_score_partition === 'test' && (
                 <p>The selected model and reference scores use {automlRes.metadata.evaluation.n_test} held-out rows. The leaderboard describes backend selection, not performance on that holdout.</p>
               )}
+              <AutoMLExecutionEvidence result={automlRes} />
               {automlRes.metadata?.evaluation?.candidate_scores_backend_specific && (
                 <p>Backend-specific leaderboard scores are not directly comparable. Compare only the selected-model metric on the same held-out rows and feature scope. “—” means a count is unavailable.</p>
               )}

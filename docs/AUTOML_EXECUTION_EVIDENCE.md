@@ -77,6 +77,17 @@ survives the backend-hub response conversion. Existing independent-holdout,
 grouped/chronological split and champion serialization checks remain in the
 regression selection.
 
-Dedicated Studio presentation and consistent disclosure in all report/export
-formats remain follow-up work. The API evidence does not by itself change every
-existing frontend table or exported model label.
+Studio 06 now displays the selected and candidate execution identities, recursive
+ensemble members, fallback reasons, native phase timings and soft-budget overrun.
+The estimator table is a named, keyboard-focusable scroll region. Archived results
+without these fields show explicit unavailable evidence rather than invented
+timings or implementation identities.
+
+The panel downloads a version-1 JSON execution report containing the same saved
+observations and validation/test partition labels. It includes no input records
+and explicitly identifies itself as an unsigned observation report, not a signed
+model artifact. Browser tests compare downloaded fields to the supplied result,
+exercise narrow-screen keyboard access, and cover old and malformed evidence.
+
+Consistent disclosure in every Studio 12 report, formula, portable model and other
+export format remains follow-up work. This panel does not change those labels.

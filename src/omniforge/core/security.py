@@ -706,7 +706,12 @@ class ArtifactSigner:
 
     def sign_bytes(self, payload: bytes, *, context: bytes = b"omniforge-artifact") -> str:
         """Return a hex-encoded HMAC-SHA256 signature bound to ``context`` and ``payload``."""
-        mac = hmac.new(self._key, context + b"\x00" + payload, hashlib.sha256)
+        # Preserve the signed byte stream without copying a potentially large
+        # serialized model into a second context-prefixed buffer.
+        mac = hmac.new(self._key, digestmod=hashlib.sha256)
+        mac.update(context)
+        mac.update(b"\x00")
+        mac.update(payload)
         return mac.hexdigest()
 
     def verify_bytes(
