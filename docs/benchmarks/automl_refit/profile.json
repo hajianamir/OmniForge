@@ -1,0 +1,21 @@
+{
+  "revision": "802bd2dfb4a0692708ac2411907f5b4854a55021",
+  "source_artifact_sha256": "56db3e6ed176c5effb07a186b65f494b3f219d125e94c0b8355eec149fe0f5b7",
+  "source_artifact_bytes": 411212095,
+  "observations": [
+    {
+      "operation": "legacy_fitted_deepcopy",
+      "seconds": 2.146580819000519,
+      "traced_peak_bytes": 411566896
+    },
+    {
+      "operation": "configuration_refit",
+      "seconds": 0.00024336099886568263,
+      "traced_peak_bytes": 6116
+    }
+  ],
+  "refit_rows": 1000,
+  "refit_predictions_match": true,
+  "screening_predictions_unchanged": true,
+  "scope": "Traced allocation during duplication only, excluding loading and refit. Not whole-search RSS or latency."
+}

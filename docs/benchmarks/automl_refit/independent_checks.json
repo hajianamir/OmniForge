@@ -1,0 +1,132 @@
+[
+  {
+    "run": "diamonds-refit-r1",
+    "check": "graph_nodes_edges",
+    "expected": [
+      12,
+      35
+    ],
+    "actual": [
+      12,
+      35
+    ],
+    "passed": true
+  },
+  {
+    "run": "diamonds-refit-r1",
+    "check": "copilot_dataset_counts",
+    "passed": true,
+    "provider": "local_deterministic_planner"
+  },
+  {
+    "run": "diamonds-refit-r1",
+    "check": "empirical_CDF_KS_carat",
+    "expected": 0.7625757519425957,
+    "actual": 0.762576,
+    "abs_difference": 2.480574042840189e-07,
+    "passed": true
+  },
+  {
+    "run": "diamonds-refit-r1",
+    "check": "empirical_CDF_KS_depth",
+    "expected": 0.06770271777521664,
+    "actual": 0.067703,
+    "abs_difference": 2.8222478336281664e-07,
+    "passed": true
+  },
+  {
+    "run": "diamonds-refit-r1",
+    "check": "empirical_CDF_KS_table",
+    "expected": 0.1402015094620218,
+    "actual": 0.140202,
+    "abs_difference": 4.905379781816599e-07,
+    "passed": true
+  },
+  {
+    "run": "diamonds-refit-r1",
+    "check": "empirical_CDF_KS_price",
+    "expected": 0.872625199836413,
+    "actual": 0.872625,
+    "abs_difference": 1.998364129729424e-07,
+    "passed": true
+  },
+  {
+    "run": "diamonds-refit-r1",
+    "check": "empirical_CDF_KS_x",
+    "expected": 0.7600104100829089,
+    "actual": 0.76001,
+    "abs_difference": 4.100829089637159e-07,
+    "passed": true
+  },
+  {
+    "run": "diamonds-refit-r1",
+    "check": "empirical_CDF_KS_y",
+    "expected": 0.7640629066438636,
+    "actual": 0.764063,
+    "abs_difference": 9.335613648797647e-08,
+    "passed": true
+  },
+  {
+    "run": "diamonds-refit-r1",
+    "check": "empirical_CDF_KS_z",
+    "expected": 0.7561809867271443,
+    "actual": 0.756181,
+    "abs_difference": 1.327285570340564e-08,
+    "passed": true
+  },
+  {
+    "run": "diamonds-refit-r1",
+    "check": "centered_dot_product_Pearson",
+    "expected": 0.9215483214030131,
+    "actual": 0.921548,
+    "abs_difference": 3.214030130926915e-07,
+    "passed": true
+  },
+  {
+    "run": "diamonds-refit-r1",
+    "check": "normal_scenario_moments",
+    "expected_mean": 3933.065081607614,
+    "actual_mean": 3933.0203263828244,
+    "expected_std": 5275.730493855864,
+    "actual_std": 5266.216853404606,
+    "mean_error_in_iid_SE": 0.0013413161238343765,
+    "std_relative_error": 0.0018032840120126238,
+    "passed": true,
+    "scope": "configured hypothetical normal scenario, not a calibrated diamond price forecast"
+  },
+  {
+    "run": "flights-refit-r1",
+    "check": "flight_graph_nodes_edges",
+    "expected": [
+      107,
+      224
+    ],
+    "actual": [
+      107,
+      224
+    ],
+    "passed": true
+  },
+  {
+    "run": "flights-refit-r1",
+    "check": "forecast_RMSE_Baseline_naive",
+    "expected": 45.25667538238604,
+    "actual": 45.256675,
+    "abs_difference": 3.8238604105345075e-07,
+    "passed": true,
+    "validation_rows": 24,
+    "history_rows": 2000,
+    "source_hourly_rows": 8755
+  },
+  {
+    "run": "flights-refit-r1",
+    "check": "forecast_RMSE_Baseline_drift",
+    "expected": 45.632204868448895,
+    "actual": 45.632205,
+    "abs_difference": 1.3155110423213046e-07,
+    "passed": true,
+    "validation_rows": 24,
+    "history_rows": 2000,
+    "source_hourly_rows": 8755
+  }
+]

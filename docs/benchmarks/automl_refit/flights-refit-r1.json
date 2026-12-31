@@ -1,0 +1,126 @@
+{
+  "workload": "flights",
+  "source_sha256": "b791a2590c9167aa0bd3cb45af3f64101180878cf088c183eae4011e3a654f42",
+  "source_rows": 336776,
+  "selected_rows": 336776,
+  "removed_exact_duplicates": 0,
+  "cleaning_skipped": false,
+  "columns": [
+    "year",
+    "month",
+    "day",
+    "dep_time",
+    "sched_dep_time",
+    "dep_delay",
+    "arr_time",
+    "sched_arr_time",
+    "arr_delay",
+    "carrier",
+    "flight",
+    "tailnum",
+    "origin",
+    "dest",
+    "air_time",
+    "distance",
+    "hour",
+    "minute",
+    "time_hour"
+  ],
+  "frame_bytes": 62665902,
+  "python": "3.12.14",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "cpu_affinity_count": 5,
+  "blas_thread_limit": 1,
+  "cpu_quota": "400000 100000",
+  "source_bytes": 33206996,
+  "revision": "802bd2dfb4a0692708ac2411907f5b4854a55021",
+  "steps": [
+    {
+      "studio": "00",
+      "operation": "upload",
+      "wall_seconds": 2.4577993279999646,
+      "cpu_seconds": 2.462844895999999,
+      "rss_before_mib": 508.453125,
+      "rss_peak_mib": 810.96484375,
+      "rss_increase_mib": 302.51171875,
+      "http_status": 200,
+      "response_bytes": 23631
+    },
+    {
+      "studio": "01",
+      "operation": "quality",
+      "wall_seconds": 0.470043199002248,
+      "cpu_seconds": 0.471859696000001,
+      "rss_before_mib": 625.0,
+      "rss_peak_mib": 663.08203125,
+      "rss_increase_mib": 38.08203125,
+      "http_status": 200,
+      "response_bytes": 22206
+    },
+    {
+      "studio": "01",
+      "operation": "clean",
+      "wall_seconds": 1.4947513100014476,
+      "cpu_seconds": 1.4968770930000002,
+      "rss_before_mib": 634.66015625,
+      "rss_peak_mib": 738.00390625,
+      "rss_increase_mib": 103.34375,
+      "http_status": 200,
+      "response_bytes": 13498
+    },
+    {
+      "studio": "09",
+      "operation": "route_graph",
+      "wall_seconds": 31.988079623002704,
+      "cpu_seconds": 32.090287663999995,
+      "rss_before_mib": 716.65625,
+      "rss_peak_mib": 726.796875,
+      "rss_increase_mib": 10.140625,
+      "http_status": 200,
+      "response_bytes": 30764
+    },
+    {
+      "studio": "08",
+      "operation": "forecast_upload",
+      "wall_seconds": 0.054764907003118424,
+      "cpu_seconds": 0.05264313500000384,
+      "rss_before_mib": 775.35546875,
+      "rss_peak_mib": 775.8984375,
+      "rss_increase_mib": 0.54296875,
+      "http_status": 200,
+      "response_bytes": 6667
+    },
+    {
+      "studio": "08",
+      "operation": "forecast",
+      "wall_seconds": 15.542755833001138,
+      "cpu_seconds": 24.280772142999993,
+      "rss_before_mib": 684.8515625,
+      "rss_peak_mib": 749.93359375,
+      "rss_increase_mib": 65.08203125,
+      "http_status": 200,
+      "response_bytes": 35359
+    }
+  ],
+  "checks": [
+    {
+      "name": "ingestion_row_count",
+      "passed": true,
+      "expected": 336776,
+      "actual": 336776
+    },
+    {
+      "name": "cleaning_row_count",
+      "passed": true,
+      "expected": 336776,
+      "actual": 336776
+    }
+  ],
+  "forecast_input": {
+    "rows": 8755,
+    "total_flights": 336776,
+    "days": 365
+  },
+  "workflow_wall_seconds": 54.12537308700121,
+  "completed": true
+}

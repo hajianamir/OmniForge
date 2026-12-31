@@ -1,0 +1,38 @@
+{
+  "revision": "802bd2dfb4a0692708ac2411907f5b4854a55021",
+  "full_python_suite": {
+    "passed": 2991,
+    "skipped": 11,
+    "failed": 0,
+    "warnings": 180,
+    "seconds": 688.5
+  },
+  "targeted_python_tests": {
+    "passed": 39,
+    "warnings": 8
+  },
+  "browser_tests": {
+    "passed": 50,
+    "seconds": 53.0,
+    "engine": "Chromium",
+    "api_responses": "fixtures"
+  },
+  "observed_data": {
+    "http_requests": 33,
+    "failed_requests": 0,
+    "harness_checks_passed": 13,
+    "independent_checks_passed": 14
+  },
+  "ruff": "passed",
+  "mypy": {
+    "status": "passed",
+    "source_files": 273
+  },
+  "git_diff_check": "passed",
+  "limitations": [
+    "Linux x86-64 only",
+    "11 optional or environment-dependent Python checks skipped",
+    "Concurrent verification workloads prevent controlled timing comparisons",
+    "Representative Studio workflows, not exhaustive endpoint or backend coverage"
+  ]
+}
