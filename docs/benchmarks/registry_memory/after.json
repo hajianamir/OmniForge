@@ -1,0 +1,45 @@
+{
+  "revision": "87d431ca6938dda03281351d4670673d79388ca1",
+  "signer_source_sha256": "ef32ddda3d1f24a9816c8e2ab67ad9e84c0037576e50f958128c42cd4bce28b7",
+  "python": "3.12.14",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "source_artifact_sha256": "56db3e6ed176c5effb07a186b65f494b3f219d125e94c0b8355eec149fe0f5b7",
+  "source_artifact_bytes": 411212095,
+  "registered_artifact_bytes": 411212264,
+  "observations": [
+    {
+      "operation": "signed_load",
+      "seconds": 5.268779757000175,
+      "rss_before_bytes": 244449280,
+      "rss_peak_bytes": 1475903488,
+      "rss_after_bytes": 703062016,
+      "rss_increase_bytes": 1231454208,
+      "traced_current_bytes": 160190,
+      "traced_peak_bytes": 823265070
+    },
+    {
+      "operation": "register_unencrypted",
+      "seconds": 1.345903890000045,
+      "rss_before_bytes": 712892416,
+      "rss_peak_bytes": 1127563264,
+      "rss_after_bytes": 716382208,
+      "rss_increase_bytes": 414670848,
+      "traced_current_bytes": 175461,
+      "traced_peak_bytes": 465812536
+    },
+    {
+      "operation": "registered_signed_reload",
+      "seconds": 3.1415711709996685,
+      "rss_before_bytes": 716382208,
+      "rss_peak_bytes": 1902399488,
+      "rss_after_bytes": 1491181568,
+      "rss_increase_bytes": 1186017280,
+      "traced_current_bytes": 144397,
+      "traced_peak_bytes": 823249285
+    }
+  ],
+  "source_unchanged": true,
+  "roundtrip_prediction_rows": 100,
+  "roundtrip_predictions_match": true,
+  "scope": "Fresh-process signed loading and registration; excludes AutoML candidate retention. Timings include tracemalloc overhead."
+}
